@@ -6,6 +6,7 @@ const transcript = $("transcript");
 const scroller = $("scroller");
 
 let ws = null, current = null, busy = false, activeSession = null, attachments = [];
+let runningSessions = new Set();
 let activeModel = "", activeMode = "ask", activeEffort = "auto", modelCatalog = [], modelsMeta = {}, activeVendor = "all", refreshingModels = false;
 let availableCommands = [], slashIdx = 0;
 let cockpitData = null, cockpitChartTab = "speed", cockpitSpendUnit = "usd";
@@ -176,6 +177,24 @@ const I18N = {
     "st.about.license": "开源协议",
     "common.cancel": "取消",
     "common.save": "保存",
+    "plan.badge": "Plan 审阅",
+    "plan.approved": "已批准执行",
+    "plan.sel_add": "添加划线评论",
+    "plan.pop_title": "添加划线批注",
+    "plan.pop_ph": "输入对该片段的修改意见或补充说明… (Ctrl+Enter 添加)",
+    "plan.add_btn": "添加评论",
+    "plan.add_general": "+ 整体评论",
+    "plan.gen_ph": "对整个计划提出补充要求、约束或调整方向… (Ctrl+Enter 添加)",
+    "plan.tip": "划选上方正文任意文字可添加划线批注",
+    "plan.pending_cnt": "{n} 条待提交评论",
+    "plan.kind_inline": "划线批注",
+    "plan.kind_general": "整体评论",
+    "plan.submitted": "已提交",
+    "plan.revise_btn": "提交评论并修订",
+    "plan.approve_btn": "批准并执行",
+    "plan.approve_auto": "Auto 执行",
+    "plan.edit": "编辑",
+    "plan.delete": "删除",
   },
   en: {
     "side.new_chat": "New chat",
@@ -290,6 +309,24 @@ const I18N = {
     "st.about.license": "License",
     "common.cancel": "Cancel",
     "common.save": "Save",
+    "plan.badge": "Plan Review",
+    "plan.approved": "Approved",
+    "plan.sel_add": "Comment",
+    "plan.pop_title": "Add Inline Comment",
+    "plan.pop_ph": "Suggest a change or clarification for this excerpt… (Ctrl+Enter to add)",
+    "plan.add_btn": "Add Comment",
+    "plan.add_general": "+ Plan Comment",
+    "plan.gen_ph": "Add an overall comment, constraint, or revision note for the plan… (Ctrl+Enter)",
+    "plan.tip": "Select any text above to add an inline comment",
+    "plan.pending_cnt": "{n} pending comment(s)",
+    "plan.kind_inline": "Inline",
+    "plan.kind_general": "Overall",
+    "plan.submitted": "Submitted",
+    "plan.revise_btn": "Submit & Revise",
+    "plan.approve_btn": "Approve & Execute",
+    "plan.approve_auto": "Approve (Auto)",
+    "plan.edit": "Edit",
+    "plan.delete": "Delete",
   },
 };
 
@@ -326,6 +363,7 @@ function applyLanguage(lang) {
     else if (activeSettingsTab === "plugins" && !activeSettingsPlugin) renderSettingsPluginsOverview();
     else if (activeSettingsTab === "about") populateAboutSection();
   }
+  if (typeof refreshAllPlanCardsI18n === "function") refreshAllPlanCardsI18n();
 }
 
 // ---------- helpers ----------
@@ -542,12 +580,14 @@ function addMessage(role) {
   const head = el("div", "msg-head");
   head.appendChild(el("div", "who", role === "assistant" ? "codelet" : "You"));
   const entry = {
-    msg, body, bubble: null, text: "", fallbackNotes: [],
+    msg, body, head, bubble: null, text: "", fallbackNotes: [],
     traceEl: null, traceSteps: null, traceLabel: null, traceMeta: null,
     activeThinkBody: null, activeThinkText: "",
     toolCount: 0, toolNames: [], errCount: 0, thinkCount: 0,
     startedAt: Date.now(), finalized: false,
+    isPlan: false, planApproved: false, planComments: [], planUi: null,
   };
+  if (typeof msgEntryMap !== "undefined") msgEntryMap.set(msg, entry);
   if (role === "assistant") {
     const copyBtn = el("button", "msg-copy");
     copyBtn.type = "button";
@@ -708,7 +748,7 @@ function appendToolCard(a, { name, input, output = "", is_error = false, status 
   return card;
 }
 
-function finalizeAssistantTurn(a, { cancelled = false } = {}) {
+function finalizeAssistantTurn(a, { cancelled = false, mode = "" } = {}) {
   if (!a || a.finalized) return;
   a.finalized = true;
   a.activeThinkBody = null;
@@ -720,6 +760,10 @@ function finalizeAssistantTurn(a, { cancelled = false } = {}) {
     // Collapse thinking & tool calls automatically once the final answer is ready.
     a.traceEl.open = !hasFinalText || cancelled;
   }
+  const effectiveMode = mode || activeMode;
+  if (!cancelled && hasFinalText && effectiveMode === "plan" && typeof attachPlanReview === "function") {
+    attachPlanReview(a);
+  }
 }
 
 // ---------- incoming WS frames ----------
@@ -730,10 +774,14 @@ function render(ev) {
     case "cleared":
       transcript.innerHTML = ""; current = null; activeSession = null;
       cockpitViewSession = "__live__";
+      setBusy(false);
+      if (Array.isArray(ev.running_sessions)) syncRunningSessions(ev.running_sessions);
+      if (typeof resetPlanReviewState === "function") resetPlanReviewState();
       toggleEmpty(); highlight(); renderCockpitToolbar();
       return;
     case "sessions_changed":
       if (ev.active_session_id) activeSession = ev.active_session_id;
+      if (Array.isArray(ev.running_sessions)) syncRunningSessions(ev.running_sessions);
       return loadSessions();
     case "tools": return renderToolsList(ev.tools);
     case "skills": return renderSkillsList(ev.skills);
@@ -818,7 +866,10 @@ function render(ev) {
     case "telemetry": return onTelemetry(ev);
     case "turn_cancelled":
     case "turn_done": {
-      if (current) { flushAssistantMarkdown(current); finalizeAssistantTurn(current, { cancelled: ev.type === "turn_cancelled" }); }
+      if (current) {
+        flushAssistantMarkdown(current);
+        finalizeAssistantTurn(current, { cancelled: ev.type === "turn_cancelled", mode: ev.mode || "" });
+      }
       current = null; setBusy(false);
       if (atBottom()) scroll();
       return;
@@ -1824,8 +1875,11 @@ function onWorkspace(ev) {
 }
 function onResumed(ev) {
   transcript.innerHTML = ""; current = null;
+  if (typeof resetPlanReviewState === "function") resetPlanReviewState();
   if (ev.id) activeSession = ev.id;
+  if (Array.isArray(ev.running_sessions)) syncRunningSessions(ev.running_sessions);
   cockpitViewSession = "__live__";
+  let lastPlanCandidate = null;
   (ev.messages || []).forEach((m) => {
     const b = addMessage(m.role);
     b.finalized = true;
@@ -1856,6 +1910,7 @@ function onResumed(ev) {
       if (b.text.trim()) {
         b.bubble.classList.remove("empty-bubble");
         setAssistantMarkdown(b);
+        lastPlanCandidate = b;
       } else {
         b.bubble.classList.add("empty-bubble");
       }
@@ -1863,7 +1918,21 @@ function onResumed(ev) {
       b.bubble.textContent = b.text;
     }
   });
-  current = null; toggleEmpty(); highlight(); renderCockpitToolbar(); scroll(true);
+  const isLiveBusy = Boolean(ev.busy);
+  current = null;
+  setBusy(isLiveBusy);
+  if (isLiveBusy && Array.isArray(ev.live_events) && ev.live_events.length) {
+    // Reconstruct the in-flight assistant turn so live streaming continues seamlessly.
+    ev.live_events.forEach((liveEv) => {
+      if (liveEv && liveEv.type && liveEv.type !== "resumed" && liveEv.type !== "cleared") {
+        render(liveEv);
+      }
+    });
+    if (current) flushAssistantMarkdown(current);
+  } else if (!isLiveBusy && activeMode === "plan" && lastPlanCandidate && typeof attachPlanReview === "function") {
+    attachPlanReview(lastPlanCandidate);
+  }
+  toggleEmpty(); highlight(); renderCockpitToolbar(); scroll(true);
 }
 
 // ---------- confirm & diff modals ----------
@@ -1923,6 +1992,8 @@ function setBusy(b) {
   btn.classList.toggle("stop", b);
   btn.innerHTML = b ? SVG_STOP : SVG_SEND;
   btn.title = b ? "Stop current turn" : "Send";
+  if (b && typeof hidePlanOverlays === "function") hidePlanOverlays();
+  if (typeof refreshAllPlanCardsI18n === "function") refreshAllPlanCardsI18n();
 }
 
 // ---------- theme & sidebar ----------
@@ -2377,7 +2448,16 @@ async function loadSessions() {
   rows.forEach((r) => ul.appendChild(buildSessionRow(r)));
   highlight();
 }
-function highlight() { $("sessions").querySelectorAll("li.session").forEach((li) => li.classList.toggle("active", li._id === activeSession)); }
+function syncRunningSessions(ids) {
+  runningSessions = new Set(Array.isArray(ids) ? ids.filter(Boolean) : []);
+  highlight();
+}
+function highlight() {
+  $("sessions").querySelectorAll("li.session").forEach((li) => {
+    li.classList.toggle("active", li._id === activeSession);
+    li.classList.toggle("running", runningSessions.has(li._id));
+  });
+}
 
 function renderPluginsList(rows) {
   const ul = $("plugins"); ul.innerHTML = "";
@@ -3924,6 +4004,569 @@ $("st-save").addEventListener("click", async () => {
     setSettingsFeedback("保存请求失败: " + err.message, "err");
   } finally {
     btn.disabled = false;
+  }
+});
+
+// ---------- Plan Mode Review & Inline Annotations ----------
+const msgEntryMap = new WeakMap();
+const allPlanEntries = [];
+let planCommentSeq = 0;
+let pendingPlanSel = null; // { entry, range, quote, rect }
+
+function hidePlanOverlays() {
+  $("plan-sel-bar")?.classList.add("hidden");
+  $("plan-comment-pop")?.classList.add("hidden");
+  pendingPlanSel = null;
+}
+
+function resetPlanReviewState() {
+  allPlanEntries.length = 0;
+  hidePlanOverlays();
+}
+
+function clampPopoverPos(left, top, width, height) {
+  const pad = 12;
+  const maxL = Math.max(pad, window.innerWidth - width - pad);
+  const maxT = Math.max(pad, window.innerHeight - height - pad);
+  return {
+    left: Math.min(maxL, Math.max(pad, Math.round(left))),
+    top: Math.min(maxT, Math.max(pad, Math.round(top))),
+  };
+}
+
+function wrapRangeWithMark(range, cid, bubbleEl) {
+  const nodes = [];
+  const walker = document.createTreeWalker(bubbleEl, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_SKIP;
+      if (node.parentElement && node.parentElement.closest(".plan-hl-tag")) return NodeFilter.FILTER_REJECT;
+      try {
+        return range.intersectsNode(node) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+      } catch (_) {
+        return NodeFilter.FILTER_SKIP;
+      }
+    },
+  });
+  let cur;
+  while ((cur = walker.nextNode())) nodes.push(cur);
+  if (!nodes.length) return [];
+
+  const marks = [];
+  nodes.forEach((node) => {
+    let target = node;
+    const isStart = node === range.startContainer;
+    const isEnd = node === range.endContainer;
+    let startOff = isStart ? range.startOffset : 0;
+    let endOff = isEnd ? range.endOffset : target.nodeValue.length;
+    if (endOff <= startOff) return;
+    if (endOff < target.nodeValue.length) {
+      target.splitText(endOff);
+    }
+    if (startOff > 0) {
+      target = target.splitText(startOff);
+    }
+    if (!target.nodeValue) return;
+    const mark = document.createElement("mark");
+    mark.className = "plan-hl";
+    mark.dataset.cid = cid;
+    target.parentNode.insertBefore(mark, target);
+    mark.appendChild(target);
+    marks.push(mark);
+  });
+
+  if (marks.length) {
+    const last = marks[marks.length - 1];
+    const tag = document.createElement("sup");
+    tag.className = "plan-hl-tag";
+    tag.dataset.cid = cid;
+    tag.textContent = "#";
+    last.parentNode.insertBefore(tag, last.nextSibling);
+  }
+  return marks;
+}
+
+function unwrapCommentMarks(bubbleEl, cid) {
+  if (!bubbleEl || !cid) return;
+  bubbleEl.querySelectorAll(`sup.plan-hl-tag[data-cid="${cid}"]`).forEach((n) => n.remove());
+  bubbleEl.querySelectorAll(`mark.plan-hl[data-cid="${cid}"]`).forEach((mark) => {
+    const parent = mark.parentNode;
+    if (!parent) return;
+    while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
+    parent.removeChild(mark);
+    parent.normalize();
+  });
+}
+
+function pulseEl(node) {
+  if (!node) return;
+  node.scrollIntoView({ behavior: "smooth", block: "center" });
+  node.classList.remove("flash");
+  void node.offsetWidth;
+  node.classList.add("flash");
+  setTimeout(() => node.classList.remove("flash"), 1000);
+}
+
+function formatPlanReviewPrompt(comments, { approve = false } = {}) {
+  const isEn = currentLang === "en";
+  const lines = [];
+  if (approve) {
+    if (!comments.length) {
+      return isEn
+        ? "Plan approved. Please proceed with implementing the plan step by step."
+        : "方案已批准，请按上述计划逐步开始实施。";
+    }
+    lines.push(
+      isEn
+        ? "Plan approved. Please begin implementing the plan while incorporating these final notes:"
+        : "方案已批准，请开始按计划实施，并在实现时落实以下补充意见："
+    );
+  } else {
+    lines.push(
+      isEn
+        ? "Please revise the plan based on the following review comments (stay in Plan mode; do not edit files yet):"
+        : "请根据以下对方案的审阅意见修订计划（仍保持在 Plan 模式，暂不修改文件）："
+    );
+  }
+  lines.push("");
+  comments.forEach((c, idx) => {
+    const num = idx + 1;
+    if (c.quote) {
+      const q = c.quote.replace(/\s+/g, " ").trim();
+      const shortQ = q.length > 360 ? q.slice(0, 359) + "…" : q;
+      if (isEn) {
+        lines.push(`${num}. Regarding excerpt:`);
+        lines.push(`   > "${shortQ}"`);
+        lines.push(`   Comment: ${c.comment}`);
+      } else {
+        lines.push(`${num}. 针对片段：`);
+        lines.push(`   > 「${shortQ}」`);
+        lines.push(`   评论：${c.comment}`);
+      }
+    } else {
+      if (isEn) {
+        lines.push(`${num}. [Overall Plan Comment]`);
+        lines.push(`   Comment: ${c.comment}`);
+      } else {
+        lines.push(`${num}. [整体计划评论]`);
+        lines.push(`   评论：${c.comment}`);
+      }
+    }
+    lines.push("");
+  });
+  if (!approve) {
+    lines.push(isEn ? "Please output the revised complete plan." : "请输出修订后的完整计划。");
+  }
+  return lines.join("\n").trim();
+}
+
+function dispatchPlanPrompt(text, { switchMode = null } = {}) {
+  if (busy) {
+    pushNotice(currentLang === "en" ? "Wait for the current turn to finish first." : "请等待当前轮次完成后再提交。", "warn");
+    return false;
+  }
+  if (switchMode && switchMode !== activeMode) {
+    updateModeUI(switchMode);
+    send({ type: "set_mode", mode: switchMode });
+  }
+  const b = addMessage("user");
+  b.text = text;
+  b.bubble.textContent = text;
+  current = null;
+  setBusy(true);
+  send({ type: "prompt", text, attachments: [] });
+  scroll(true);
+  return true;
+}
+
+function syncPlanMarks(entry) {
+  if (!entry || !entry.bubble) return;
+  entry.planComments.forEach((c, idx) => {
+    const label = `#${idx + 1}`;
+    entry.bubble.querySelectorAll(`mark.plan-hl[data-cid="${c.id}"]`).forEach((m) => {
+      m.classList.toggle("submitted", Boolean(c.submitted));
+    });
+    entry.bubble.querySelectorAll(`sup.plan-hl-tag[data-cid="${c.id}"]`).forEach((s) => {
+      s.textContent = label;
+      s.classList.toggle("submitted", Boolean(c.submitted));
+    });
+  });
+}
+
+function renderPlanReview(entry) {
+  if (!entry || !entry.planUi) return;
+  const ui = entry.planUi;
+  syncPlanMarks(entry);
+
+  // Update header badge
+  ui.badge.classList.toggle("approved", Boolean(entry.planApproved));
+  ui.badge.innerHTML =
+    (entry.planApproved ? SVG_CHECK : MODE_ICONS.plan) +
+    `<span>${escHtml(t(entry.planApproved ? "plan.approved" : "plan.badge"))}</span>`;
+
+  // Render comment cards
+  ui.list.innerHTML = "";
+  const pending = entry.planComments.filter((c) => !c.submitted);
+  ui.list.classList.toggle("hidden", entry.planComments.length === 0);
+
+  entry.planComments.forEach((c, idx) => {
+    const item = el(
+      "div",
+      "plan-c-item" + (c.quote ? "" : " general") + (c.submitted ? " submitted" : "")
+    );
+    item.dataset.cid = c.id;
+
+    const top = el("div", "plan-c-top");
+    top.appendChild(el("span", "plan-c-num", `#${idx + 1}`));
+    top.appendChild(el("span", "plan-c-kind", t(c.quote ? "plan.kind_inline" : "plan.kind_general")));
+    if (c.submitted) {
+      top.appendChild(el("span", "plan-c-status", t("plan.submitted")));
+    } else {
+      const ops = el("div", "plan-c-ops");
+      const editBtn = el("button", "plan-c-op");
+      editBtn.type = "button";
+      editBtn.title = t("plan.edit");
+      editBtn.innerHTML = SVG_PENCIL;
+      editBtn.onclick = () => { c._editing = true; renderPlanReview(entry); };
+
+      const delBtn = el("button", "plan-c-op del");
+      delBtn.type = "button";
+      delBtn.title = t("plan.delete");
+      delBtn.innerHTML = SVG_TRASH;
+      delBtn.onclick = () => {
+        if (c.quote) unwrapCommentMarks(entry.bubble, c.id);
+        entry.planComments = entry.planComments.filter((x) => x.id !== c.id);
+        renderPlanReview(entry);
+      };
+      ops.appendChild(editBtn);
+      ops.appendChild(delBtn);
+      top.appendChild(ops);
+    }
+    item.appendChild(top);
+
+    if (c.quote) {
+      const qEl = el("blockquote", "plan-c-quote", c.quote);
+      qEl.title = currentLang === "en" ? "Jump to highlighted text" : "定位到正文高亮处";
+      qEl.onclick = () => {
+        const mark = entry.bubble.querySelector(`mark.plan-hl[data-cid="${c.id}"]`);
+        if (mark) pulseEl(mark);
+      };
+      item.appendChild(qEl);
+    }
+
+    if (c._editing && !c.submitted) {
+      const wrap = el("div", "plan-c-edit-wrap");
+      const ta = el("textarea", "plan-c-edit-ta");
+      ta.value = c.comment;
+      const acts = el("div", "plan-c-edit-acts");
+      const cancelB = el("button", "btn ghost sm", t("common.cancel"));
+      cancelB.type = "button";
+      cancelB.onclick = () => { c._editing = false; renderPlanReview(entry); };
+      const saveB = el("button", "btn primary sm", t("common.save"));
+      saveB.type = "button";
+      const commitEdit = () => {
+        const v = ta.value.trim();
+        if (!v) return;
+        c.comment = v;
+        c._editing = false;
+        renderPlanReview(entry);
+      };
+      saveB.onclick = commitEdit;
+      ta.addEventListener("keydown", (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); commitEdit(); }
+        if (e.key === "Escape") { e.preventDefault(); c._editing = false; renderPlanReview(entry); }
+      });
+      acts.appendChild(cancelB);
+      acts.appendChild(saveB);
+      wrap.appendChild(ta);
+      wrap.appendChild(acts);
+      item.appendChild(wrap);
+      setTimeout(() => ta.focus(), 0);
+    } else {
+      item.appendChild(el("div", "plan-c-text", c.comment));
+    }
+
+    ui.list.appendChild(item);
+  });
+
+  // Update footer buttons & hints
+  ui.genBtn.textContent = t("plan.add_general");
+  ui.genTa.placeholder = t("plan.gen_ph");
+  ui.genCancel.textContent = t("common.cancel");
+  ui.genSave.textContent = t("plan.add_btn");
+
+  if (pending.length > 0) {
+    ui.tip.classList.add("hidden");
+    ui.cntPill.classList.remove("hidden");
+    ui.cntPill.textContent = t("plan.pending_cnt").replace("{n}", String(pending.length));
+  } else {
+    ui.cntPill.classList.add("hidden");
+    ui.tip.classList.remove("hidden");
+    ui.tip.textContent = t("plan.tip");
+  }
+
+  ui.reviseBtn.disabled = pending.length === 0 || busy;
+  ui.reviseBtn.classList.toggle("revise-ready", pending.length > 0);
+  ui.reviseBtn.textContent =
+    pending.length > 0
+      ? `${t("plan.revise_btn")} (${pending.length})`
+      : t("plan.revise_btn");
+
+  ui.approveBtn.disabled = busy;
+  ui.approveBtn.innerHTML = SVG_CHECK + `<span>${escHtml(t("plan.approve_btn"))}</span>`;
+  ui.approveAutoBtn.disabled = busy;
+  ui.approveAutoBtn.textContent = t("plan.approve_auto");
+  ui.actions.classList.toggle("hidden", Boolean(entry.planApproved));
+}
+
+function attachPlanReview(entry) {
+  if (!entry || entry.isPlan) return;
+  entry.isPlan = true;
+  entry.msg.classList.add("plan-card");
+  allPlanEntries.push(entry);
+
+  // Add subtle Plan badge next to assistant name
+  const badge = el("span", "plan-badge");
+  const copyBtn = entry.head.querySelector(".msg-copy");
+  if (copyBtn) entry.head.insertBefore(badge, copyBtn);
+  else entry.head.appendChild(badge);
+
+  // Clicking any inline highlight jumps to the matching comment in the tray
+  entry.bubble.addEventListener("click", (e) => {
+    const target = e.target.closest("mark.plan-hl, sup.plan-hl-tag");
+    if (!target || !target.dataset.cid || !entry.planUi) return;
+    const card = entry.planUi.list.querySelector(`.plan-c-item[data-cid="${target.dataset.cid}"]`);
+    if (card) pulseEl(card);
+  });
+
+  const box = el("div", "plan-review-box");
+  const list = el("div", "plan-comments-list hidden");
+
+  // Inline general-comment composer
+  const genCompose = el("div", "plan-gen-compose hidden");
+  const genTa = el("textarea", "plan-gen-ta");
+  genTa.rows = 2;
+  const genFoot = el("div", "plan-gen-foot");
+  genFoot.appendChild(el("span", "plan-pop-hint mono", "Ctrl+Enter"));
+  const genActs = el("div", "plan-pop-acts");
+  const genCancel = el("button", "btn ghost sm");
+  genCancel.type = "button";
+  const genSave = el("button", "btn primary sm");
+  genSave.type = "button";
+  const commitGeneral = () => {
+    const txt = genTa.value.trim();
+    if (!txt) return;
+    entry.planComments.push({
+      id: `pc-${++planCommentSeq}`,
+      quote: "",
+      comment: txt,
+      submitted: false,
+    });
+    genTa.value = "";
+    genCompose.classList.add("hidden");
+    renderPlanReview(entry);
+  };
+  genCancel.onclick = () => { genTa.value = ""; genCompose.classList.add("hidden"); };
+  genSave.onclick = commitGeneral;
+  genTa.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); commitGeneral(); }
+    if (e.key === "Escape") { e.preventDefault(); genCompose.classList.add("hidden"); }
+  });
+  genActs.appendChild(genCancel);
+  genActs.appendChild(genSave);
+  genFoot.appendChild(genActs);
+  genCompose.appendChild(genTa);
+  genCompose.appendChild(genFoot);
+
+  // Footer action bar
+  const actions = el("div", "plan-actions");
+  const left = el("div", "plan-acts-left");
+  const genBtn = el("button", "plan-btn ghost");
+  genBtn.type = "button";
+  genBtn.onclick = () => {
+    const willShow = genCompose.classList.contains("hidden");
+    genCompose.classList.toggle("hidden", !willShow);
+    if (willShow) genTa.focus();
+  };
+  const cntPill = el("span", "plan-cnt-pill hidden");
+  const tip = el("span", "plan-tip");
+  left.appendChild(genBtn);
+  left.appendChild(cntPill);
+  left.appendChild(tip);
+
+  const right = el("div", "plan-acts-right");
+  const reviseBtn = el("button", "plan-btn");
+  reviseBtn.type = "button";
+  reviseBtn.onclick = () => {
+    const pending = entry.planComments.filter((c) => !c.submitted);
+    if (!pending.length) return;
+    const prompt = formatPlanReviewPrompt(pending, { approve: false });
+    if (dispatchPlanPrompt(prompt)) {
+      pending.forEach((c) => { c.submitted = true; c._editing = false; });
+      genCompose.classList.add("hidden");
+      renderPlanReview(entry);
+    }
+  };
+
+  const runApprove = (targetMode) => {
+    const pending = entry.planComments.filter((c) => !c.submitted);
+    const prompt = formatPlanReviewPrompt(pending, { approve: true });
+    if (dispatchPlanPrompt(prompt, { switchMode: targetMode })) {
+      pending.forEach((c) => { c.submitted = true; c._editing = false; });
+      entry.planApproved = true;
+      genCompose.classList.add("hidden");
+      renderPlanReview(entry);
+    }
+  };
+
+  const approveBtn = el("button", "plan-btn primary");
+  approveBtn.type = "button";
+  approveBtn.onclick = () => runApprove("ask");
+
+  const approveAutoBtn = el("button", "plan-btn");
+  approveAutoBtn.type = "button";
+  approveAutoBtn.onclick = () => runApprove("auto");
+
+  right.appendChild(reviseBtn);
+  right.appendChild(approveBtn);
+  right.appendChild(approveAutoBtn);
+  actions.appendChild(left);
+  actions.appendChild(right);
+
+  box.appendChild(list);
+  box.appendChild(genCompose);
+  box.appendChild(actions);
+  entry.body.appendChild(box);
+  entry.planUi = {
+    badge, box, list, genCompose, genTa, genCancel, genSave,
+    actions, genBtn, cntPill, tip, reviseBtn, approveBtn, approveAutoBtn,
+  };
+  renderPlanReview(entry);
+}
+
+function refreshAllPlanCardsI18n() {
+  allPlanEntries.forEach((e) => renderPlanReview(e));
+}
+
+function detectPlanTextSelection() {
+  const selBar = $("plan-sel-bar");
+  const pop = $("plan-comment-pop");
+  if (!selBar || !pop || !pop.classList.contains("hidden")) return;
+  if (busy) { selBar.classList.add("hidden"); return; }
+
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || !sel.rangeCount) {
+    selBar.classList.add("hidden");
+    return;
+  }
+  const quote = sel.toString().trim();
+  if (!quote) {
+    selBar.classList.add("hidden");
+    return;
+  }
+  const range = sel.getRangeAt(0);
+  const startEl = range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement;
+  const endEl = range.endContainer.nodeType === 1 ? range.endContainer : range.endContainer.parentElement;
+  if (!startEl || !endEl) { selBar.classList.add("hidden"); return; }
+
+  const bubble = startEl.closest(".msg.assistant .bubble.md");
+  if (!bubble || endEl.closest(".msg.assistant .bubble.md") !== bubble) {
+    selBar.classList.add("hidden");
+    return;
+  }
+  const msgEl = bubble.closest(".msg.assistant");
+  const entry = msgEl ? msgEntryMap.get(msgEl) : null;
+  if (!entry || !entry.finalized || (!entry.isPlan && activeMode !== "plan")) {
+    selBar.classList.add("hidden");
+    return;
+  }
+
+  const rect = range.getBoundingClientRect();
+  if (!rect || (rect.width === 0 && rect.height === 0)) {
+    selBar.classList.add("hidden");
+    return;
+  }
+  pendingPlanSel = { entry, range: range.cloneRange(), quote, rect };
+  selBar.classList.remove("hidden");
+  const barRect = selBar.getBoundingClientRect();
+  const pos = clampPopoverPos(
+    rect.left + rect.width / 2 - (barRect.width || 110) / 2,
+    rect.top - (barRect.height || 34) - 8,
+    barRect.width || 110,
+    barRect.height || 34
+  );
+  selBar.style.left = pos.left + "px";
+  selBar.style.top = pos.top + "px";
+}
+
+function openPlanCommentPopover() {
+  if (!pendingPlanSel) return;
+  const { quote, rect } = pendingPlanSel;
+  $("plan-sel-bar")?.classList.add("hidden");
+  const pop = $("plan-comment-pop");
+  const qEl = $("plan-pop-quote");
+  const inp = $("plan-pop-input");
+  if (!pop || !qEl || !inp) return;
+
+  qEl.textContent = quote.length > 260 ? quote.slice(0, 259) + "…" : quote;
+  inp.value = "";
+  pop.classList.remove("hidden");
+  const popRect = pop.getBoundingClientRect();
+  const preferTop = rect.bottom + 10 + (popRect.height || 210) <= window.innerHeight - 12
+    ? rect.bottom + 10
+    : rect.top - (popRect.height || 210) - 10;
+  const pos = clampPopoverPos(
+    rect.left + rect.width / 2 - (popRect.width || 380) / 2,
+    preferTop,
+    popRect.width || 380,
+    popRect.height || 210
+  );
+  pop.style.left = pos.left + "px";
+  pop.style.top = pos.top + "px";
+  inp.focus();
+}
+
+function commitPlanInlineComment() {
+  if (!pendingPlanSel) return;
+  const inp = $("plan-pop-input");
+  const text = (inp?.value || "").trim();
+  if (!text) return;
+  const { entry, range, quote } = pendingPlanSel;
+  if (!entry.isPlan) attachPlanReview(entry);
+  const cid = `pc-${++planCommentSeq}`;
+  wrapRangeWithMark(range, cid, entry.bubble);
+  entry.planComments.push({ id: cid, quote, comment: text, submitted: false });
+  hidePlanOverlays();
+  try { window.getSelection()?.removeAllRanges(); } catch (_) {}
+  renderPlanReview(entry);
+}
+
+transcript?.addEventListener("mouseup", () => setTimeout(detectPlanTextSelection, 0));
+transcript?.addEventListener("keyup", (e) => {
+  if (e.shiftKey) setTimeout(detectPlanTextSelection, 0);
+});
+scroller?.addEventListener("scroll", () => {
+  $("plan-sel-bar")?.classList.add("hidden");
+});
+$("plan-sel-btn")?.addEventListener("mousedown", (e) => {
+  // Prevent mousedown from collapsing the active text selection before click fires
+  e.preventDefault();
+});
+$("plan-sel-btn")?.addEventListener("click", () => openPlanCommentPopover());
+$("plan-pop-close")?.addEventListener("click", () => hidePlanOverlays());
+$("plan-pop-cancel")?.addEventListener("click", () => hidePlanOverlays());
+$("plan-pop-add")?.addEventListener("click", () => commitPlanInlineComment());
+$("plan-pop-input")?.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); commitPlanInlineComment(); }
+  if (e.key === "Escape") { e.preventDefault(); hidePlanOverlays(); }
+});
+document.addEventListener("mousedown", (e) => {
+  const selBar = $("plan-sel-bar");
+  const pop = $("plan-comment-pop");
+  if (selBar && !selBar.classList.contains("hidden") && !selBar.contains(e.target)) {
+    selBar.classList.add("hidden");
+  }
+  if (pop && !pop.classList.contains("hidden") && !pop.contains(e.target)) {
+    hidePlanOverlays();
   }
 });
 

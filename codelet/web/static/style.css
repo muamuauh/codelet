@@ -1076,6 +1076,16 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
 .ws-grp-list { list-style: none; margin: 2px 0 0; padding: 0 0 0 10px; display: flex; flex-direction: column; gap: 2px;
   border-left: 1px solid var(--border); margin-left: 13px; }
 .ws-grp-empty { font-size: 12px; color: var(--faint); padding: 4px 8px; }
+li.session.running .title::before {
+  content: "";
+  display: inline-block;
+  width: 7px; height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  margin-right: 6px;
+  vertical-align: middle;
+  animation: blink 1s infinite;
+}
 /* Desktop auto-update download progress toast */
 .update-toast { position: fixed; right: 18px; bottom: 18px; width: 340px; max-width: calc(100vw - 32px);
   background: var(--panel); border: 1px solid var(--border-strong); border-radius: 13px; padding: 12px 14px;
@@ -1099,6 +1109,235 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
 .ut-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .ut-detail { font-size: 11.8px; color: var(--muted); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ut-acts { display: flex; gap: 6px; flex: none; }
+
+/* ───────── Plan Mode Review Card & Inline Annotations ───────── */
+.msg.plan-card .body {
+  background: var(--panel);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
+  border-radius: 14px;
+  padding: 14px 18px 14px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, .03);
+}
+.plan-badge {
+  display: inline-flex; align-items: center; gap: 4px;
+  font-size: 11.5px; font-weight: 600; letter-spacing: .01em;
+  padding: 2px 8px; border-radius: 999px;
+  background: var(--accent-weak); color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+}
+.plan-badge .ic { width: 12px; height: 12px; }
+.plan-badge.approved {
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 32%, transparent);
+}
+
+/* Inline highlighted excerpts inside Plan markdown */
+mark.plan-hl {
+  background: color-mix(in srgb, var(--warn) 26%, transparent);
+  color: inherit;
+  border-bottom: 2px solid color-mix(in srgb, var(--warn) 78%, transparent);
+  border-radius: 3px;
+  padding: 1px 0;
+  cursor: pointer;
+  transition: background .18s ease, box-shadow .18s ease;
+}
+mark.plan-hl:hover {
+  background: color-mix(in srgb, var(--warn) 40%, transparent);
+}
+mark.plan-hl.submitted {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border-bottom: 1.5px dashed color-mix(in srgb, var(--accent) 55%, transparent);
+}
+mark.plan-hl.flash, .plan-c-item.flash {
+  animation: plan-pulse .95s ease;
+}
+@keyframes plan-pulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--warn) 55%, transparent); }
+  45% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--warn) 25%, transparent); }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+sup.plan-hl-tag {
+  display: inline-flex; align-items: center; justify-content: center;
+  margin-left: 2px; padding: 0 5px; height: 16px; line-height: 16px;
+  font-size: 10.5px; font-weight: 700; font-family: var(--mono);
+  border-radius: 999px; vertical-align: super; cursor: pointer; user-select: none;
+  background: var(--warn); color: #fff;
+}
+sup.plan-hl-tag.submitted {
+  background: color-mix(in srgb, var(--accent) 75%, var(--muted));
+}
+
+/* Attached review comments tray & action bar */
+.plan-review-box {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--border-strong);
+  display: flex; flex-direction: column; gap: 10px;
+}
+.plan-comments-list {
+  display: flex; flex-direction: column; gap: 8px;
+}
+.plan-c-item {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--warn);
+  border-radius: 9px;
+  padding: 9px 11px;
+  display: flex; flex-direction: column; gap: 6px;
+  transition: border-color .15s, background .15s;
+}
+.plan-c-item.general {
+  border-left-color: var(--info);
+}
+.plan-c-item.submitted {
+  opacity: .74;
+  border-left-color: var(--accent);
+}
+.plan-c-top {
+  display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--muted);
+}
+.plan-c-num {
+  font-family: var(--mono); font-weight: 700; font-size: 11px;
+  padding: 1px 6px; border-radius: 999px;
+  background: color-mix(in srgb, var(--warn) 20%, transparent); color: var(--warn);
+}
+.plan-c-item.general .plan-c-num {
+  background: color-mix(in srgb, var(--info) 18%, transparent); color: var(--info);
+}
+.plan-c-item.submitted .plan-c-num {
+  background: var(--accent-weak); color: var(--accent);
+}
+.plan-c-kind { font-weight: 600; color: var(--muted); }
+.plan-c-status {
+  font-size: 11px; padding: 1px 6px; border-radius: 999px;
+  background: var(--accent-weak); color: var(--accent); font-weight: 600;
+}
+.plan-c-ops { margin-left: auto; display: inline-flex; gap: 4px; }
+.plan-c-op {
+  border: 0; background: transparent; color: var(--faint); cursor: pointer;
+  width: 24px; height: 24px; border-radius: 6px;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.plan-c-op:hover { background: var(--panel); color: var(--text); }
+.plan-c-op.del:hover { color: var(--err); }
+.plan-c-op .ic { width: 13px; height: 13px; }
+.plan-c-quote {
+  margin: 0; padding: 5px 9px;
+  background: var(--panel); border-radius: 6px;
+  border-left: 2px solid color-mix(in srgb, var(--warn) 65%, transparent);
+  font-size: 12.5px; line-height: 1.5; color: var(--muted);
+  cursor: pointer; white-space: pre-wrap; word-break: break-word;
+  max-height: 76px; overflow: hidden;
+}
+.plan-c-quote:hover { color: var(--text); border-left-color: var(--warn); }
+.plan-c-text {
+  font-size: 13.5px; line-height: 1.55; color: var(--text);
+  white-space: pre-wrap; word-break: break-word;
+}
+.plan-c-edit-wrap { display: flex; flex-direction: column; gap: 6px; }
+.plan-c-edit-ta, .plan-gen-ta, .plan-pop-input {
+  width: 100%; resize: vertical; min-height: 62px;
+  padding: 8px 10px; border-radius: 8px;
+  border: 1px solid var(--border-strong); background: var(--bg); color: var(--text);
+  font-size: 13.5px; line-height: 1.5; outline: none;
+}
+.plan-c-edit-ta:focus, .plan-gen-ta:focus, .plan-pop-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.plan-c-edit-acts { display: flex; justify-content: flex-end; gap: 6px; }
+
+.plan-gen-compose {
+  background: var(--panel-2); border: 1px solid var(--border);
+  border-radius: 10px; padding: 10px; display: flex; flex-direction: column; gap: 8px;
+}
+.plan-gen-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+
+.plan-actions {
+  display: flex; align-items: center; justify-content: space-between;
+  flex-wrap: wrap; gap: 8px;
+}
+.plan-acts-left, .plan-acts-right {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 7px;
+}
+.plan-tip {
+  font-size: 12px; color: var(--faint);
+}
+.plan-cnt-pill {
+  font-size: 12px; font-weight: 600; padding: 2px 9px; border-radius: 999px;
+  background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn);
+}
+.plan-btn {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 6px 12px; border-radius: 8px; font-size: 13px; font-weight: 600;
+  cursor: pointer; border: 1px solid var(--border-strong);
+  background: var(--panel-2); color: var(--text);
+  transition: background .12s, border-color .12s, color .12s, opacity .12s;
+}
+.plan-btn:hover:not(:disabled) { background: var(--panel); border-color: var(--accent); color: var(--accent); }
+.plan-btn:disabled { opacity: .45; cursor: not-allowed; }
+.plan-btn .ic { width: 14px; height: 14px; }
+.plan-btn.primary {
+  background: var(--accent); border-color: var(--accent); color: #fff;
+}
+.plan-btn.primary:hover:not(:disabled) {
+  filter: brightness(1.06); color: #fff; background: var(--accent);
+}
+.plan-btn.revise-ready {
+  background: var(--warn); border-color: var(--warn); color: #fff;
+}
+.plan-btn.revise-ready:hover:not(:disabled) {
+  filter: brightness(1.06); color: #fff; background: var(--warn);
+}
+.plan-btn.ghost {
+  background: transparent; border-color: var(--border); color: var(--muted);
+}
+.plan-btn.ghost:hover:not(:disabled) {
+  background: var(--panel-2); color: var(--text); border-color: var(--border-strong);
+}
+
+/* Floating selection pill & inline comment popover */
+.plan-sel-bar {
+  position: fixed; z-index: 95;
+  background: var(--panel); border: 1px solid var(--border-strong);
+  border-radius: 999px; padding: 3px;
+  box-shadow: var(--shadow);
+  animation: plan-fade-in .12s ease;
+}
+.plan-sel-btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  border: 0; border-radius: 999px; padding: 5px 12px;
+  background: var(--accent); color: #fff; cursor: pointer;
+  font-size: 12.5px; font-weight: 600; white-space: nowrap;
+}
+.plan-sel-btn:hover { filter: brightness(1.07); }
+.plan-sel-btn .ic { width: 13.5px; height: 13.5px; }
+
+.plan-comment-pop {
+  position: fixed; z-index: 96;
+  width: min(380px, calc(100vw - 24px));
+  background: var(--panel); border: 1px solid var(--border-strong);
+  border-radius: 13px; padding: 12px 13px;
+  box-shadow: var(--shadow);
+  display: flex; flex-direction: column; gap: 9px;
+  animation: plan-fade-in .14s ease;
+}
+@keyframes plan-fade-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.plan-pop-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.plan-pop-title { font-size: 13px; font-weight: 700; color: var(--text); }
+.plan-pop-quote {
+  margin: 0; padding: 6px 9px; border-radius: 7px;
+  background: var(--panel-2); border-left: 3px solid var(--warn);
+  font-size: 12.5px; line-height: 1.45; color: var(--muted);
+  max-height: 74px; overflow-y: auto; white-space: pre-wrap; word-break: break-word;
+}
+.plan-pop-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.plan-pop-hint { font-size: 11.5px; color: var(--faint); }
+.plan-pop-acts { display: flex; gap: 6px; }
 
 @media (max-width: 600px) { .st-grid { grid-template-columns: 1fr; gap: 0; } }
 

@@ -921,6 +921,236 @@ def test_settings_filters_example_and_placeholder_profiles(tmp_path, monkeypatch
     assert data["profiles"]["real-relay"]["api_key_configured"] is True
 
 
+def test_plan_mode_turn_done_includes_mode_and_plan_review_assets(tmp_path, monkeypatch):
+    from codelet.llm.base import LLMClient, LLMResponse
+    from codelet.system_prompt import MODE_DESCRIPTIONS
+
+    class _PlanClient(LLMClient):
+        def chat(self, *, on_text=None, **kw):
+            text = "## Implementation Plan\n\n1. Inspect module\n2. Apply change"
+            if on_text:
+                on_text(text)
+            return LLMResponse(
+                text_blocks=[text],
+                raw_content=[{"type": "text", "text": text}],
+                stop_reason="end_turn",
+            )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("codelet.agent_loop.build_client", lambda cfg: _PlanClient())
+    monkeypatch.setattr("codelet.persistence.session.SESSION_DIR", tmp_path / "sessions")
+    monkeypatch.setattr("codelet.web.server._workspace_states_file", lambda: tmp_path / "ws_states.json")
+    monkeypatch.setattr("codelet.web.server._user_settings_file", lambda: tmp_path / "settings.json")
+
+    assert "inline comments" in MODE_DESCRIPTIONS["plan"]
+
+    app = create_app(auto_refresh=False)
+    client = TestClient(app)
+
+    html = client.get("/").text
+    assert 'id="plan-sel-bar"' in html
+    assert 'id="plan-comment-pop"' in html
+
+    with client.websocket_connect("/ws") as ws:
+        for _ in range(8):
+            ws.receive_json()
+        ws.send_json({"type": "set_mode", "mode": "plan"})
+        assert ws.receive_json()["mode"] == "plan"
+        assert ws.receive_json()["type"] == "cockpit"
+
+        ws.send_json({"type": "prompt", "text": "Draft a plan"})
+        done_frame = None
+        for _ in range(30):
+            f = ws.receive_json()
+            if f["type"] == "turn_done":
+                done_frame = f
+                break
+        assert done_frame is not None
+        assert done_frame.get("mode") == "plan"
+
+
+def test_context_note_usage_ignores_anomalous_tiny_delta_tokens():
+    from codelet.config import Config
+    from codelet.context import ConversationContext
+
+    ctx = ConversationContext(Config(context_window=1_000_000))
+    ctx.set_system_prompt("You are codelet. " * 200)
+    ctx.add_user_message("Inspect the repository")
+    ctx.add_assistant_message([{"type": "tool_use", "id": "t1", "name": "bash", "input": {"command": "ls"}}])
+    ctx.add_tool_results([{"type": "tool_result", "tool_use_id": "t1", "content": "file_entry\n" * 1500}])
+
+    baseline = ctx.estimate_tokens()
+    assert baseline > 3_000
+
+    # A relay reporting uncached-only `input_tokens: 4` without `cached_tokens`
+    # must NOT collapse the context window estimate to 4 / 1.00M.
+    ctx.note_usage({"input_tokens": 4, "output_tokens": 500})
+    assert ctx._anchor is None
+    assert ctx.estimate_tokens() >= baseline
+
+    # A realistic provider total IS accepted normally.
+    ctx.note_usage({"input_tokens": 12_000, "output_tokens": 500})
+    assert ctx._anchor is not None
+    assert ctx.estimate_tokens() == 12_000
+
+
+def test_switch_away_and_back_during_running_turn_preserves_context_and_replays_live_events(tmp_path, monkeypatch):
+    import json
+    import threading
+    from codelet.llm.base import LLMClient, LLMResponse, ToolCall
+    from codelet.tools.base import Tool, ToolResult
+
+    tool_started = threading.Event()
+    release_tool = threading.Event()
+
+    class _SlowTool(Tool):
+        read_only = True
+
+        @property
+        def name(self) -> str:
+            return "slow_probe"
+
+        @property
+        def description(self) -> str:
+            return "Slow read-only probe for concurrency test."
+
+        @property
+        def input_schema(self) -> dict:
+            return {"type": "object", "properties": {}}
+
+        def execute(self, params: dict) -> ToolResult:
+            tool_started.set()
+            release_tool.wait(timeout=10.0)
+            return ToolResult(output="probe-ok")
+
+    class _TwoStepClient(LLMClient):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def chat(self, *, messages=None, on_text=None, **kw):
+            self.calls += 1
+            if self.calls == 1:
+                tc = ToolCall(id="toolu_test_1", name="slow_probe", input={})
+                return LLMResponse(
+                    text_blocks=[],
+                    tool_calls=[tc],
+                    raw_content=[{"type": "tool_use", "id": tc.id, "name": tc.name, "input": {}}],
+                    stop_reason="tool_use",
+                    usage={"input_tokens": 1000, "output_tokens": 50},
+                )
+            # Second call MUST see matching tool_use right before tool_result (no 400!).
+            assert len(messages) >= 3
+            assert messages[-2]["role"] == "assistant"
+            assert messages[-2]["content"][0]["type"] == "tool_use"
+            assert messages[-2]["content"][0]["id"] == "toolu_test_1"
+            assert messages[-1]["role"] == "user"
+            assert messages[-1]["content"][0]["type"] == "tool_result"
+            assert messages[-1]["content"][0]["tool_use_id"] == "toolu_test_1"
+            if on_text:
+                on_text("all done cleanly")
+            return LLMResponse(
+                text_blocks=["all done cleanly"],
+                raw_content=[{"type": "text", "text": "all done cleanly"}],
+                stop_reason="end_turn",
+                usage={"input_tokens": 1500, "output_tokens": 60},
+            )
+
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir()
+    (sessions_dir / "sess-b.json").write_text(json.dumps({
+        "id": "sess-b",
+        "workspace": str(tmp_path),
+        "summary": "Other conversation",
+        "system_prompt": "You are codelet.",
+        "permission_mode": "auto",
+        "messages": [
+            {"role": "user", "content": "hi B"},
+            {"role": "assistant", "content": "hello from B"},
+        ],
+        "telemetry": {"input_tokens": 400, "output_tokens": 80, "calls": 1},
+    }), encoding="utf-8")
+
+    from codelet.tools.base import ToolRegistry
+    orig_default = ToolRegistry.default
+
+    def _default_with_slow():
+        reg = orig_default()
+        reg.register(_SlowTool())
+        return reg
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("codelet.tools.base.ToolRegistry.default", classmethod(lambda cls: _default_with_slow()))
+    monkeypatch.setattr("codelet.agent_loop.build_client", lambda cfg: _TwoStepClient())
+    monkeypatch.setattr("codelet.persistence.session.SESSION_DIR", sessions_dir)
+    monkeypatch.setattr("codelet.web.server._workspace_states_file", lambda: tmp_path / "ws_states.json")
+    monkeypatch.setattr("codelet.web.server._user_settings_file", lambda: tmp_path / "settings.json")
+
+    app = create_app(auto_refresh=False)
+    client = TestClient(app)
+
+    with client.websocket_connect("/ws") as ws:
+        for _ in range(8):
+            ws.receive_json()
+        ws.send_json({"type": "set_mode", "mode": "auto"})
+        ws.receive_json()
+        ws.receive_json()
+
+        # 1. Start turn in Session A; wait until slow_probe is running mid-turn.
+        ws.send_json({"type": "prompt", "text": "run slow probe"})
+        sid_a = None
+        for _ in range(30):
+            f = ws.receive_json()
+            if f["type"] == "sessions_changed" and f.get("active_session_id"):
+                sid_a = f["active_session_id"]
+            if f["type"] == "tool_start" and f.get("name") == "slow_probe":
+                break
+        assert sid_a
+        assert tool_started.wait(timeout=5.0)
+
+        # 2. Switch to Session B while Session A is still running!
+        ws.send_json({"type": "resume", "id": "sess-b"})
+        res_b = None
+        for _ in range(10):
+            f = ws.receive_json()
+            if f["type"] == "resumed":
+                res_b = f
+            if f["type"] == "cockpit" and res_b is not None:
+                break
+        assert res_b is not None
+        assert res_b["id"] == "sess-b"
+        assert res_b["busy"] is False
+        assert sid_a in res_b.get("running_sessions", [])
+
+        # 3. Switch BACK to Session A while it is STILL running!
+        ws.send_json({"type": "resume", "id": sid_a})
+        res_a = None
+        for _ in range(10):
+            f = ws.receive_json()
+            if f["type"] == "resumed":
+                res_a = f
+            if f["type"] == "cockpit" and res_a is not None:
+                break
+        assert res_a is not None
+        assert res_a["id"] == sid_a
+        assert res_a["busy"] is True
+        assert any(e.get("type") == "tool_start" and e.get("name") == "slow_probe" for e in res_a["live_events"])
+
+        # 4. Release tool -> Session A finishes cleanly with NO 400 error and streams final text!
+        release_tool.set()
+        seen_text = ""
+        seen_err = None
+        for _ in range(30):
+            f = ws.receive_json()
+            if f["type"] == "text_delta":
+                seen_text += f.get("text", "")
+            if f["type"] == "error":
+                seen_err = f.get("message")
+            if f["type"] == "turn_done":
+                break
+        assert seen_err is None
+        assert "all done cleanly" in seen_text
+
+
 
 
 

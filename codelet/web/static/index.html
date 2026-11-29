@@ -939,6 +939,29 @@
     </div>
   </div>
 
+  <!-- Plan mode: floating highlight-to-comment pill & inline comment popover -->
+  <div id="plan-sel-bar" class="plan-sel-bar hidden" role="toolbar" aria-label="Plan annotation">
+    <button id="plan-sel-btn" class="plan-sel-btn" type="button">
+      <svg class="ic" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+      <span data-i18n="plan.sel_add">添加划线评论</span>
+    </button>
+  </div>
+  <div id="plan-comment-pop" class="plan-comment-pop hidden" role="dialog" aria-label="Add plan comment">
+    <div class="plan-pop-head">
+      <span class="plan-pop-title" data-i18n="plan.pop_title">添加划线批注</span>
+      <button id="plan-pop-close" class="ut-close" type="button" aria-label="Close">×</button>
+    </div>
+    <blockquote id="plan-pop-quote" class="plan-pop-quote"></blockquote>
+    <textarea id="plan-pop-input" class="plan-pop-input" rows="3" data-i18n-ph="plan.pop_ph" placeholder="输入对该片段的修改意见或补充说明… (Ctrl+Enter 添加)"></textarea>
+    <div class="plan-pop-foot">
+      <span class="plan-pop-hint mono">Ctrl+Enter</span>
+      <div class="plan-pop-acts">
+        <button id="plan-pop-cancel" class="btn ghost sm" type="button" data-i18n="common.cancel">取消</button>
+        <button id="plan-pop-add" class="btn primary sm" type="button" data-i18n="plan.add_btn">添加评论</button>
+      </div>
+    </div>
+  </div>
+
   <script src="/static/app.js"></script>
 </body>
 </html>

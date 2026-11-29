@@ -254,15 +254,45 @@ class WebSocketSink:
 
     Sink methods run on the event-loop thread but WebSocket sends are async, so we
     only enqueue here; a single sender task drains the queue in order.
+
+    When the user switches to another conversation while this sink's turn is still
+    running, `attached` is flipped to False: frames stop going to the active UI
+    transcript and are buffered in `turn_events` (with consecutive text/reasoning
+    deltas coalesced) so switching back replays the in-flight turn seamlessly.
     """
 
     wants_stream = True
 
     def __init__(self, outbound: "asyncio.Queue[dict[str, Any]]") -> None:
         self._out = outbound
+        self.attached: bool = True
+        self.recording: bool = False
+        self.turn_events: list[dict[str, Any]] = []
+
+    def start_turn(self) -> None:
+        self.turn_events = []
+        self.recording = True
+
+    def end_turn(self) -> None:
+        self.turn_events = []
+        self.recording = False
 
     def _emit(self, frame: dict[str, Any]) -> None:
-        self._out.put_nowait(frame)
+        if self.recording:
+            ftype = frame.get("type")
+            if (
+                ftype in ("text_delta", "reasoning_delta")
+                and self.turn_events
+                and self.turn_events[-1].get("type") == ftype
+            ):
+                self.turn_events[-1] = {
+                    **self.turn_events[-1],
+                    "text": str(self.turn_events[-1].get("text") or "") + str(frame.get("text") or ""),
+                }
+            else:
+                self.turn_events.append(dict(frame))
+        if self.attached:
+            self._out.put_nowait(frame)
 
     def text_delta(self, text: str) -> None:
         self._emit({"type": "text_delta", "text": text})
@@ -415,6 +445,33 @@ def _git_file_diff(rel_path: str, cwd: Path | None = None) -> dict[str, Any]:
     return {"path": rel, "diff": diff_text or "(no diff)"}
 
 
+class _BgSession:
+    """Detached in-flight session kept alive when the user switches conversations."""
+
+    def __init__(
+        self,
+        *,
+        session_id: str,
+        agent: AgentLoop,
+        store: SessionStore,
+        sink: WebSocketSink,
+        workspace: str,
+        task: asyncio.Task[Any] | None,
+        title_finalized: bool,
+        base_msg_count: int,
+        pending_user_text: str,
+    ) -> None:
+        self.session_id = session_id
+        self.agent = agent
+        self.store = store
+        self.sink = sink
+        self.workspace = workspace
+        self.task = task
+        self.title_finalized = title_finalized
+        self.base_msg_count = base_msg_count
+        self.pending_user_text = pending_user_text
+
+
 class Connection:
     """Per-WebSocket state: its agent, outbound queue, and pending approvals."""
 
@@ -442,6 +499,9 @@ class Connection:
         self.pending: dict[str, asyncio.Future[bool]] = {}
         self.busy = False
         self._active_turn_task: asyncio.Task[Any] | None = None
+        self._bg_sessions: dict[str, _BgSession] = {}
+        self._turn_base_msg_count: int = 0
+        self._turn_user_text: str = ""
         self._btw_history: list[dict[str, str]] = []
         # State that survives an agent rebuild (new chat / workspace switch).
         self.model: str | None = None      # None -> restore workspace/default pref or .env/profile default
@@ -452,6 +512,37 @@ class Connection:
         self.agent: AgentLoop = None  # type: ignore[assignment]
         self._last_catalog_error: str | None = None
         self._build()
+
+    def _running_session_ids(self) -> list[str]:
+        ids = list(self._bg_sessions.keys())
+        if self.busy and self.store is not None and self.store.id not in ids:
+            ids.append(self.store.id)
+        return ids
+
+    def _detach_foreground_if_busy(self) -> bool:
+        """Move an actively running foreground turn into `_bg_sessions` so switching
+        conversations never mutates its live context or interrupts its tools."""
+        if not self.busy or self.store is None:
+            return False
+        sid = self.store.id
+        self.sink.attached = False
+        self._bg_sessions[sid] = _BgSession(
+            session_id=sid,
+            agent=self.agent,
+            store=self.store,
+            sink=self.sink,
+            workspace=self.workspace,
+            task=self._active_turn_task,
+            title_finalized=self._title_finalized,
+            base_msg_count=self._turn_base_msg_count,
+            pending_user_text=self._turn_user_text,
+        )
+        self.sink = WebSocketSink(self.outbound)
+        self.busy = False
+        self._active_turn_task = None
+        self._turn_base_msg_count = 0
+        self._turn_user_text = ""
+        return True
 
     # ---- agent wiring ----
 
@@ -816,58 +907,111 @@ class Connection:
         self.busy = True
         self._active_turn_task = asyncio.current_task()
 
+        # Bind run-scoped references so detaching this session to background while
+        # the user views another conversation never cross-contaminates state.
+        run_agent = self.agent
+        run_store = self.store
+        run_sink = self.sink
+        run_sid = run_store.id if run_store is not None else ""
+        self._turn_base_msg_count = len(run_agent.context.messages)
+        self._turn_user_text = text or prompt
+        run_sink.start_turn()
+
         # Immediately persist & announce a brand-new conversation so it appears in the
         # left sidebar right away, then asynchronously generate a concise LLM title.
-        is_first_turn = len(self.agent.context.messages) == 0 and not self._title_finalized
-        if self.store is not None:
+        is_first_turn = len(run_agent.context.messages) == 0 and not self._title_finalized
+        if run_store is not None:
             with contextlib.suppress(Exception):
-                self.store.record(self.agent, initial_prompt=text or prompt)
-            self.send({"type": "sessions_changed", "active_session_id": self.store.id})
+                run_store.record(run_agent, initial_prompt=text or prompt)
+            self.send({
+                "type": "sessions_changed",
+                "active_session_id": run_store.id,
+                "running_sessions": self._running_session_ids(),
+            })
             if is_first_turn and (text or "").strip():
                 asyncio.create_task(
-                    self._generate_session_title(self.store.id, text.strip(), self.workspace)
+                    self._generate_session_title(run_store.id, text.strip(), self.workspace)
                 )
 
         # Snapshot tool, skill & panel sets so we can refresh the sidebar/inspector
         # if the turn changed them (`create_tool`, `create_plugin_pack`, `install_skill`, `skill-creator`).
-        tools_before = set(self.agent.registry.names())
-        skills_before = {(s["name"], s["source"], s.get("category", "")) for s in self.agent.skills_state()}
-        panels_before = [p["id"] for p in self.agent.panels_state()]
-        plugins_before = [p["name"] for p in self.agent.plugins_state() if p["enabled"]]
+        tools_before = set(run_agent.registry.names())
+        skills_before = {(s["name"], s["source"], s.get("category", "")) for s in run_agent.skills_state()}
+        panels_before = [p["id"] for p in run_agent.panels_state()]
+        plugins_before = [p["name"] for p in run_agent.plugins_state() if p["enabled"]]
+        bg_error: str | None = None
+        bg_cancelled = False
         try:
-            await self.agent.run_async(prompt, images=images or None)
-            self.send({"type": "telemetry", **self.agent.telemetry.snapshot()})
-            if self.store is not None:
+            await run_agent.run_async(prompt, images=images or None)
+            if run_store is not None:
                 with contextlib.suppress(Exception):
-                    self.store.record(self.agent)
-                self.send({"type": "sessions_changed", "active_session_id": self.store.id})
+                    run_store.record(run_agent)
+            if self.agent is run_agent:
+                self.send({"type": "telemetry", **run_agent.telemetry.snapshot()})
+                if run_store is not None:
+                    self.send({
+                        "type": "sessions_changed",
+                        "active_session_id": run_store.id,
+                        "running_sessions": [s for s in self._running_session_ids() if s != run_sid],
+                    })
         except asyncio.CancelledError:
-            if self.store is not None and self.agent.context.messages:
+            bg_cancelled = True
+            if run_store is not None and run_agent.context.messages:
                 with contextlib.suppress(Exception):
-                    self.store.record(self.agent)
-                self.send({"type": "sessions_changed", "active_session_id": self.store.id})
-            self.send({"type": "turn_cancelled"})
-            self.send({"type": "notice", "message": "Stopped by user.", "level": "warn"})
+                    run_store.record(run_agent)
+            if self.agent is run_agent:
+                if run_store is not None and run_agent.context.messages:
+                    self.send({
+                        "type": "sessions_changed",
+                        "active_session_id": run_store.id,
+                        "running_sessions": [s for s in self._running_session_ids() if s != run_sid],
+                    })
+                self.send({"type": "turn_cancelled"})
+                self.send({"type": "notice", "message": "Stopped by user.", "level": "warn"})
         except Exception as exc:  # never kill the socket on a turn error
-            self.send({"type": "error", "message": f"{type(exc).__name__}: {exc}"})
+            bg_error = f"{type(exc).__name__}: {exc}"
+            if run_store is not None and run_agent.context.messages:
+                with contextlib.suppress(Exception):
+                    run_store.record(run_agent)
+            if self.agent is run_agent:
+                self.send({"type": "error", "message": bg_error})
         finally:
-            self.busy = False
-            self._active_turn_task = None
-            # Push updated capability frames only when the sets actually changed.
-            if set(self.agent.registry.names()) != tools_before:
-                self.send({"type": "tools", "tools": self.agent.tools_state()})
-            skills_after = self.agent.skills_state()
-            plugins_after = self.agent.plugins_state()
-            if {(s["name"], s["source"], s.get("category", "")) for s in skills_after} != skills_before:
-                self.send({"type": "skills", "skills": skills_after})
-            if [p["name"] for p in plugins_after if p["enabled"]] != plugins_before:
-                self.send({"type": "plugins", "plugins": plugins_after})
-                self.send({"type": "commands", "commands": self._commands_data()})
-            panels_after = self.agent.panels_state()
-            if [p["id"] for p in panels_after] != panels_before:
-                self.send({"type": "panels", "panels": panels_after})
-            self.send({"type": "cockpit", **self._cockpit_snapshot()})
-            self.send({"type": "turn_done"})
+            run_sink.end_turn()
+            self._bg_sessions.pop(run_sid, None)
+            is_foreground = self.agent is run_agent
+            if is_foreground:
+                self.busy = False
+                self._active_turn_task = None
+                self._turn_base_msg_count = 0
+                self._turn_user_text = ""
+                # Push updated capability frames only when the sets actually changed.
+                if set(run_agent.registry.names()) != tools_before:
+                    self.send({"type": "tools", "tools": run_agent.tools_state()})
+                skills_after = run_agent.skills_state()
+                plugins_after = run_agent.plugins_state()
+                if {(s["name"], s["source"], s.get("category", "")) for s in skills_after} != skills_before:
+                    self.send({"type": "skills", "skills": skills_after})
+                if [p["name"] for p in plugins_after if p["enabled"]] != plugins_before:
+                    self.send({"type": "plugins", "plugins": plugins_after})
+                    self.send({"type": "commands", "commands": self._commands_data()})
+                panels_after = run_agent.panels_state()
+                if [p["id"] for p in panels_after] != panels_before:
+                    self.send({"type": "panels", "panels": panels_after})
+                self.send({"type": "cockpit", **self._cockpit_snapshot()})
+                self.send({"type": "turn_done", "mode": run_agent.config.permission_mode.value})
+            else:
+                with contextlib.suppress(Exception):
+                    run_agent._applied_plugins.dispose_all(run_agent.registry)
+                self.send({
+                    "type": "sessions_changed",
+                    "active_session_id": self.store.id if self.store is not None else None,
+                    "running_sessions": self._running_session_ids(),
+                })
+                label = (run_store.title if run_store and run_store.title else run_sid) or "background"
+                if bg_error:
+                    self.send({"type": "notice", "message": f"后台对话「{label}」出错: {bg_error}", "level": "warn"})
+                elif not bg_cancelled:
+                    self.send({"type": "notice", "message": f"后台对话「{label}」已完成", "level": "info"})
 
     def _cancel_turn(self) -> None:
         """Stop an in-flight main turn and reject any pending approval prompt."""
@@ -1210,11 +1354,14 @@ class Connection:
         self.send({"type": "cockpit", **self._cockpit_snapshot()})
 
     def _new_conversation(self) -> None:
-        """Fresh agent + new session id in the same workspace, keeping model/mode."""
-        with contextlib.suppress(Exception):
-            self.agent._applied_plugins.dispose_all(self.agent.registry)
+        """Fresh agent + new session id in the same workspace, keeping model/mode.
+        If the current session is running, detach it cleanly into `_bg_sessions`."""
+        detached = self._detach_foreground_if_busy()
+        if not detached:
+            with contextlib.suppress(Exception):
+                self.agent._applied_plugins.dispose_all(self.agent.registry)
         self._build()
-        self.send({"type": "cleared"})
+        self.send({"type": "cleared", "running_sessions": self._running_session_ids()})
         self.send({"type": "profile", **self._profile_data()})
         self.send({"type": "workspace", **self._workspace_data()})
         self.send({"type": "tools", "tools": self.agent.tools_state()})
@@ -1236,6 +1383,10 @@ class Connection:
         if not p.is_dir():
             self.send({"type": "error", "message": f"not a directory: {path}"})
             return
+        detached = self._detach_foreground_if_busy()
+        if not detached:
+            with contextlib.suppress(Exception):
+                self.agent._applied_plugins.dispose_all(self.agent.registry)
         try:
             os.chdir(str(p))
         except OSError as exc:
@@ -1243,7 +1394,7 @@ class Connection:
             return
         self.workspace = os.getcwd()
         self._build()
-        self.send({"type": "cleared"})
+        self.send({"type": "cleared", "running_sessions": self._running_session_ids()})
         self.send({"type": "workspace", **self._workspace_data()})
         self.send({"type": "profile", **self._profile_data()})
         self.send({"type": "tools", "tools": self.agent.tools_state()})
@@ -1254,7 +1405,7 @@ class Connection:
         self.send({"type": "telemetry", **self.agent.telemetry.snapshot()})
         self.send({"type": "cockpit", **self._cockpit_snapshot()})
         self.send({"type": "panels", "panels": self.agent.panels_state()})
-        self.send({"type": "sessions_changed"})
+        self.send({"type": "sessions_changed", "running_sessions": self._running_session_ids()})
 
     def _set_profile(self, name: str) -> None:
         # Rebuild the client under the new profile, keep the conversation/context.
@@ -1277,6 +1428,52 @@ class Connection:
             self.send({"type": "error", "message": f"profile switch failed: {exc}"})
 
     def _resume(self, session_id: str) -> None:
+        # Clicking the currently active running session is a safe no-op (never
+        # overwrite its in-flight live context from a stale disk snapshot!).
+        if self.busy and self.store is not None and self.store.id == session_id:
+            return
+
+        # Re-attaching to a session that is still actively running in the background.
+        if session_id in self._bg_sessions:
+            detached = self._detach_foreground_if_busy()
+            if not detached:
+                with contextlib.suppress(Exception):
+                    self.agent._applied_plugins.dispose_all(self.agent.registry)
+            bg = self._bg_sessions.pop(session_id)
+            if bg.workspace and os.path.normcase(bg.workspace) != os.path.normcase(self.workspace):
+                wp = Path(bg.workspace)
+                if wp.is_dir():
+                    with contextlib.suppress(OSError):
+                        os.chdir(str(wp))
+                        self.workspace = os.getcwd()
+            self.agent = bg.agent
+            self.store = bg.store
+            self.sink = bg.sink
+            self._active_turn_task = bg.task
+            self.busy = bg.task is not None and not bg.task.done()
+            self._title_finalized = bg.title_finalized
+            self._turn_base_msg_count = bg.base_msg_count
+            self._turn_user_text = bg.pending_user_text
+
+            base_msgs = _transcript(self.agent.context.messages[: bg.base_msg_count])
+            if bg.pending_user_text:
+                base_msgs.append({"role": "user", "text": bg.pending_user_text, "tools": [], "steps": []})
+            live_events = list(bg.sink.turn_events)
+            bg.sink.attached = True
+
+            self.send({
+                "type": "resumed",
+                "id": session_id,
+                "messages": base_msgs,
+                "busy": self.busy,
+                "live_events": live_events,
+                "running_sessions": self._running_session_ids(),
+            })
+            self.send({"type": "todos", "todos": self.agent.todos_state()})
+            self.send({"type": "telemetry", **self.agent.telemetry.snapshot()})
+            self.send({"type": "cockpit", **self._cockpit_snapshot()})
+            return
+
         try:
             snapshot = load_session(session_id)
         except FileNotFoundError:
@@ -1285,21 +1482,30 @@ class Connection:
         except Exception as exc:
             self.send({"type": "error", "message": f"resume failed: {exc}"})
             return
+
+        # If the current foreground turn is still running, detach it cleanly and
+        # build a fresh foreground agent so `restore_into` never mutates it!
+        detached = self._detach_foreground_if_busy()
         snap_ws = (snapshot.get("workspace") or "").strip()
+        ws_changed = False
         if snap_ws and os.path.normcase(snap_ws) != os.path.normcase(self.workspace):
             wp = Path(snap_ws)
             if wp.is_dir():
                 with contextlib.suppress(OSError):
                     os.chdir(str(wp))
                     self.workspace = os.getcwd()
-                    self._build()
-                    self.send({"type": "workspace", **self._workspace_data()})
-                    self.send({"type": "profile", **self._profile_data()})
-                    self.send({"type": "tools", "tools": self.agent.tools_state()})
-                    self.send({"type": "skills", "skills": self.agent.skills_state()})
-                    self.send({"type": "plugins", "plugins": self.agent.plugins_state()})
-                    self.send({"type": "commands", "commands": self._commands_data()})
-                    self.send({"type": "sessions_changed"})
+                    ws_changed = True
+        if ws_changed or detached:
+            self._build()
+        if ws_changed:
+            self.send({"type": "workspace", **self._workspace_data()})
+            self.send({"type": "profile", **self._profile_data()})
+            self.send({"type": "tools", "tools": self.agent.tools_state()})
+            self.send({"type": "skills", "skills": self.agent.skills_state()})
+            self.send({"type": "plugins", "plugins": self.agent.plugins_state()})
+            self.send({"type": "commands", "commands": self._commands_data()})
+            self.send({"type": "sessions_changed", "running_sessions": self._running_session_ids()})
+
         restore_into(self.agent, snapshot)
         self.store = SessionStore(
             session_id=session_id,
@@ -1307,8 +1513,14 @@ class Connection:
             title=snapshot.get("summary") or None,
         )
         self._title_finalized = True
-        self.send({"type": "resumed", "id": session_id,
-                   "messages": _transcript(self.agent.context.messages)})
+        self.send({
+            "type": "resumed",
+            "id": session_id,
+            "messages": _transcript(self.agent.context.messages),
+            "busy": False,
+            "live_events": [],
+            "running_sessions": self._running_session_ids(),
+        })
         self.send({"type": "todos", "todos": self.agent.todos_state()})
         self.send({"type": "telemetry", **self.agent.telemetry.snapshot()})
         self.send({"type": "cockpit", **self._cockpit_snapshot()})
@@ -2592,6 +2804,14 @@ def create_app(
             for conn in list(connections):
                 if conn.store is not None and conn.store.id == sid:
                     return conn._cockpit_snapshot()
+                bg = conn._bg_sessions.get(sid)
+                if bg is not None:
+                    rt = getattr(bg.agent, "_cockpit", None)
+                    if rt is not None:
+                        snap_live = rt.snapshot()
+                        snap_live["session_id"] = sid
+                        snap_live["viewing_history"] = False
+                        return snap_live
             from ..context import ConversationContext
             from ..plugins.builtin.cockpit import CockpitStore
             from ..telemetry import Telemetry
@@ -2608,11 +2828,12 @@ def create_app(
             ctx_obj = ConversationContext(config=Config(context_window=limit))
             ctx_obj.set_system_prompt(sys_prompt)
             ctx_obj.messages = list(msgs)
-            if hist_tele.turns:
-                last_t = hist_tele.turns[-1]
-                last_ctx = last_t.context_tokens or last_t.input_tokens
+            for row in reversed(hist_tele.turns):
+                last_ctx = row.context_tokens or row.input_tokens
                 if last_ctx > 0:
                     ctx_obj.note_usage({"total_input_tokens": last_ctx, "input_tokens": last_ctx})
+                    if ctx_obj._anchor is not None:
+                        break
             ctx_info = ctx_obj.breakdown()
             from ..persistence.session import count_tool_calls
             saved_tc = snap.get("tool_call_counts")
@@ -2736,6 +2957,12 @@ def create_app(
             sender_task.cancel()
             for t in tasks:
                 t.cancel()
+            for bg in list(conn._bg_sessions.values()):
+                if bg.task is not None and not bg.task.done():
+                    bg.task.cancel()
+                with contextlib.suppress(Exception):
+                    bg.agent._applied_plugins.dispose_all(bg.agent.registry)
+            conn._bg_sessions.clear()
             with contextlib.suppress(Exception):
                 conn.agent._applied_plugins.dispose_all(conn.agent.registry)
 

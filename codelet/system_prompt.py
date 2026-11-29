@@ -47,7 +47,13 @@ MODE_DESCRIPTIONS = {
     "normal": "In NORMAL mode, file edits preview a diff for approval while standard safe commands run automatically.",
     "ask": "In ASK mode, file edits and non-read-only commands require explicit user confirmation.",
     "auto": "In AUTO mode, all operations are auto-approved except hard-denied dangerous patterns.",
-    "plan": "In PLAN mode, only read-only operations are allowed; writes are blocked.",
+    "plan": (
+        "In PLAN mode, only read-only operations are allowed; writes are blocked. "
+        "Inspect the codebase as needed, then present a clear, structured implementation plan "
+        "(using concise Markdown headings, target files, ordered steps, risks/trade-offs, and a verification plan) "
+        "so the user can review it, attach inline comments on specific excerpts to request revisions, "
+        "or approve it to begin execution."
+    ),
 }
 
 
