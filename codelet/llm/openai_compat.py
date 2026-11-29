@@ -39,6 +39,36 @@ from typing import Any, Callable
 from .base import LLMClient, LLMResponse, ToolCall
 
 
+def _field(obj: Any, name: str) -> Any:
+    """Read a usage field from a dict or an SDK model (incl. pydantic extra fields)."""
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        return obj.get(name)
+    val = getattr(obj, name, None)
+    if val is None:
+        extra = getattr(obj, "model_extra", None)
+        if isinstance(extra, dict):
+            val = extra.get(name)
+    return val
+
+
+def _has_field(obj: Any, *names: str) -> bool:
+    return any(_field(obj, n) is not None for n in names)
+
+
+def _int_field(obj: Any, *names: str) -> int:
+    """First non-zero integer among `names` (0 if none)."""
+    for n in names:
+        try:
+            v = int(_field(obj, n) or 0)
+        except (TypeError, ValueError):
+            v = 0
+        if v:
+            return v
+    return 0
+
+
 class OpenAICompatClient(LLMClient):
     provider_name = "openai"
 
@@ -227,47 +257,50 @@ class OpenAICompatClient(LLMClient):
 
     @staticmethod
     def _extract_usage(usage_obj: Any) -> dict[str, Any]:
-        ipt = int(getattr(usage_obj, "prompt_tokens", 0) or 0)
-        out_tok = int(getattr(usage_obj, "completion_tokens", 0) or 0)
+        ipt = int(_field(usage_obj, "prompt_tokens") or 0)
+        out_tok = int(_field(usage_obj, "completion_tokens") or 0)
         usage: dict[str, Any] = {
             "input_tokens": ipt,
             "output_tokens": out_tok,
         }
-        details = getattr(usage_obj, "prompt_tokens_details", None)
+        details = _field(usage_obj, "prompt_tokens_details")
         details_cached = 0
         details_write = 0
+        # Anthropic-style cache-write fields some relays (e.g. ZenMux) put inside
+        # prompt_tokens_details. Their presence also means `prompt_tokens` is the
+        # *uncached* remainder (Anthropic accounting), not an inclusive total.
+        anthropic_details = False
         if details is not None:
-            details_cached = int(
-                getattr(details, "cached_tokens", 0)
-                or getattr(details, "cache_read_tokens", 0)
-                or (
-                    (details.get("cached_tokens") or details.get("cache_read_tokens") or 0)
-                    if isinstance(details, dict)
-                    else 0
-                )
-                or 0
+            details_cached = _int_field(details, "cached_tokens", "cache_read_tokens")
+            details_write = _int_field(
+                details, "cache_creation_tokens", "cache_write_tokens",
+                "cacheCreationInputTokens", "cache_creation_input_tokens",
             )
-            details_write = int(
-                getattr(details, "cache_creation_tokens", 0)
-                or getattr(details, "cache_write_tokens", 0)
-                or (
-                    (details.get("cache_creation_tokens") or details.get("cache_write_tokens") or 0)
-                    if isinstance(details, dict)
-                    else 0
-                )
-                or 0
+            ephemeral = (_int_field(details, "ephemeral_5m_input_tokens")
+                         + _int_field(details, "ephemeral_1h_input_tokens"))
+            details_write = details_write or ephemeral
+            anthropic_details = _has_field(
+                details, "cacheCreationInputTokens", "cache_creation_input_tokens",
+                "ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens",
             )
+        # Relay-reported billed cost (ZenMux: usage.cost as a decimal string).
+        provider_cost = _field(usage_obj, "cost")
+        if provider_cost not in (None, ""):
+            try:
+                usage["provider_cost_usd"] = float(provider_cost)
+            except (TypeError, ValueError):
+                pass
         anthropic_cached = int(
-            getattr(usage_obj, "cache_read_input_tokens", 0)
-            or getattr(usage_obj, "cache_read_tokens", 0)
+            _field(usage_obj, "cache_read_input_tokens")
+            or _field(usage_obj, "cache_read_tokens")
             or 0
         )
         cached = details_cached or anthropic_cached
         if cached:
             usage["cache_read_tokens"] = cached
         cache_write = int(
-            getattr(usage_obj, "cache_creation_input_tokens", 0)
-            or getattr(usage_obj, "cache_write_tokens", 0)
+            _field(usage_obj, "cache_creation_input_tokens")
+            or _field(usage_obj, "cache_write_tokens")
             or details_write
             or 0
         )
@@ -278,7 +311,7 @@ class OpenAICompatClient(LLMClient):
         # Claude-passthrough relays often report uncached-only `prompt_tokens`
         # alongside Anthropic cache fields (or `prompt_tokens < cached + cache_write`).
         if (cached + cache_write) > 0:
-            is_exclusive = (ipt < cached + cache_write) or (
+            is_exclusive = anthropic_details or (ipt < cached + cache_write) or (
                 details_cached == 0 and (anthropic_cached > 0 or cache_write > 0)
             )
             if is_exclusive:

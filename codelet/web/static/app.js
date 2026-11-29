@@ -135,6 +135,11 @@ const I18N = {
     "st.gen.max_turns": "单轮最大工具步数 (max_turns)",
     "st.gen.max_tokens": "单次最大输出 Token (max_tokens)",
     "st.gen.ctx_win": "默认上下文窗口 (context_window)",
+    "st.mod.cost_source": "花费来源",
+    "st.mod.cost_auto": "自动：优先用中转站返回的计费，没有则按价格表估算",
+    "st.mod.cost_estimate": "始终按价格表估算（中转站按人民币 / 积分计费时选这个）",
+    "st.mod.cost_provider": "只用中转站返回的计费，没有就不计",
+    "st.mod.cost_hint": "Anthropic / OpenAI 官方 API 不返回金额，会按价格表估算；订阅账号不按 token 计费，显示的金额仅为按 API 价格折算。",
     "st.gen.compact_ratio": "自动压缩阈值比例 (0.30 ~ 0.95)",
     "st.gen.keep_recent": "压缩保留最近消息数 (compact_keep_recent)",
     "st.gen.max_ctx_msgs": "上下文消息条数上限 (max_context_messages)",
@@ -279,6 +284,11 @@ const I18N = {
     "st.gen.max_turns": "Max tool steps per turn (max_turns)",
     "st.gen.max_tokens": "Max output tokens (max_tokens)",
     "st.gen.ctx_win": "Default context window (context_window)",
+    "st.mod.cost_source": "Spend source",
+    "st.mod.cost_auto": "Auto: provider-reported cost when available, else estimate",
+    "st.mod.cost_estimate": "Always estimate from the price table (use for relays billing in CNY / credits)",
+    "st.mod.cost_provider": "Only provider-reported cost; leave unpriced otherwise",
+    "st.mod.cost_hint": "Official Anthropic / OpenAI APIs don't return a cost, so it is estimated. Subscriptions aren't billed per token; amounts are API-price equivalents.",
     "st.gen.compact_ratio": "Auto-compact threshold (0.30 ~ 0.95)",
     "st.gen.keep_recent": "Keep recent messages on compact (compact_keep_recent)",
     "st.gen.max_ctx_msgs": "Max context messages ceiling (max_context_messages)",
@@ -1031,12 +1041,13 @@ function onThinking(on) {
 }
 function onTelemetry(ev) {
   const t = ev.turn || {}, s = ev.session || {};
-  const costText = s.cost_usd == null ? "n/a" : "~$" + s.cost_usd.toFixed(4);
+  const costText = fmtCostWithBasis(s.cost_usd, s.cost_basis);
   const totSessTok = (s.input_tokens || 0) + (s.output_tokens || 0);
   // Compact inline numbers in topbar so narrow panes never clip
   $("tt-in").textContent = fmtCompact(t.input_tokens); $("tt-out").textContent = fmtCompact(t.output_tokens);
   $("ts-in").textContent = fmtCompact(s.input_tokens); $("ts-out").textContent = fmtCompact(s.output_tokens);
   $("ts-cost").textContent = costText;
+  $("ts-cost").title = costBasisLabel(s.cost_basis, true);
   if ($("ts-short-tok")) $("ts-short-tok").textContent = fmtCompact(totSessTok);
   if ($("ts-short-cost")) $("ts-short-cost").textContent = costText;
   // Exact comma-formatted numbers in the expandable popover
@@ -1402,11 +1413,26 @@ function onCockpit(ev, { fromHistory = false } = {}) {
   $("ckSpdAvg").textContent = perf.avg_speed_tps != null ? `${perf.avg_speed_tps} / ${perf.peak_speed_tps} t/s` : "—";
   renderTrendChart(perf.series || []);
 
+  // "N calls · X tok" as two wrap-able chunks + a token breakdown tooltip.
+  function renderSpendSub(node, b) {
+    if (!node) return;
+    b = b || {};
+    const ipt = b.input_tokens || 0, out = b.output_tokens || 0;
+    const cr = b.cache_read_tokens || 0, cw = b.cache_write_tokens || 0;
+    node.textContent = "";
+    node.appendChild(el("span", "", `${b.calls || 0} calls`));
+    node.appendChild(el("span", "", `· ${fmtCompact(ipt + out)} tok`));
+    const fmt = (n) => Number(n).toLocaleString();
+    node.title = currentLang === "en"
+      ? `Total ${fmt(ipt + out)} tokens\nInput ${fmt(ipt)} (cache read ${fmt(cr)}, cache write ${fmt(cw)}, uncached ${fmt(Math.max(0, ipt - cr - cw))})\nOutput ${fmt(out)}`
+      : `合计 ${fmt(ipt + out)} tokens\n输入 ${fmt(ipt)}（缓存读 ${fmt(cr)}，缓存写 ${fmt(cw)}，未缓存 ${fmt(Math.max(0, ipt - cr - cw))}）\n输出 ${fmt(out)}`;
+  }
+
   // Card 4: Usage & spend (provider-agnostic)
-  $("ckTodaySpend").textContent = fmtUsd(usage.today?.cost_usd || 0);
-  $("ckTodayCalls").textContent = `${usage.today?.calls || 0} calls · ${fmtCompact((usage.today?.input_tokens || 0) + (usage.today?.output_tokens || 0))} tok`;
-  $("ckWeekSpend").textContent = fmtUsd(usage.last_7d?.cost_usd || 0);
-  $("ckWeekCalls").textContent = `${usage.last_7d?.calls || 0} calls · ${fmtCompact((usage.last_7d?.input_tokens || 0) + (usage.last_7d?.output_tokens || 0))} tok`;
+  renderSpendValue($("ckTodaySpend"), usage.today);
+  renderSpendSub($("ckTodayCalls"), usage.today);
+  renderSpendValue($("ckWeekSpend"), usage.last_7d);
+  renderSpendSub($("ckWeekCalls"), usage.last_7d);
   $("ckAllTime").textContent = `累计 ${fmtUsd(usage.all_time?.cost_usd || 0)}`;
   renderSpendVisuals(usage);
 }
@@ -1477,6 +1503,38 @@ function renderTrendChart(series) {
     dots;
 }
 
+// Cost provenance: "provider" = billed amount reported by the relay, "estimate" =
+// price table, "mixed", "partial" (some calls unpriced), "none" (nothing priced).
+function costBasisLabel(basis, long = false) {
+  const en = currentLang === "en";
+  const L = {
+    provider: en ? ["billed", "Billed amount reported by the provider"] : ["实际", "中转站返回的实际计费金额"],
+    estimate: en ? ["est.", "Estimated from the model price table"] : ["估算", "按模型价格表估算（服务商未返回计费金额）"],
+    mixed: en ? ["partly est.", "Part billed by the provider, part estimated from the price table"] : ["含估算", "部分为中转站实际计费，部分按价格表估算"],
+    partial: en ? ["incomplete", "Some calls have no price (model missing from the price table) and are counted as $0"] : ["部分无定价", "部分调用的模型没有定价，按 $0 计入，实际花费更高"],
+    none: en ? ["unpriced", "No price available for these calls"] : ["无定价", "这些调用没有可用的定价"],
+  }[basis];
+  if (!L) return "";
+  return long ? L[1] : L[0];
+}
+function fmtCostWithBasis(cost, basis) {
+  if (cost == null || basis === "none") return "—";
+  const v = fmtUsd(cost);
+  return basis === "provider" || !basis ? v : "≈" + v;
+}
+function renderSpendValue(node, bucket) {
+  if (!node) return;
+  const b = bucket || {};
+  node.textContent = "";
+  const basis = b.cost_basis || "";
+  node.appendChild(document.createTextNode(basis === "none" ? "—" : fmtUsd(b.cost_usd || 0)));
+  const short = costBasisLabel(basis);
+  if (short) {
+    const chip = el("span", "cost-chip " + basis, short);
+    chip.title = costBasisLabel(basis, true);
+    node.appendChild(chip);
+  }
+}
 function renderSpendVisuals(usage) {
   const daily = usage.daily_7d || [];
   const bars = $("ckDailyBars"); bars.innerHTML = "";
@@ -1504,8 +1562,11 @@ function renderSpendVisuals(usage) {
     const row = el("div", "ck-mrow");
     const top = el("div", "ck-mrow-top");
     top.appendChild(el("span", "ck-mname mono", m.model));
-    const vText = field === "tokens" ? fmtCompact(m.tokens) : fmtUsd(m.cost_usd);
-    top.appendChild(el("span", "mono muted", vText));
+    const unpriced = field !== "tokens" && m.cost_basis === "none";
+    const vText = field === "tokens" ? fmtCompact(m.tokens) : (unpriced ? "—" : fmtCostWithBasis(m.cost_usd, m.cost_basis));
+    const vEl = el("span", "mono muted", vText);
+    if (field !== "tokens") vEl.title = costBasisLabel(m.cost_basis, true);
+    top.appendChild(vEl);
     const bar = el("div", "ck-mbar");
     const fill = el("div", "ck-mfill");
     fill.style.width = `${Math.max(3, Math.round((Number(m[field] || 0) / maxM) * 100))}%`;
@@ -2300,6 +2361,21 @@ function onWorkspace(ev) {
     if (typeof api.reportWorkspace === "function" && ev.cwd) api.reportWorkspace(ev.cwd);
   }
 }
+// Context-compaction marker: the summary the model now sees instead of the turns
+// above it. Collapsed by default; the original turns stay visible in the transcript.
+function addCompactionMarker(summary, ts) {
+  const box = document.createElement("details");
+  box.className = "compaction-marker";
+  const sum = document.createElement("summary");
+  const when = ts ? ` · ${fmtClockTime(ts)}` : "";
+  sum.textContent = (currentLang === "en" ? "Context compacted — the model continues from this summary" : "上下文已压缩 — 模型此后基于这份摘要继续") + when;
+  box.appendChild(sum);
+  const body = el("div", "compaction-body md");
+  body.innerHTML = renderMarkdown(summary || "");
+  box.appendChild(body);
+  transcript.appendChild(box);
+  toggleEmpty();
+}
 function onResumed(ev) {
   transcript.innerHTML = ""; current = null;
   if (typeof resetPlanReviewState === "function") resetPlanReviewState();
@@ -2308,6 +2384,7 @@ function onResumed(ev) {
   cockpitViewSession = "__live__";
   let lastPlanCandidate = null;
   (ev.messages || []).forEach((m) => {
+    if (m.role === "compaction") { addCompactionMarker(m.text || "", m.ts || 0); return; }
     const b = addMessage(m.role, { ts: m.ts || 0 });
     b.finalized = true;
     b.text = m.text || "";
@@ -3723,6 +3800,7 @@ function populateSettingsForm(prof, { keepMode = false } = {}) {
   $("st-base-url").value = p.base_url || "";
   $("st-model").value = p.model || "";
   $("st-key-env").value = p.api_key_env || ($("st-provider").value === "anthropic" ? "ANTHROPIC_API_KEY" : "LLM_API_KEY");
+  if ($("st-cost-source")) $("st-cost-source").value = ["estimate", "provider"].includes(p.cost_source) ? p.cost_source : "auto";
   $("st-api-key").value = "";
   $("st-api-key").type = "password";
   $("st-key-eye").textContent = "显示";
@@ -3808,6 +3886,7 @@ async function activateProviderProfile(name) {
         model: p.model || "",
         api_key_env: p.api_key_env || "LLM_API_KEY",
         models: Array.isArray(p.models) ? p.models : [],
+        cost_source: p.cost_source || "auto",
       }),
     })).json();
     if (r && r.ok) {
@@ -4430,6 +4509,7 @@ $("st-save").addEventListener("click", async () => {
         api_key: rawKey || undefined,
         clear_api_key: settingsClearKeyPending && !rawKey,
         models: customModels,
+        cost_source: $("st-cost-source")?.value || "auto",
       }),
     })).json();
 

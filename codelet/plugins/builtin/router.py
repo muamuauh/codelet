@@ -131,9 +131,11 @@ _LLM_PROMPT = (
     "Request: {text}\n\nOne word:")
 
 
-def llm_classify(client: Any, model: str, text: str) -> str | None:
+def llm_classify(client: Any, model: str, text: str, telemetry: Any = None) -> str | None:
     response = client.chat(messages=[{"role": "user", "content": _LLM_PROMPT.format(text=text)}],
                            system="", tools=[], model=model, max_tokens=20)
+    if telemetry is not None and getattr(response, "usage", None):
+        telemetry.record_aux(model, response.usage, "router")
     words = re.findall(r"[a-z]+", " ".join(response.text_blocks).lower())
     return next((w for w in words if w in LABELS), None)
 
@@ -157,7 +159,8 @@ class RouterPlugin:
             if label is None and use_llm and host is not None:
                 try:
                     label = await asyncio.to_thread(
-                        llm_classify, host.client, host.config.compact_model, text)
+                        llm_classify, host.client, host.config.compact_model, text,
+                        getattr(host, "telemetry", None))
                 except Exception:
                     label = None        # a failed classifier leaves the turn unrouted
             last["label"] = label

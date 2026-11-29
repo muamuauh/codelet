@@ -309,6 +309,8 @@ def resolve_profile(settings: dict[str, Any], profile_name: str | None = None) -
                 "api_key_env": "LLM_API_KEY",
                 "context_window": _int_or_none(os.environ.get("LLM_CONTEXT_WINDOW")),
                 "compact_model": os.environ.get("LLM_COMPACT_MODEL") or None,
+                "cost_source": normalize_cost_source(
+                    os.environ.get("LLM_COST_SOURCE") or settings.get("cost_source")),
             }
         name = "anthropic"
 
@@ -345,7 +347,21 @@ def resolve_profile(settings: dict[str, Any], profile_name: str | None = None) -
         "api_key_env": api_key_env or None,
         "context_window": _int_or_none(prof.get("context_window")),
         "compact_model": prof.get("compact_model") or None,
+        "cost_source": normalize_cost_source(prof.get("cost_source") or settings.get("cost_source")),
     }
+
+
+COST_SOURCES = ("auto", "estimate", "provider")
+
+
+def normalize_cost_source(value: Any) -> str:
+    """How spend is computed for a profile:
+    - "auto":     the relay's reported `cost` when present, else a price-table estimate
+    - "estimate": always the price-table estimate (relays billing in CNY / credits)
+    - "provider": only the relay's reported cost; calls without one stay unpriced
+    """
+    v = str(value or "").strip().lower()
+    return v if v in COST_SOURCES else "auto"
 
 
 def _int_or_none(value: Any) -> int | None:

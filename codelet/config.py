@@ -69,6 +69,8 @@ class Config:
 
     # Telemetry pricing overrides (USD per million tokens)
     pricing_overrides: dict[str, dict[str, float]] = field(default_factory=dict)
+    # Spend source: "auto" (relay-reported cost, else estimate) | "estimate" | "provider".
+    cost_source: str = "auto"
 
     # Plugins (P8): the `plugins` block from settings.json --
     # {"enabled": [...], "config": {name: {...}}}. Empty = no plugins.

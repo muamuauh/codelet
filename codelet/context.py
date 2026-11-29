@@ -43,12 +43,13 @@ a list of content blocks (text / tool_use / tool_result).
 """
 from __future__ import annotations
 
+import copy
 import re
 import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from .config import Config
 
@@ -101,6 +102,37 @@ class ConversationContext:
     # `tool_timestamps[tool_use_id]` stores `{"started_at": float, "duration_ms": float}`.
     message_timestamps: list[float] = field(default_factory=list)
     tool_timestamps: dict[str, dict[str, float]] = field(default_factory=dict)
+    # Display-only history: messages that compaction / the hard ceiling removed
+    # from the model's context, in chronological order (they sit between
+    # `messages[0]` and `messages[1]`). Never sent to the model; persisted with
+    # the session so the user can still scroll the full conversation.
+    archived_messages: list[dict[str, Any]] = field(default_factory=list)
+    archived_timestamps: list[float] = field(default_factory=list)
+    # Receives (model, usage) for LLM calls the context makes itself (L2 summaries),
+    # so they show up in telemetry / spend. Wired by AgentLoop.
+    usage_sink: "Callable[[str, dict[str, Any]], Any] | None" = None
+
+    def _archive(self, start: int, end: int) -> None:
+        """Keep `messages[start:end]` (about to leave the model context) for display."""
+        if end <= start:
+            return
+        self._sync_msg_ts_len()
+        self.archived_messages.extend(copy.deepcopy(self.messages[start:end]))
+        self.archived_timestamps.extend(self.message_timestamps[start:end])
+
+    def display_history(self, limit: int | None = None) -> tuple[list[dict[str, Any]], list[float]]:
+        """Full chronological conversation for the UI: first message, everything
+        compaction archived, then the live context (whose first entry after
+        `messages[0]` is usually the latest `<conversation_summary>`).
+        `limit` truncates the *live* part to `messages[:limit]`."""
+        self._sync_msg_ts_len()
+        live = self.messages if limit is None else self.messages[:limit]
+        live_ts = self.message_timestamps[: len(live)]
+        if not self.archived_messages or not live:
+            return list(live), list(live_ts)
+        n_arch = len(self.archived_messages)
+        ts_arch = (list(self.archived_timestamps) + [0.0] * n_arch)[:n_arch]
+        return live[:1] + self.archived_messages + live[1:], live_ts[:1] + ts_arch + live_ts[1:]
 
     def _sync_msg_ts_len(self) -> None:
         n = len(self.messages)
@@ -166,6 +198,7 @@ class ConversationContext:
             start = len(self.messages) - (max_msgs - 1)
             while start < len(self.messages) and _is_tool_result_turn(self.messages[start]):
                 start += 1
+            self._archive(1, start)
             self.messages = self.messages[:1] + self.messages[start:]
             if len(self.message_timestamps) >= start:
                 self.message_timestamps = self.message_timestamps[:1] + self.message_timestamps[start:]
@@ -376,10 +409,12 @@ class ConversationContext:
             if middle:
                 previous = "\n\n".join(_summary_body(m) for m in middle if _is_summary(m))
                 events = [m for m in middle if not _is_summary(m)]
-                summary_text = await _summarize(client, events, self.config, previous=previous, focus=focus)
+                summary_text = await _summarize(client, events, self.config, previous=previous, focus=focus,
+                                                on_usage=self.usage_sink)
                 content = f"{SUMMARY_OPEN}\n{summary_text}\n{SUMMARY_CLOSE}"
                 if pinned:
                     content += f"\n\n<current_state>\n{pinned}\n</current_state>"
+                self._archive(1, tail_start)
                 self.messages = head + [{"role": "user", "content": content}] + tail
                 ts_head = self.message_timestamps[:1] if self.message_timestamps else [0.0]
                 ts_tail = self.message_timestamps[tail_start:] if len(self.message_timestamps) >= tail_start else [0.0] * len(tail)
@@ -451,11 +486,13 @@ class ConversationContext:
 
         previous = "\n\n".join(_summary_body(m) for m in middle if _is_summary(m))
         events = [m for m in middle if not _is_summary(m)]
-        summary_text = await _summarize(client, events, self.config, previous=previous)
+        summary_text = await _summarize(client, events, self.config, previous=previous,
+                                        on_usage=self.usage_sink)
         content = f"{SUMMARY_OPEN}\n{summary_text}\n{SUMMARY_CLOSE}"
         if pinned:
             content += f"\n\n<current_state>\n{pinned}\n</current_state>"
 
+        self._archive(1, tail_start)
         self.messages = head + [{"role": "user", "content": content}] + tail
         ts_head = self.message_timestamps[:1] if self.message_timestamps else [0.0]
         ts_tail = self.message_timestamps[tail_start:] if len(self.message_timestamps) >= tail_start else [0.0] * len(tail)
@@ -580,7 +617,8 @@ _MERGE = ("An earlier summary of even older history comes first. Merge it with t
 
 
 async def _summarize(client: "LLMClient", middle: list[dict[str, Any]], config: Config,
-                     previous: str = "", focus: str = "") -> str:
+                     previous: str = "", focus: str = "",
+                     on_usage: "Callable[[str, dict[str, Any]], Any] | None" = None) -> str:
     """L2: structured, rolling summary of the middle slice.
 
     Uses `config.compact_model` (a cheap model by default; per profile, see
@@ -600,7 +638,12 @@ async def _summarize(client: "LLMClient", middle: list[dict[str, Any]], config: 
         model=config.compact_model,
         max_tokens=config.compact_summary_target_tokens * 4,  # rough cushion
     )
-    text = "\n".join(response.text_blocks).strip()
+    if on_usage is not None and getattr(response, "usage", None):
+        try:
+            on_usage(config.compact_model, response.usage)  # billed: keep spend accounting honest
+        except Exception:
+            pass
+    text ="\n".join(response.text_blocks).strip()
     return text or "(empty summary returned)"
 
 

@@ -16,6 +16,7 @@ Snapshot shape:
       "system_prompt": "...",
       "messages": [...],            // ConversationContext.messages verbatim
       "compactions": 2,
+      "archived_messages": [...],   // display-only history compaction removed
       "depth": 0,
       "todos": [...],               // serialized TodoStore items (optional)
       "telemetry": {...}            // optional summary, see _telemetry_dump
@@ -381,6 +382,9 @@ def _serialize(
         "tool_call_counts": tool_counts,
         "message_timestamps": list(getattr(agent.context, "message_timestamps", []) or []),
         "tool_timestamps": dict(getattr(agent.context, "tool_timestamps", {}) or {}),
+        # Display-only history removed from the model context by compaction.
+        "archived_messages": list(getattr(agent.context, "archived_messages", []) or []),
+        "archived_timestamps": list(getattr(agent.context, "archived_timestamps", []) or []),
         "telemetry": _telemetry_dump(agent),
     }
 
@@ -422,6 +426,13 @@ def restore_into(agent: "AgentLoop", snapshot: dict[str, Any]) -> None:
     if hasattr(agent.context, "tool_timestamps"):
         raw_tts = snapshot.get("tool_timestamps")
         agent.context.tool_timestamps = dict(raw_tts) if isinstance(raw_tts, dict) else {}
+    if hasattr(agent.context, "archived_messages"):
+        raw_arch = snapshot.get("archived_messages")
+        agent.context.archived_messages = list(raw_arch) if isinstance(raw_arch, list) else []
+        raw_ats = snapshot.get("archived_timestamps")
+        agent.context.archived_timestamps = (
+            [float(x or 0.0) for x in raw_ats] if isinstance(raw_ats, list) else []
+        )
 
     # Clean any dangling/orphaned tool blocks from interrupted snapshots.
     if hasattr(agent.context, "sanitize_tool_pairs"):

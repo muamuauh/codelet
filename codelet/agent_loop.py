@@ -185,6 +185,9 @@ class AgentLoop:
         # tracked separately so the panel can break out subagent share later).
         self.telemetry = telemetry if telemetry is not None else Telemetry()
         self.telemetry.update_pricing(self.config.pricing_overrides)
+        self.telemetry.cost_mode = getattr(self.config, "cost_source", "auto") or "auto"
+        # L2 summaries are billed LLM calls too: count them as auxiliary usage.
+        self.context.usage_sink = lambda model, usage: self.telemetry.record_aux(model, usage, "compaction")
 
         # Destructive-write confirmation. Default uses Console.input; tests
         # inject a deterministic stub. Subagents inherit `confirm_callback=None`
@@ -807,7 +810,7 @@ class AgentLoop:
         if on_text is None:
             response = await asyncio.to_thread(_call)
             if response.usage:
-                self.telemetry.record_chat(self.config.model, response.usage)
+                self.telemetry.record_aux(self.config.model, response.usage, "btw")
             return "\n".join(response.text_blocks).strip()
 
         def _call_wrapped() -> LLMResponse:
@@ -829,7 +832,7 @@ class AgentLoop:
         if not got_any and text:
             on_text(text)
         if response.usage:
-            self.telemetry.record_chat(self.config.model, response.usage)
+            self.telemetry.record_aux(self.config.model, response.usage, "btw")
         return text
 
     def export_markdown(self) -> str:

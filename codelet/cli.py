@@ -172,6 +172,8 @@ def _build_config(args: argparse.Namespace, settings: dict[str, Any]) -> Config:
     if getattr(args, "no_stream", False):
         cfg.stream = False
 
+    cfg.cost_source = profile.get("cost_source") or "auto"
+
     # ---- compaction follows the model actually in use ----
     if profile.get("context_window"):
         cfg.context_window = profile["context_window"]

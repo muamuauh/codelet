@@ -710,7 +710,10 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
 .bal-est { font-size: 12px; color: var(--accent); font-weight: 600; }
 .bal-num { font-size: 24px; font-weight: 700; line-height: 1.2; color: var(--text); }
 .bal-sub { font-size: 12px; color: var(--muted); }
-.spend-row { display: grid; grid-template-columns: repeat(2, 1fr); gap: 7px; }
+.spend-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+/* "201 calls · 6.88M tok": wrap between the two chunks instead of overflowing the tile */
+.spend-tile .mini-k { display: flex; flex-wrap: wrap; column-gap: 6px; white-space: normal; min-width: 0; }
+.spend-tile .mini-k > span { white-space: nowrap; }
 .usage-subbox { background: var(--panel-2); border: 1px solid var(--border); border-radius: 9px; padding: 9px 11px; display: flex; flex-direction: column; gap: 7px; }
 .usage-subtitle { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); font-weight: 500; }
 .daily-bars { display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; align-items: end; height: 60px; }
@@ -1499,3 +1502,17 @@ sup.plan-hl-tag.submitted {
 .avatar .brand-logo-img, .empty-logo .brand-logo-img, .st-about-logo .brand-logo-img { width: 70%; height: 70%; vertical-align: middle; }
 .msg.user.auto-prompt .bubble { border: 1px dashed var(--border-strong); background: var(--panel-2); color: var(--muted); }
 .msg.user.auto-prompt .who { color: var(--info); }
+
+/* Context-compaction marker (resumed transcripts): collapsed summary between the archived turns and the live ones */
+.compaction-marker { margin: 14px 0 18px; border: 1px dashed var(--border-strong); border-radius: 10px; background: var(--panel-2); font-size: 13px; color: var(--muted); }
+.compaction-marker > summary { cursor: pointer; padding: 8px 12px; list-style: none; user-select: none; }
+.compaction-marker > summary::before { content: "⇣ "; color: var(--accent); }
+.compaction-marker[open] > summary { border-bottom: 1px dashed var(--border); }
+.compaction-body { padding: 4px 14px 10px; max-height: 420px; overflow: auto; color: var(--text); }
+
+/* Spend provenance chip next to cockpit spend values (实际 / 估算 / 含估算 / 部分无定价) */
+.cost-chip { display: inline-block; margin-left: 6px; padding: 0 5px; border-radius: 5px; font-size: 10.5px; font-weight: 600;
+  line-height: 16px; vertical-align: 2px; font-family: var(--sans); border: 1px solid var(--border); color: var(--muted); }
+.cost-chip.provider { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, transparent); }
+.cost-chip.estimate, .cost-chip.mixed { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, transparent); }
+.cost-chip.partial, .cost-chip.none { color: var(--err); border-color: color-mix(in srgb, var(--err) 40%, transparent); }

@@ -125,10 +125,16 @@ class CockpitStore:
             }
 
         cutoff_7d = (now_dt - timedelta(days=6)).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-        today_bucket = {"cost_usd": 0.0, "input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "calls": 0}
-        week_bucket = {"cost_usd": 0.0, "input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "calls": 0}
+        today_bucket = {"cost_usd": 0.0, "input_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0,
+                        "output_tokens": 0, "calls": 0}
+        week_bucket = {"cost_usd": 0.0, "input_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0,
+                       "output_tokens": 0, "calls": 0}
         all_bucket = {"cost_usd": 0.0, "tokens": 0, "calls": 0}
         by_model: dict[str, dict[str, Any]] = {}
+        for b in (today_bucket, week_bucket, all_bucket):
+            # spend split by where it came from + calls we could not price at all
+            b.update(cost_provider_usd=0.0, cost_estimate_usd=0.0,
+                     provider_calls=0, estimate_calls=0, unpriced_calls=0)
 
         for row in self.read_rows():
             try:
@@ -138,10 +144,25 @@ class CockpitStore:
             ipt = int(row.get("input_tokens", 0) or 0)
             out = int(row.get("output_tokens", 0) or 0)
             cr = int(row.get("cache_read_tokens", 0) or 0)
-            cost = float(row.get("cost_usd") or 0.0)
+            cw = int(row.get("cache_write_tokens", 0) or 0)
+            raw_cost = row.get("cost_usd")
+            cost = float(raw_cost or 0.0)
+            # Rows written before cost_source existed were price-table estimates.
+            src = str(row.get("cost_source") or "estimate") if raw_cost is not None else "none"
             toks = ipt + out
 
-            all_bucket["cost_usd"] += cost
+            def _cost_into(b: dict[str, Any]) -> None:
+                b["cost_usd"] += cost
+                if src == "provider":
+                    b["cost_provider_usd"] += cost
+                    b["provider_calls"] += 1
+                elif src == "estimate":
+                    b["cost_estimate_usd"] += cost
+                    b["estimate_calls"] += 1
+                else:
+                    b["unpriced_calls"] += 1
+
+            _cost_into(all_bucket)
             all_bucket["tokens"] += toks
             all_bucket["calls"] += 1
 
@@ -154,27 +175,36 @@ class CockpitStore:
                 daily_map[dkey]["tokens"] += toks
                 daily_map[dkey]["calls"] += 1
 
-            week_bucket["cost_usd"] += cost
+            _cost_into(week_bucket)
             week_bucket["input_tokens"] += ipt
             week_bucket["cache_read_tokens"] += cr
+            week_bucket["cache_write_tokens"] += cw
             week_bucket["output_tokens"] += out
             week_bucket["calls"] += 1
 
             if dkey == today_str:
-                today_bucket["cost_usd"] += cost
+                _cost_into(today_bucket)
                 today_bucket["input_tokens"] += ipt
                 today_bucket["cache_read_tokens"] += cr
+                today_bucket["cache_write_tokens"] += cw
                 today_bucket["output_tokens"] += out
                 today_bucket["calls"] += 1
 
             model = str(row.get("model") or "unknown")
-            m = by_model.setdefault(model, {"model": model, "cost_usd": 0.0, "tokens": 0, "calls": 0})
+            m = by_model.setdefault(model, {"model": model, "cost_usd": 0.0, "tokens": 0, "calls": 0,
+                                            "priced_calls": 0, "provider_calls": 0})
             m["cost_usd"] += cost
             m["tokens"] += toks
             m["calls"] += 1
+            if src != "none":
+                m["priced_calls"] += 1
+            if src == "provider":
+                m["provider_calls"] += 1
 
         for b in (today_bucket, week_bucket, all_bucket):
-            b["cost_usd"] = round(b["cost_usd"], 6)
+            for k in ("cost_usd", "cost_provider_usd", "cost_estimate_usd"):
+                b[k] = round(b[k], 6)
+            b["cost_basis"] = _bucket_basis(b)
         for d in daily_map.values():
             d["cost_usd"] = round(d["cost_usd"], 6)
         models_7d = sorted(
@@ -184,6 +214,11 @@ class CockpitStore:
         )[:6]
         for m in models_7d:
             m["cost_usd"] = round(m["cost_usd"], 6)
+            # "none" lets the UI show "—" instead of a misleading $0.0000
+            m["cost_basis"] = ("none" if m["priced_calls"] == 0
+                               else "partial" if m["priced_calls"] < m["calls"]
+                               else "provider" if m["provider_calls"] == m["calls"]
+                               else "estimate" if m["provider_calls"] == 0 else "mixed")
 
         return {
             "today": today_bucket,
@@ -192,6 +227,19 @@ class CockpitStore:
             "daily_7d": [daily_map[k] for k in day_keys],
             "models_7d": models_7d,
         }
+
+
+def _bucket_basis(b: dict[str, Any]) -> str:
+    """Same vocabulary as telemetry.cost_basis, for an aggregated spend bucket."""
+    if not b.get("calls"):
+        return ""
+    if b["unpriced_calls"] == b["calls"]:
+        return "none"
+    if b["unpriced_calls"]:
+        return "partial"
+    if b["provider_calls"] and b["estimate_calls"]:
+        return "mixed"
+    return "provider" if b["provider_calls"] else "estimate"
 
 
 def parse_zenmux_balance(payload: Any) -> dict[str, Any]:
@@ -428,10 +476,13 @@ class CockpitPlugin:
             store.record({
                 "project": os.path.basename(os.getcwd()) or os.getcwd(),
                 "model": row.model or ctx.host.config.model,
-                "input_tokens": row.input_tokens,
+                "input_tokens": row.input_tokens,          # total prompt: uncached + cache read + cache write
                 "cache_read_tokens": row.cache_read_tokens,
+                "cache_write_tokens": row.cache_write_tokens,
                 "output_tokens": row.output_tokens,
                 "cost_usd": row.cost_usd,
+                "cost_source": getattr(row, "cost_source", "estimate"),
+                "kind": getattr(row, "kind", "chat"),
                 "latency_ms": row.latency_ms,
             })
 

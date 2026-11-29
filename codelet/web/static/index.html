@@ -829,6 +829,16 @@
                     </div>
                   </div>
 
+                  <div class="st-field">
+                    <label class="st-lbl" for="st-cost-source" data-i18n="st.mod.cost_source">花费来源</label>
+                    <select id="st-cost-source" class="st-input">
+                      <option value="auto" data-i18n="st.mod.cost_auto">自动：优先用中转站返回的计费，没有则按价格表估算</option>
+                      <option value="estimate" data-i18n="st.mod.cost_estimate">始终按价格表估算（中转站按人民币 / 积分计费时选这个）</option>
+                      <option value="provider" data-i18n="st.mod.cost_provider">只用中转站返回的计费，没有就不计</option>
+                    </select>
+                    <div class="st-hint" data-i18n="st.mod.cost_hint">Anthropic / OpenAI 官方 API 不返回金额，会按价格表估算；订阅账号不按 token 计费，显示的金额仅为按 API 价格折算。</div>
+                  </div>
+
                   <div class="st-mdir">
                     <div class="st-mdir-head">
                       <div class="st-mdir-title">

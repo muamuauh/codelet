@@ -81,6 +81,11 @@ class TurnUsage:
     ttft_ms: float | None = None
     context_tokens: int = 0
     ts: float = 0.0
+    # "chat" = a main-loop model call; anything else is an auxiliary call
+    # (compaction summary, session title, subagent synthesis, router, ...).
+    kind: str = "chat"
+    # "provider" = the relay's billed amount, "estimate" = price table, "none" = unpriced
+    cost_source: str = "estimate"
 
     @property
     def effective_uncached_input(self) -> int:
@@ -95,6 +100,43 @@ class TurnUsage:
         return None
 
 
+def cost_basis(rows: "list[TurnUsage]") -> str:
+    """How trustworthy a summed cost is: "provider" (all billed by the relay),
+    "estimate" (all from the price table), "mixed", "partial" (some calls unpriced),
+    "none" (nothing priced) or "" (no calls)."""
+    kinds = {r.cost_source if r.cost_usd is not None else "none" for r in rows}
+    if not kinds:
+        return ""
+    if "none" in kinds:
+        return "none" if kinds == {"none"} else "partial"
+    if len(kinds) > 1:
+        return "mixed"
+    return next(iter(kinds))
+
+
+def _row_from_dict(item: Any) -> "TurnUsage | None":
+    if not isinstance(item, dict):
+        return None
+    try:
+        cost_raw = item.get("cost_usd")
+        uncached_raw = item.get("uncached_input_tokens")
+        return TurnUsage(
+            input_tokens=int(item.get("input_tokens") or 0),
+            output_tokens=int(item.get("output_tokens") or 0),
+            cost_usd=float(cost_raw) if cost_raw is not None else None,
+            model=str(item.get("model") or ""),
+            cache_read_tokens=int(item.get("cache_read_tokens") or 0),
+            cache_write_tokens=int(item.get("cache_write_tokens") or 0),
+            uncached_input_tokens=int(uncached_raw) if uncached_raw is not None else None,
+            latency_ms=float(item.get("latency_ms") or 0.0),
+            ts=float(item.get("ts") or 0.0),
+            kind=str(item.get("kind") or "aux"),
+            cost_source=str(item.get("cost_source") or ("estimate" if cost_raw is not None else "none")),
+        )
+    except (TypeError, ValueError):
+        return None
+
+
 @dataclass
 class Telemetry:
     pricing: dict[str, dict[str, float]] = field(default_factory=lambda: dict(DEFAULT_PRICING))
@@ -102,12 +144,17 @@ class Telemetry:
     last_turn_start_index: int = 0  # marker for "this user turn started here"
     legacy_call_offset: int = 0     # extra call count preserved from legacy summary-only snapshots
     on_record: list[Callable[[TurnUsage], None]] = field(default_factory=list)
+    # Auxiliary calls: billed and counted in totals/spend, but kept out of
+    # `turns` so context gauges, cache-hit and latency charts reflect the main loop.
+    aux: list[TurnUsage] = field(default_factory=list)
+    # "auto" | "estimate" | "provider" -- see settings.normalize_cost_source
+    cost_mode: str = "auto"
 
     @property
     def cumulative(self) -> TurnUsage:
         total = TurnUsage(0, 0, 0.0)
         any_priced = False
-        for t in self.turns:
+        for t in [*self.turns, *self.aux]:
             total.input_tokens += t.input_tokens
             total.output_tokens += t.output_tokens
             if t.cost_usd is not None:
@@ -133,6 +180,30 @@ class Telemetry:
     ) -> TurnUsage:
         """Append one LLM-call usage record. Returns the row for callers that
         want to log it inline."""
+        row = self._build_row(model, usage, context_tokens=context_tokens)
+        self.turns.append(row)
+        self._emit(row)
+        return row
+
+    def record_aux(self, model: str, usage: dict[str, Any] | None, kind: str) -> TurnUsage | None:
+        """Record an auxiliary (non main-loop) call: counted in totals, spend and the
+        Cockpit log, but not in per-call context / cache / latency views."""
+        if not usage:
+            return None
+        row = self._build_row(model, usage)
+        row.kind = kind or "aux"
+        self.aux.append(row)
+        self._emit(row)
+        return row
+
+    def _emit(self, row: TurnUsage) -> None:
+        for cb in list(self.on_record):
+            try:
+                cb(row)
+            except Exception:
+                pass
+
+    def _build_row(self, model: str, usage: dict[str, Any], *, context_tokens: int = 0) -> TurnUsage:
         total_in, uncached_in, cache_read, cache_write = resolve_input_tokens(usage)
         out = int(usage.get("output_tokens", 0) or 0)
         latency_ms = float(usage.get("latency_ms", 0.0) or 0.0)
@@ -153,6 +224,18 @@ class Telemetry:
             )
         else:
             cost = None
+        cost_source = "estimate" if cost is not None else "none"
+        provider_cost: float | None = None
+        try:
+            raw_pc = usage.get("provider_cost_usd")
+            provider_cost = float(raw_pc) if raw_pc is not None else None
+        except (TypeError, ValueError):
+            provider_cost = None
+        mode = self.cost_mode if self.cost_mode in ("auto", "estimate", "provider") else "auto"
+        if mode != "estimate" and provider_cost is not None:
+            cost, cost_source = provider_cost, "provider"   # the relay's billed amount
+        elif mode == "provider":
+            cost, cost_source = None, "none"                # relay gave no cost: don't guess
         row = TurnUsage(
             input_tokens=total_in,
             output_tokens=out,
@@ -165,13 +248,8 @@ class Telemetry:
             ttft_ms=ttft_ms,
             context_tokens=context_tokens or total_in,
             ts=time.time(),
+            cost_source=cost_source,
         )
-        self.turns.append(row)
-        for cb in list(self.on_record):
-            try:
-                cb(row)
-            except Exception:
-                pass
         return row
 
     def cache_stats(self) -> dict[str, Any]:
@@ -257,6 +335,7 @@ class Telemetry:
             "calls": len(self.turns) + self.legacy_call_offset,
             "last_turn_start_index": self.last_turn_start_index,
             "turns": [asdict(t) for t in self.turns],
+            "aux": [asdict(t) for t in self.aux],
         }
         if self.legacy_call_offset > 0:
             out["legacy_call_offset"] = self.legacy_call_offset
@@ -266,10 +345,15 @@ class Telemetry:
         """Restore telemetry from a session snapshot (supports both full `turns`
         snapshots and legacy summary-only snapshots)."""
         self.turns = []
+        self.aux = []
         self.last_turn_start_index = 0
         self.legacy_call_offset = 0
         if not isinstance(data, dict):
             return
+        for item in data.get("aux") or []:
+            row = _row_from_dict(item)
+            if row is not None:
+                self.aux.append(row)
         raw_turns = data.get("turns")
         if isinstance(raw_turns, list) and raw_turns:
             for item in raw_turns:
@@ -291,6 +375,8 @@ class Telemetry:
                         ttft_ms=float(ttft_raw) if ttft_raw is not None else None,
                         context_tokens=int(item.get("context_tokens") or 0),
                         ts=float(item.get("ts") or 0.0),
+                        kind=str(item.get("kind") or "chat"),
+                        cost_source=str(item.get("cost_source") or ("estimate" if cost_raw is not None else "none")),
                     ))
                 except (TypeError, ValueError):
                     continue
@@ -333,9 +419,10 @@ class Telemetry:
         cum = self.cumulative
         return {
             "turn": {"input_tokens": turn.input_tokens, "output_tokens": turn.output_tokens,
-                     "cost_usd": turn.cost_usd},
+                     "cost_usd": turn.cost_usd, "cost_basis": cost_basis(per_turn_rows)},
             "session": {"input_tokens": cum.input_tokens, "output_tokens": cum.output_tokens,
-                        "cost_usd": cum.cost_usd},
+                        "cost_usd": cum.cost_usd, "cost_basis": cost_basis([*self.turns, *self.aux])},
+            "cost_mode": self.cost_mode,
         }
 
     def render_panel(self) -> Panel:

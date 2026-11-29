@@ -248,7 +248,9 @@ class SubAgentSession:
                     model=child_config.model,
                     max_tokens=min(child_config.max_tokens, 2048),
                 )
-                synth_text = "\n".join(resp.text_blocks).strip()
+                if self._telemetry is not None and getattr(resp, "usage", None):
+                    self._telemetry.record_aux(child_config.model, resp.usage, "subagent_synthesis")
+                synth_text ="\n".join(resp.text_blocks).strip()
                 if synth_text:
                     summary_text = synth_text + f"\n\n[note: reached subagent max_turns={max_turns}; synthesized from partial progress]"
             except Exception:

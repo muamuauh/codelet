@@ -22,6 +22,7 @@ import contextlib
 import hmac
 import json
 import mimetypes
+import re
 import os
 import subprocess
 import time
@@ -59,7 +60,13 @@ from ..persistence.session import (
     rename_session,
     restore_into,
 )
-from ..settings import is_example_profile, load_env_files, load_settings, resolve_profile
+from ..settings import (
+    is_example_profile,
+    load_env_files,
+    load_settings,
+    normalize_cost_source,
+    resolve_profile,
+)
 from ..skills.loader import load_skills
 from ..slash.loader import expand_command, load_commands
 from ..system_prompt import build_system_prompt
@@ -961,6 +968,7 @@ class Connection:
 
         client = getattr(self.agent, "client", None)
         cfg = getattr(self.agent, "config", None)
+        tele = getattr(self.agent, "telemetry", None)
         if client is None or cfg is None or not user_text.strip():
             return
         # Skip stateful/abstract unit-test stubs unless they opt in, while always
@@ -991,6 +999,9 @@ class Connection:
             resp = await asyncio.wait_for(asyncio.to_thread(client.chat, **kwargs), timeout=20.0)
         except Exception:
             return
+        if tele is not None and getattr(resp, "usage", None):
+            with contextlib.suppress(Exception):
+                tele.record_aux(cfg.model, resp.usage, "title")
 
         raw = " ".join(getattr(resp, "text_blocks", None) or []).strip()
         title = _clean_generated_title(raw)
@@ -1154,6 +1165,15 @@ class Connection:
                     self.send({"type": "notice", "message": f"后台对话「{label}」出错: {bg_error}", "level": "warn"})
                 elif not bg_cancelled:
                     self.send({"type": "notice", "message": f"后台对话「{label}」已完成", "level": "info"})
+
+    def _history_transcript(self) -> list[dict[str, Any]]:
+        """UI transcript of the full conversation, including compacted-away turns."""
+        msgs, ts = self.agent.context.display_history()
+        return _transcript(
+            msgs,
+            message_timestamps=ts,
+            tool_timestamps=getattr(self.agent.context, "tool_timestamps", None),
+        )
 
     def _cancel_turn(self) -> None:
         """Stop an in-flight main turn and reject any pending approval/question prompt."""
@@ -1611,6 +1631,8 @@ class Connection:
             cfg.model = prof["model"]
         cfg.base_url = prof.get("base_url") or None
         cfg.api_key = prof.get("api_key") or cfg.api_key
+        cfg.cost_source = prof.get("cost_source") or "auto"
+        self.agent.telemetry.cost_mode = cfg.cost_source
         try:
             self.agent.client = build_client(cfg)
             snap = self._catalog_snapshot()
@@ -1648,9 +1670,10 @@ class Connection:
             self._turn_base_msg_count = bg.base_msg_count
             self._turn_user_text = bg.pending_user_text
 
+            hist_msgs, hist_ts = self.agent.context.display_history(limit=bg.base_msg_count)
             base_msgs = _transcript(
-                self.agent.context.messages[: bg.base_msg_count],
-                message_timestamps=(getattr(self.agent.context, "message_timestamps", []) or [])[: bg.base_msg_count],
+                hist_msgs,
+                message_timestamps=hist_ts,
                 tool_timestamps=getattr(self.agent.context, "tool_timestamps", None),
             )
             if bg.pending_user_text:
@@ -1716,11 +1739,7 @@ class Connection:
         self.send({
             "type": "resumed",
             "id": session_id,
-            "messages": _transcript(
-                self.agent.context.messages,
-                message_timestamps=getattr(self.agent.context, "message_timestamps", None),
-                tool_timestamps=getattr(self.agent.context, "tool_timestamps", None),
-            ),
+            "messages": self._history_transcript(),
             "busy": False,
             "live_events": [],
             "running_sessions": self._running_session_ids(),
@@ -1748,6 +1767,8 @@ class Connection:
             _save_workspace_state("__defaults__", {"model": target_model})
         cfg.base_url = prof.get("base_url") or None
         cfg.api_key = prof.get("api_key") or None
+        cfg.cost_source = prof.get("cost_source") or "auto"
+        self.agent.telemetry.cost_mode = cfg.cost_source
         if prof.get("context_window"):
             cfg.context_window = int(prof["context_window"])
         with contextlib.suppress(Exception):
@@ -2034,6 +2055,21 @@ def _clean_generated_title(raw: str, limit: int = 36) -> str:
     return line if len(line) <= limit else line[: limit - 1] + "…"
 
 
+_TURN_NOTE_RE = re.compile(r"\s*<turn_note>.*?</turn_note>\s*", re.S)
+_SUMMARY_TAG_RE = re.compile(r"</?conversation_summary>")
+
+
+def _strip_internal_notes(text: str) -> str:
+    """Drop loop-internal annotations (router `<turn_note>`) from user text shown in the UI."""
+    return _TURN_NOTE_RE.sub("", text).rstrip()
+
+
+def _summary_display_text(content: str) -> str:
+    """Summary body for the UI marker (without tags / the pinned `<current_state>` block)."""
+    body = content.split("<current_state>", 1)[0]
+    return _SUMMARY_TAG_RE.sub("", body).strip()
+
+
 def _transcript(
     messages: list[dict[str, Any]],
     *,
@@ -2069,7 +2105,13 @@ def _transcript(
         if role == "user":
             if isinstance(content, str):
                 active_assistant = None
-                out.append({"role": "user", "text": content, "tools": [], "steps": [], "ts": msg_ts})
+                if content.lstrip().startswith("<conversation_summary>"):
+                    # Compaction summary: a context-management artifact, not something the
+                    # user typed -- render it as a collapsible marker, not a "You" bubble.
+                    out.append({"role": "compaction", "text": _summary_display_text(content),
+                                "tools": [], "steps": [], "ts": msg_ts})
+                    continue
+                out.append({"role": "user", "text": _strip_internal_notes(content), "tools": [], "steps": [], "ts": msg_ts})
                 continue
             text_parts: list[str] = []
             has_tool_result = False
@@ -2083,7 +2125,8 @@ def _transcript(
                     text_parts.append(str(block.get("text")))
             if text_parts:
                 active_assistant = None
-                out.append({"role": "user", "text": "".join(text_parts), "tools": [], "steps": [], "ts": msg_ts})
+                out.append({"role": "user", "text": _strip_internal_notes("".join(text_parts)),
+                            "tools": [], "steps": [], "ts": msg_ts})
             elif not has_tool_result:
                 active_assistant = None
             continue
@@ -2349,6 +2392,7 @@ def create_app(
                 "api_key_configured": bool(r.get("api_key")),
                 "api_key_preview": _mask_secret(r.get("api_key")),
                 "models": _normalize_profile_models(pentry.get("models")),
+                "cost_source": r.get("cost_source") or "auto",
             }
         active_name = prof_res.get("name") or "default"
         if active_name not in profiles_out:
@@ -2361,6 +2405,7 @@ def create_app(
                 "api_key_configured": bool(prof_res.get("api_key")),
                 "api_key_preview": _mask_secret(prof_res.get("api_key")),
                 "models": [],
+                "cost_source": prof_res.get("cost_source") or "auto",
             }
         cb_raw = str(settings.get("close_behavior") or "ask").strip().lower()
         close_behavior = cb_raw if cb_raw in ("ask", "tray", "quit") else "ask"
@@ -2584,6 +2629,12 @@ def create_app(
         else:
             existing.pop("model", None)
         existing["api_key_env"] = api_key_env
+        if "cost_source" in body:
+            cs = normalize_cost_source(body.get("cost_source"))
+            if cs == "auto":
+                existing.pop("cost_source", None)
+            else:
+                existing["cost_source"] = cs
         if "models" in body:
             custom_models = _normalize_profile_models(body.get("models"))
             if custom_models:
