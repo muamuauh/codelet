@@ -1376,6 +1376,99 @@ def test_btw_accepts_image_and_text_file_attachments(tmp_path, monkeypatch):
     assert any("What failed here?" in t for t in text_blocks)
 
 
+def test_todo_reminder_injection_and_ws_set_todos(tmp_path, monkeypatch):
+    import json
+    from codelet.llm.base import LLMClient, LLMResponse
+    from codelet.tools.todo_write import Todo
+
+    seen_messages: list[list[dict]] = []
+
+    class _CaptureClient(LLMClient):
+        def chat(self, *, messages, on_text=None, **kw):
+            seen_messages.append(messages)
+            return LLMResponse(
+                text_blocks=["ok"],
+                raw_content=[{"type": "text", "text": "ok"}],
+                stop_reason="end_turn",
+            )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("codelet.agent_loop.build_client", lambda cfg: _CaptureClient())
+    monkeypatch.setattr("codelet.persistence.session.SESSION_DIR", tmp_path / "sessions")
+    monkeypatch.setattr("codelet.web.server._workspace_states_file", lambda: tmp_path / "ws_states.json")
+    monkeypatch.setattr("codelet.web.server._user_settings_file", lambda: tmp_path / "settings.json")
+
+    app = create_app(auto_refresh=False)
+    client = TestClient(app)
+
+    html = client.get("/").text
+    assert 'id="tasks-complete-all"' in html
+    assert 'id="tasks-clear"' in html
+    assert 'id="tb-clear"' in html
+
+    with client.websocket_connect("/ws") as ws:
+        for _ in range(8):
+            ws.receive_json()
+
+        # 1. User sets a checklist with an open item via set_todos
+        ws.send_json({
+            "type": "set_todos",
+            "todos": [
+                {"content": "Step 1", "status": "completed"},
+                {"content": "Step 2", "status": "in_progress"},
+                {"content": "Step 3", "status": "pending"},
+            ],
+        })
+        f_todos = ws.receive_json()
+        assert f_todos["type"] == "todos"
+        assert [t["status"] for t in f_todos["todos"]] == ["completed", "in_progress", "pending"]
+
+        # 2. Sending a prompt should transiently attach <todo_reminder> to API messages
+        #    WITHOUT polluting the persisted user message.
+        ws.send_json({"type": "prompt", "text": "continue"})
+        sid = None
+        for _ in range(30):
+            f = ws.receive_json()
+            if f["type"] == "sessions_changed" and f.get("active_session_id"):
+                sid = f["active_session_id"]
+            if f["type"] == "turn_done":
+                break
+        assert sid
+        assert len(seen_messages) == 1
+        last_sent = seen_messages[0][-1]["content"]
+        assert "<todo_reminder>" in last_sent
+        assert "Step 2" in last_sent and "Step 3" in last_sent
+
+        snap = json.loads((tmp_path / "sessions" / f"{sid}.json").read_text(encoding="utf-8"))
+        assert snap["messages"][0]["content"] == "continue"
+
+        # 3. Marking all completed via set_todos persists and suppresses further reminders
+        ws.send_json({
+            "type": "set_todos",
+            "todos": [
+                {"content": "Step 1", "status": "completed"},
+                {"content": "Step 2", "status": "completed"},
+                {"content": "Step 3", "status": "completed"},
+            ],
+        })
+        f_done = ws.receive_json()
+        assert all(t["status"] == "completed" for t in f_done["todos"])
+
+        ws.send_json({"type": "prompt", "text": "next question"})
+        for _ in range(30):
+            if ws.receive_json()["type"] == "turn_done":
+                break
+        assert "<todo_reminder>" not in seen_messages[-1][-1]["content"]
+
+        # 4. Clearing via set_todos([]) empties both live store and persisted snapshot
+        ws.send_json({"type": "set_todos", "todos": []})
+        f_empty = ws.receive_json()
+        assert f_empty["todos"] == []
+        snap2 = json.loads((tmp_path / "sessions" / f"{sid}.json").read_text(encoding="utf-8"))
+        assert snap2["todos"] == []
+
+
+
 
 
 

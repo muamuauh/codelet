@@ -902,6 +902,55 @@ class AgentLoop:
         self._record_usage(response)
         return response, printed_text
 
+    def _with_todo_reminder(self, api_messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Attach a transient, cache-friendly reminder of open tasks to the last
+        user message when the checklist hasn't been touched recently. Never mutates
+        `self.context.messages` or the static system prompt prefix."""
+        if (
+            self.context.depth != 0
+            or not self.todo_store.todos
+            or "todo_write" in self._disabled_tools
+            or self.registry.get("todo_write") is None
+            or not api_messages
+        ):
+            return api_messages
+        open_items = [t for t in self.todo_store.todos if t.status != "completed"]
+        if not open_items:
+            return api_messages
+        # Skip nagging if the model already called todo_write in the last 6 messages.
+        for msg in api_messages[-6:]:
+            if msg.get("role") == "assistant" and isinstance(msg.get("content"), list):
+                for block in msg["content"]:
+                    if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") == "todo_write":
+                        return api_messages
+        last = api_messages[-1]
+        if last.get("role") != "user":
+            return api_messages
+
+        done = len(self.todo_store.todos) - len(open_items)
+        total = len(self.todo_store.todos)
+        lines = [
+            f"<todo_reminder>",
+            f"Your active `todo_write` checklist still has {len(open_items)} open item(s) ({done}/{total} completed):",
+        ]
+        for t in open_items[:8]:
+            mark = "[~] in_progress" if t.status == "in_progress" else "[ ] pending"
+            lines.append(f"- {mark}: {t.content}")
+        lines.append(
+            "If any of these are already finished, update them to `completed` via `todo_write` "
+            "(or pass `todos=[]` if the old checklist is obsolete)."
+        )
+        lines.append("</todo_reminder>")
+        reminder = "\n".join(lines)
+
+        out = list(api_messages)
+        content = last.get("content")
+        if isinstance(content, str):
+            out[-1] = {**last, "content": f"{content}\n\n{reminder}"}
+        elif isinstance(content, list):
+            out[-1] = {**last, "content": [*content, {"type": "text", "text": reminder}]}
+        return out
+
     def _chat_blocking(
         self,
         on_text: "Callable[[str], None] | None" = None,
@@ -910,7 +959,7 @@ class AgentLoop:
         schemas = [s for s in self.registry.api_schemas()
                    if s.get("name") not in self._disabled_tools]
         kwargs: dict[str, Any] = {
-            "messages": self.context.get_api_messages(),
+            "messages": self._with_todo_reminder(self.context.get_api_messages()),
             "system": self.context.system_prompt,
             "tools": schemas,
             "model": self.config.model,
@@ -1047,9 +1096,11 @@ class AgentLoop:
         tool = self.registry.get(call.name)
         if tool is None:
             msg = f"Unknown tool '{call.name}'"
+            self._sink.tool_result(call.name, msg, True)
             return self._error_result(call.id, msg), "unknown_tool", msg
         if call.name in self._disabled_tools:
             msg = f"Tool '{call.name}' is disabled."
+            self._sink.tool_result(call.name, msg, True)
             return self._error_result(call.id, msg), "disabled", msg
 
         # PreToolUse hooks: may rewrite tool input or block execution.
@@ -1064,6 +1115,7 @@ class AgentLoop:
                 msg = outcome.block_reason or "PreToolUse hook blocked execution"
                 self._sink.notice(f"[hook block] {msg}", level="error")
                 msg = f"PreToolUse blocked: {msg}"
+                self._sink.tool_result(call.name, msg, True)
                 return self._error_result(call.id, msg), "hook_blocked", msg
             if "tool_input" in outcome.overrides and isinstance(outcome.overrides["tool_input"], dict):
                 tool_input = outcome.overrides["tool_input"]
@@ -1073,13 +1125,18 @@ class AgentLoop:
         )
         if denial is not None:
             self._sink.notice(denial.output, level="error")
+            self._sink.tool_result(call.name, denial.output, True)
             return self._error_result(call.id, denial.output), "permission_denied", denial.output
 
         if self._turn is not None and self._turn.read_only and not tool.is_read_only(tool_input):
+            # Model-facing instruction stays in tool_result (never leaked as a
+            # chat notice banner); UI records a concise blocked tool outcome
+            # inside the collapsible execution trace.
             msg = (f"Blocked: this turn was routed as '{self._turn.label}', so tools that change "
                    "files are off. Tell the user what you would change and ask them to confirm; "
                    "their reply turns changes back on.")
-            self._sink.notice(msg, level="warn")
+            ui_msg = f"Blocked ({self._turn.label} turn is read-only): write tool '{call.name}' skipped."
+            self._sink.tool_result(call.name, ui_msg, True)
             return self._error_result(call.id, msg), "readonly_blocked", msg
 
         # Diff preview + confirmation for destructive writes (ASK / NORMAL) and
@@ -1103,6 +1160,7 @@ class AgentLoop:
                 if not decision:
                     self._sink.notice("rejected by user", level="warn")
                     msg = "User rejected the proposed change."
+                    self._sink.tool_result(call.name, msg, True)
                     return self._error_result(call.id, msg), "user_rejected", msg
 
         import time as _time

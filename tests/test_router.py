@@ -76,14 +76,25 @@ def _last_result(client) -> str:
 
 
 def test_question_turn_is_read_only_until_confirmed(tmp_path, monkeypatch):
+    from tests.test_events import RecordingSink
+
     monkeypatch.chdir(tmp_path)
     client = _Scripted([_write("fixed.py")])
-    agent = _agent(client, tmp_path)
+    reg = ToolRegistry()
+    reg.register(FileWriteTool())
+    reg.register(FileReadTool())
+    cfg = Config(permission_mode=PermissionMode.AUTO, plugins={"enabled": ["router"]})
+    sink = RecordingSink()
+    agent = AgentLoop(config=cfg, registry=reg, client=client, sink=sink)
     agent.run("calc.py 里的 divide 是做什么的？")
     assert agent._turn.label == "question" and agent._turn.read_only
     assert not (tmp_path / "fixed.py").exists()
     assert "routed as 'question'" in _last_result(client)
     assert "<turn_note>Routed as a question" in client.calls[0]["messages"][0]["content"]
+    # Model-facing block instructions must NOT leak into user chat notice banners;
+    # the blocked tool should instead emit an error tool_result inside the trace.
+    assert not any(e[0] == "notice" and "Tell the user" in e[1] for e in sink.events)
+    assert any(e[0] == "tool_result" and e[1] == "write_file" and e[3] is True for e in sink.events)
 
     client.script = [_write("fixed.py")]
     agent.run("好的，改吧")

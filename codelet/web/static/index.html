@@ -161,11 +161,12 @@
 
       <div id="dock">
         <!-- Sticky live todo bar (appears when agent uses todo_write) -->
-        <button id="todo-bar" class="todo-bar hidden" type="button" title="Click to open Tasks panel">
+        <div id="todo-bar" class="todo-bar hidden" role="button" tabindex="0" title="Click to open Tasks panel">
           <span class="tb-dot"></span>
           <span id="tb-text" class="tb-text">0/0</span>
           <span id="tb-count" class="tb-cnt mono">0/0</span>
-        </button>
+          <button id="tb-clear" class="tb-clear" type="button" title="清空任务清单" aria-label="Clear tasks">×</button>
+        </div>
 
         <div class="ws-above">
           <button id="ws-chip" class="ws-dock-btn" type="button" title="Change workspace">
@@ -383,7 +384,7 @@
                 <div class="mini-stat"><span class="mini-k" data-i18n="ck.tot_in">累计新入</span><span class="mini-v mono" id="ckTotIn">0</span></div>
                 <div class="mini-stat"><span class="mini-k" data-i18n="ck.tot_cache">缓存读</span><span class="mini-v mono" id="ckTotCache">0</span></div>
                 <div class="mini-stat"><span class="mini-k" data-i18n="ck.tot_out">累计输出</span><span class="mini-v mono" id="ckTotOut">0</span></div>
-                <div class="mini-stat"><span class="mini-k" data-i18n="ck.tot_calls">调用/工具</span><span class="mini-v mono" id="ckTotTurns">0 / 0</span></div>
+                <div class="mini-stat"><span class="mini-k" data-i18n="ck.tot_calls">调用/工具</span><span class="mini-v mono" id="ckTotTurns">0/0</span></div>
               </div>
             </div>
           </div>
@@ -529,7 +530,13 @@
       <!-- Tab 3: Live Tasks -->
       <section class="insp-pane" data-pane="tasks">
         <div class="tasks-head">
-          <span id="tasks-progress-lbl" class="muted">No active checklist</span>
+          <div class="tasks-head-row">
+            <span id="tasks-progress-lbl" class="muted">No active checklist</span>
+            <div id="tasks-acts" class="tasks-acts hidden">
+              <button id="tasks-complete-all" class="ck-mini-btn" type="button" data-i18n="tasks.complete_all">全部完成</button>
+              <button id="tasks-clear" class="ck-mini-btn" type="button" data-i18n="tasks.clear">清空</button>
+            </div>
+          </div>
           <div class="tasks-track"><div id="tasks-fill" class="tasks-fill" style="width:0%"></div></div>
         </div>
         <ul id="tasks-list" class="tasks-list"></ul>

@@ -75,7 +75,9 @@ class TodoWriteTool(Tool):
             "Replace the in-memory todo list. Use this for multi-step tasks to "
             "track progress. Provide the FULL list each call (it overwrites). "
             "Each item has: content, status (pending|in_progress|completed), "
-            "and an optional activeForm shown while in_progress."
+            "and an optional activeForm shown while in_progress. "
+            "Always mark completed steps promptly and pass todos=[] to clear "
+            "an obsolete checklist."
         )
 
     @property

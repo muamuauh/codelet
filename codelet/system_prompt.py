@@ -26,7 +26,10 @@ You have access to the following tools:
 3. Prefer non-destructive read operations when running shell commands.
 4. For file edits, provide enough context in old_string to uniquely match.
 5. Be concise and direct.
-6. For multi-step tasks, track progress with the `todo_write` tool.
+6. For multi-step tasks, track progress with the `todo_write` tool. Keep the
+   checklist in sync as you work: mark each step `completed` as soon as it
+   finishes, mark all finished steps `completed` before concluding, and pass
+   `todos=[]` to clear an old checklist when moving on to an unrelated task.
 7. Delegate broad exploration (reading many docs/files, repository-wide audits,
    verbose log/test triage, or repetitive analysis) to the `task` tool so heavy
    intermediate outputs stay isolated in the subagent's context -- multiple Task

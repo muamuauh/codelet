@@ -421,8 +421,12 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
   cursor: pointer; font-size: 14px; transition: border-color .14s; }
 .todo-bar:hover { border-color: var(--accent); }
 .tb-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; animation: blink 1.3s infinite; }
+.todo-bar.all-done .tb-dot { background: var(--ok); animation: none; }
 .tb-text { flex: 1; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text); font-weight: 500; }
 .tb-cnt { font-size: 12.5px; color: var(--muted); flex: none; }
+.tb-clear { border: 0; background: transparent; color: var(--faint); cursor: pointer; width: 20px; height: 20px;
+  border-radius: 6px; font-size: 15px; line-height: 1; display: grid; place-items: center; flex: none; padding: 0; }
+.tb-clear:hover { background: var(--border); color: var(--text); }
 
 /* dock & unified AGY-style composer */
 #dock { padding: 6px 22px 18px; }
@@ -644,10 +648,10 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
 .kv { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; }
 .kv-k { font-size: 13px; color: var(--muted); }
 .kv-v { font-size: 13.5px; font-weight: 600; }
-.ck-mini-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; padding-top: 9px; border-top: 1px solid var(--border); }
-.mini-stat { display: flex; flex-direction: column; gap: 2px; }
-.mini-k { font-size: 11.5px; color: var(--faint); }
-.mini-v { font-size: 13px; font-weight: 600; }
+.ck-mini-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(max-content, 1fr); gap: 6px 8px; padding-top: 9px; border-top: 1px solid var(--border); }
+.mini-stat { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.mini-k { font-size: 11.5px; color: var(--faint); white-space: nowrap; }
+.mini-v { font-size: 13px; font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; }
 
 /* Cockpit 4-mode & 5-effort switchers */
 .ck-mode-badge { font-size: 12px; font-weight: 700; padding: 2px 9px; border-radius: 999px; border: 1px solid var(--border); background: var(--panel-2); }
@@ -754,11 +758,15 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
 
 /* Tasks pane */
 .tasks-head { display: flex; flex-direction: column; gap: 7px; font-size: 13.5px; }
+.tasks-head-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.tasks-acts { display: inline-flex; align-items: center; gap: 6px; flex: none; }
 .tasks-track { height: 7px; border-radius: 999px; background: var(--panel-2); overflow: hidden; }
 .tasks-fill { height: 100%; background: var(--accent); border-radius: 999px; transition: width .25s; }
 .tasks-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 7px; }
 .task-row { display: flex; align-items: flex-start; gap: 9px; padding: 10px 12px; border-radius: 10px;
-  background: var(--panel); border: 1px solid var(--border); font-size: 14px; line-height: 1.5; }
+  background: var(--panel); border: 1px solid var(--border); font-size: 14px; line-height: 1.5;
+  cursor: pointer; transition: border-color .14s, background .14s, opacity .14s; }
+.task-row:hover { border-color: var(--accent); }
 .task-row.in_progress { border-color: var(--accent); background: var(--accent-weak); }
 .task-row.completed { opacity: .7; text-decoration: line-through; }
 .task-st { width: 18px; height: 18px; flex: none; margin-top: 2px; display: grid; place-items: center; color: var(--faint); }

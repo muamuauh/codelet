@@ -809,6 +809,37 @@ class Connection:
             await self._send_cockpit(force_balance=False)
         elif kind == "compact":
             await self._on_compact(str(frame.get("focus", "")))
+        elif kind == "set_todos":
+            self._set_todos(frame.get("todos"))
+
+    def _set_todos(self, raw_todos: Any) -> None:
+        """Apply user-initiated checklist edits (toggle / complete all / clear)."""
+        from ..tools.todo_write import VALID_STATUS, Todo
+
+        items: list[Todo] = []
+        seen_in_progress = False
+        if isinstance(raw_todos, list):
+            for entry in raw_todos:
+                if not isinstance(entry, dict):
+                    continue
+                content = str(entry.get("content") or "").strip()
+                if not content:
+                    continue
+                status = str(entry.get("status") or "pending").strip()
+                if status not in VALID_STATUS:
+                    status = "pending"
+                if status == "in_progress":
+                    if seen_in_progress:
+                        status = "pending"
+                    else:
+                        seen_in_progress = True
+                active_form = str(entry.get("activeForm") or entry.get("active_form") or "").strip()
+                items.append(Todo(content=content, status=status, active_form=active_form))
+        self.agent.todo_store.replace(items)
+        if self.store is not None and self.agent.context.messages:
+            with contextlib.suppress(Exception):
+                self.store.record(self.agent)
+        self.send({"type": "todos", "todos": self.agent.todos_state()})
 
     def _rename_session(self, sid: str, title: str) -> None:
         clean = title.strip()

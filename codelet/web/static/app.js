@@ -111,6 +111,8 @@ const I18N = {
     "btw.empty_title": "/btw 独立侧栏提问",
     "btw.empty_desc": "随时顺嘴问旁枝问题，绝不污染主对话上下文；即使主任务正在运行中也可以并发提问。",
     "btw.ph": "顺便问一句… (Enter 发送 · Shift+Enter 换行 · 支持粘贴/拖入图片或文件)",
+    "tasks.complete_all": "全部完成",
+    "tasks.clear": "清空",
     "st.title": "设置",
     "st.nav.general": "通用",
     "st.nav.models": "模型与接口",
@@ -248,6 +250,8 @@ const I18N = {
     "btw.empty_title": "/btw Isolated Side Chat",
     "btw.empty_desc": "Ask side questions anytime without polluting the main conversation — even while a task is running.",
     "btw.ph": "Ask a side question… (Enter send · Shift+Enter newline · Paste/drop images or files)",
+    "tasks.complete_all": "Mark all done",
+    "tasks.clear": "Clear",
     "st.title": "Settings",
     "st.nav.general": "General",
     "st.nav.models": "Models & API",
@@ -1237,7 +1241,12 @@ function onCockpit(ev, { fromHistory = false } = {}) {
   $("ckTotIn").textContent = fmtCompact(cache.total_uncached_in);
   $("ckTotCache").textContent = fmtCompact(cache.total_cache_read);
   $("ckTotOut").textContent = fmtCompact(cache.total_out);
-  $("ckTotTurns").textContent = `${cache.total_calls || 0} / ${ctx.total_tool_calls || 0}`;
+  const callsCnt = cache.total_calls || 0;
+  const toolsCnt = ctx.total_tool_calls || 0;
+  $("ckTotTurns").textContent = `${callsCnt}/${toolsCnt}`;
+  $("ckTotTurns").title = currentLang === "en"
+    ? `${callsCnt} LLM calls · ${toolsCnt} tool calls`
+    : `模型调用 ${callsCnt} 次 · 工具调用 ${toolsCnt} 次`;
 
   renderContextPopover(ctx);
 
@@ -1686,38 +1695,81 @@ $("btw-input").addEventListener("keydown", (e) => {
 $("btw-clear").addEventListener("click", () => send({ type: "btw_clear" }));
 
 // ---------- Live Tasks (TodoWrite) ----------
+let currentTodos = [];
+function saveTodos(nextList) {
+  currentTodos = nextList.map((t) => ({
+    content: t.content,
+    status: t.status || "pending",
+    activeForm: t.activeForm || "",
+  }));
+  renderTodos(currentTodos);
+  send({ type: "set_todos", todos: currentTodos });
+}
 function renderTodos(todos) {
   const list = Array.isArray(todos) ? todos : [];
+  currentTodos = list;
   const done = list.filter((t) => t.status === "completed").length;
+  const allDone = list.length > 0 && done === list.length;
   const active = list.find((t) => t.status === "in_progress");
   $("tab-tasks-cnt").textContent = list.length ? `${done}/${list.length}` : "0";
   $("tasks-progress-lbl").textContent = list.length ? `${done} of ${list.length} completed` : "No active checklist yet";
   $("tasks-fill").style.width = list.length ? `${Math.round((done / list.length) * 100)}%` : "0%";
+  const acts = $("tasks-acts");
+  if (acts) acts.classList.toggle("hidden", !list.length);
+  const doneBtn = $("tasks-complete-all");
+  if (doneBtn) doneBtn.classList.toggle("hidden", allDone);
 
   // Sticky compact bar above composer
   const bar = $("todo-bar");
   if (!list.length) {
     bar.classList.add("hidden");
+    bar.classList.remove("all-done");
   } else {
     bar.classList.remove("hidden");
-    $("tb-text").textContent = active ? (active.activeForm || active.content) : (done === list.length ? "All tasks completed" : list[0].content);
+    bar.classList.toggle("all-done", allDone);
+    $("tb-text").textContent = active ? (active.activeForm || active.content) : (allDone ? (currentLang === "en" ? "All tasks completed" : "全部任务已完成") : list[0].content);
     $("tb-count").textContent = `${done}/${list.length}`;
   }
 
   const ul = $("tasks-list"); ul.innerHTML = "";
   if (!list.length) { ul.appendChild(el("li", "muted", "When the agent plans multi-step work via todo_write, steps appear live here.")); return; }
-  list.forEach((t) => {
+  list.forEach((t, idx) => {
     const li = el("li", `task-row ${t.status || "pending"}`);
+    li.title = t.status === "completed"
+      ? (currentLang === "en" ? "Click to mark pending" : "点击恢复为待办")
+      : (currentLang === "en" ? "Click to mark completed" : "点击勾选为已完成");
     const ic = el("span", "task-st");
     if (t.status === "completed") ic.innerHTML = SVG_CHECK;
     else if (t.status === "in_progress") ic.textContent = "●";
     else ic.textContent = "○";
     li.appendChild(ic);
     li.appendChild(el("span", null, t.status === "in_progress" && t.activeForm ? t.activeForm : t.content));
+    li.addEventListener("click", () => {
+      const next = currentTodos.map((item, i) => (
+        i === idx
+          ? { ...item, status: item.status === "completed" ? "pending" : "completed" }
+          : item
+      ));
+      saveTodos(next);
+    });
     ul.appendChild(li);
   });
 }
-$("todo-bar").addEventListener("click", () => openInspector("tasks"));
+$("todo-bar").addEventListener("click", (e) => {
+  if (e.target.closest("#tb-clear")) return;
+  openInspector("tasks");
+});
+$("todo-bar").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openInspector("tasks"); }
+});
+$("tb-clear")?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  saveTodos([]);
+});
+$("tasks-complete-all")?.addEventListener("click", () => {
+  saveTodos(currentTodos.map((t) => ({ ...t, status: "completed" })));
+});
+$("tasks-clear")?.addEventListener("click", () => saveTodos([]));
 
 // ---------- Git Changes & Diff ----------
 async function loadGitChanges() {
