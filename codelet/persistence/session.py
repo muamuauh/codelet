@@ -405,15 +405,20 @@ def restore_into(agent: "AgentLoop", snapshot: dict[str, Any]) -> None:
     agent.context.depth = int(snapshot.get("depth") or 0)
     agent.context._anchor = None
 
+    # Clean any dangling/orphaned tool blocks from interrupted snapshots.
+    if hasattr(agent.context, "sanitize_tool_pairs"):
+        agent.context.sanitize_tool_pairs()
+
     # Restore per-session telemetry (tokens, cache hit rate, latency/speed trend, cost).
     tele = getattr(agent, "telemetry", None)
     if tele is not None and hasattr(tele, "load_dict"):
         tele.load_dict(snapshot.get("telemetry"))
-        if tele.turns:
-            last = tele.turns[-1]
-            ctx_tok = last.context_tokens or last.input_tokens
+        for row in reversed(tele.turns):
+            ctx_tok = row.context_tokens or row.input_tokens
             if ctx_tok > 0:
                 agent.context.note_usage({"total_input_tokens": ctx_tok, "input_tokens": ctx_tok})
+                if agent.context._anchor is not None:
+                    break
 
     # Restore per-session tool call counts (fallback to tallying `tool_use` blocks
     # in saved messages for older snapshots).

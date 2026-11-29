@@ -237,9 +237,16 @@ class OpenAICompatClient(LLMClient):
         details_cached = 0
         details_write = 0
         if details is not None:
-            details_cached = int(getattr(details, "cached_tokens", 0) or (
-                details.get("cached_tokens", 0) if isinstance(details, dict) else 0
-            ) or 0)
+            details_cached = int(
+                getattr(details, "cached_tokens", 0)
+                or getattr(details, "cache_read_tokens", 0)
+                or (
+                    (details.get("cached_tokens") or details.get("cache_read_tokens") or 0)
+                    if isinstance(details, dict)
+                    else 0
+                )
+                or 0
+            )
             details_write = int(
                 getattr(details, "cache_creation_tokens", 0)
                 or getattr(details, "cache_write_tokens", 0)
@@ -250,7 +257,11 @@ class OpenAICompatClient(LLMClient):
                 )
                 or 0
             )
-        anthropic_cached = int(getattr(usage_obj, "cache_read_input_tokens", 0) or 0)
+        anthropic_cached = int(
+            getattr(usage_obj, "cache_read_input_tokens", 0)
+            or getattr(usage_obj, "cache_read_tokens", 0)
+            or 0
+        )
         cached = details_cached or anthropic_cached
         if cached:
             usage["cache_read_tokens"] = cached

@@ -320,7 +320,13 @@ class AgentLoop:
                 break
 
             self.context.add_assistant_message(response.raw_content)
-            tool_results = await self._dispatch_parallel(response.tool_calls)
+            try:
+                tool_results = await self._dispatch_parallel(response.tool_calls)
+            except asyncio.CancelledError:
+                # Never leave an unpaired assistant `tool_use` dangling at the end
+                # of context if the user cancels mid-tool-execution.
+                self.context.sanitize_tool_pairs()
+                raise
             self.context.add_tool_results(tool_results)
 
             # Opportunistic compaction: never mid-tool-execution -- only after

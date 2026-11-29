@@ -151,8 +151,73 @@ class ConversationContext:
         from .telemetry import resolve_input_tokens
 
         total_in, _, _, _ = resolve_input_tokens(usage)
-        if total_in > 0:
-            self._anchor = (total_in, len(self.messages))
+        if total_in <= 0:
+            return
+        # Guard against relays/providers that report uncached-only delta tokens
+        # (e.g. `prompt_tokens: 4` on prompt-cache hits without `cached_tokens`),
+        # which would otherwise collapse the Cockpit context gauge to `4 / 1M`.
+        heuristic = approx_tokens(self._system_prompt) + sum(
+            approx_tokens(_render_message(m)) for m in self.messages
+        )
+        if heuristic >= 500 and total_in < int(heuristic * 0.2):
+            return
+        self._anchor = (total_in, len(self.messages))
+
+    def sanitize_tool_pairs(self) -> int:
+        """Drop orphaned `tool_result` blocks (whose `tool_use_id` is absent in the
+        immediately preceding assistant message) and trailing unpaired `tool_use`
+        blocks so API calls can never 400 on malformed tool pairs."""
+        removed = 0
+        cleaned: list[dict[str, Any]] = []
+        for msg in self.messages:
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+            content = msg.get("content")
+            if role == "user" and isinstance(content, list):
+                prev_ids: set[str] = set()
+                if cleaned and cleaned[-1].get("role") == "assistant":
+                    prev_content = cleaned[-1].get("content")
+                    if isinstance(prev_content, list):
+                        for b in prev_content:
+                            if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("id"):
+                                prev_ids.add(str(b["id"]))
+                new_blocks = []
+                for b in content:
+                    if isinstance(b, dict) and b.get("type") == "tool_result":
+                        tid = str(b.get("tool_use_id") or "")
+                        if not tid or tid not in prev_ids:
+                            removed += 1
+                            continue
+                    new_blocks.append(b)
+                if new_blocks:
+                    cleaned.append({**msg, "content": new_blocks})
+                else:
+                    removed += 1
+                continue
+            cleaned.append(msg)
+
+        # Strip a dangling assistant `tool_use` turn at the very end if no
+        # matching `tool_result` follows (e.g. cancelled mid-tool-execution).
+        while cleaned and cleaned[-1].get("role") == "assistant":
+            c = cleaned[-1].get("content")
+            if not isinstance(c, list):
+                break
+            has_tu = any(isinstance(b, dict) and b.get("type") == "tool_use" for b in c)
+            if not has_tu:
+                break
+            non_tu = [b for b in c if not (isinstance(b, dict) and b.get("type") == "tool_use")]
+            removed += len(c) - len(non_tu)
+            if non_tu:
+                cleaned[-1] = {**cleaned[-1], "content": non_tu}
+            else:
+                cleaned.pop()
+            break
+
+        if removed:
+            self.messages = cleaned
+            self._anchor = None
+        return removed
 
     def estimate_tokens(self) -> int:
         """Prompt size the next call will have: the last reported
