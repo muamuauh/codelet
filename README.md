@@ -285,6 +285,7 @@ python -m evals.swebench.run_swebench --gold --limit 5
 | [docs/technical-details.md](./docs/technical-details.md) | 12 个易踩坑的实现细节 |
 | [docs/interview-qa.md](./docs/interview-qa.md) | 30 个 Agent 工程设计权衡 Q&A |
 | [docs/evaluation.md](./docs/evaluation.md) | 评测框架设计与过程指标 |
+| [docs/releasing.md](./docs/releasing.md) | 版本号管理、发版步骤与 CI 流水线 |
 
 ---
 

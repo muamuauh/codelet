@@ -7,6 +7,7 @@
 | [technical-details.md](technical-details.md) | 想知道实现细节为什么这么写 | 12 个深入主题：顺序保持、上下文隔离、深度上限、动态工具重绑、压缩安全、hooks 协议、配置优先级、OpenAI 边界、原子写、sync/async 桥接、diff 注入点 |
 | [interview-qa.md](interview-qa.md) | 想看设计权衡 / 准备讲项目 | 30 个 Q&A：架构决策、实现陷阱、未做的事、性能、可靠性、协作 |
 | [plugin-architecture.md](plugin-architecture.md) | 想扩展功能 / 写插件 | 插件接口与发现机制、内置 sandbox / rag / **evolve（自进化）**、与核心的集成点、信任边界（P8 / P9） |
+| [releasing.md](releasing.md) | 要发版 / 维护 CI | 版本号脚本、打 tag 发版、发布说明生成规则、手动触发与出错处理 |
 | [implementation-plan.md](implementation-plan.md) | 想看历史 | P1 → P5 的原始实现计划 |
 
 ## 推荐阅读顺序

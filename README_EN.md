@@ -171,7 +171,7 @@ python -m evals.runner                           # local task eval suite
 python -m evals.swebench.run_swebench --gold --limit 5
 ```
 
-Deep-dive docs (in Chinese): [USAGE.md](./USAGE.md) · [docs/architecture.md](./docs/architecture.md) · [docs/plugin-architecture.md](./docs/plugin-architecture.md) · [docs/flow-diagrams.md](./docs/flow-diagrams.md) · [docs/technical-details.md](./docs/technical-details.md) · [docs/interview-qa.md](./docs/interview-qa.md).
+Deep-dive docs (in Chinese): [USAGE.md](./USAGE.md) · [docs/architecture.md](./docs/architecture.md) · [docs/plugin-architecture.md](./docs/plugin-architecture.md) · [docs/flow-diagrams.md](./docs/flow-diagrams.md) · [docs/technical-details.md](./docs/technical-details.md) · [docs/interview-qa.md](./docs/interview-qa.md) · [docs/releasing.md](./docs/releasing.md) (release process).
 
 ---
 

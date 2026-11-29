@@ -160,6 +160,9 @@ def main(argv: list[str] | None = None) -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(body, encoding="utf-8")
     else:
+        # Windows consoles default to a legacy code page (e.g. GBK) that can't encode the emoji headings.
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8")
         sys.stdout.write(body)
     return 0
 
