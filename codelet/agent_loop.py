@@ -929,7 +929,7 @@ class AgentLoop:
         paraphrased away along with the conversation that produced it."""
         return self.todo_store.render() if self.todo_store.todos else ""
 
-    def _cap_output(self, tool_use_id: str, output: str) -> str:
+    def _cap_output(self, tool_use_id: str, output: str, *, tool_name: str = "") -> str:
         """L0: cap one tool output at `max_output_chars`, keeping head and tail
         (errors tend to be at the end). The full text goes to a temp file the
         model can page through with read_file(offset, limit)."""
@@ -938,9 +938,17 @@ class AgentLoop:
             return output
         path = spill(tool_use_id, output)
         where = f"full output saved to {path}" if path else "full output could not be saved"
-        half = cap // 2
-        return (f"{output[:half]}\n\n[... {len(output) - 2 * half} chars omitted; "
-                f"{where} ...]\n\n{output[-half:]}")
+        # Shell commands almost always place failures/tracebacks/summaries at the end,
+        # so keep 25% head + 75% tail for bash; keep balanced 50/50 for other tools.
+        if tool_name == "bash":
+            head = max(1, cap // 4)
+            tail = max(1, cap - head)
+        else:
+            head = max(1, cap // 2)
+            tail = max(1, cap - head)
+        omitted = len(output) - head - tail
+        return (f"{output[:head]}\n\n[... {omitted} chars omitted; "
+                f"{where} ...]\n\n{output[-tail:]}")
 
     async def _spin_until_first_token(self, queue: "asyncio.Queue[str | None]") -> str | None:
         """Show a "thinking" status with a rotating word until the first queue item
@@ -1109,7 +1117,7 @@ class AgentLoop:
         return {
             "type": "tool_result",
             "tool_use_id": call.id,
-            "content": self._cap_output(call.id, result.output),  # hooks saw it uncapped
+            "content": self._cap_output(call.id, result.output, tool_name=call.name),  # hooks saw it uncapped
             "is_error": result.is_error,
         }, ("error" if result.is_error else "ok"), result.output
 

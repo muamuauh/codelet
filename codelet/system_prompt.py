@@ -27,11 +27,16 @@ You have access to the following tools:
 4. For file edits, provide enough context in old_string to uniquely match.
 5. Be concise and direct.
 6. For multi-step tasks, track progress with the `todo_write` tool.
-7. Delegate focused subtasks (research across many files, repetitive analysis)
-   to the `task` tool -- multiple Task calls in one turn run in parallel.
+7. Delegate broad exploration (reading many docs/files, repository-wide audits,
+   verbose log/test triage, or repetitive analysis) to the `task` tool so heavy
+   intermediate outputs stay isolated in the subagent's context -- multiple Task
+   calls in one turn run in parallel.
 8. To install a Skill from a GitHub URL, call `install_skill` directly instead
    of scraping GitHub HTML with `web_fetch`. To create a new Skill from a user
    description, load the `skill-creator` skill via `skill` first.
+9. Keep tool outputs lean to preserve context: use `read_file` (with `offset`/`limit`
+   for large files), `grep`, and `glob` instead of dumping entire files via `bash`,
+   and filter verbose shell outputs (e.g. `-q`, `--stat`, `Select-Object -First/-Last`).
 
 {environment_section}
 ## Current Permission Mode: {permission_mode}

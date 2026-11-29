@@ -199,6 +199,13 @@ class ConversationContext:
                         raw_tools += approx_tokens(str(inner or ""))
                     elif btype == "tool_use":
                         raw_asst += approx_tokens(f"{b.get('name', '')} {b.get('input', '')}")
+                    elif btype in ("thinking", "reasoning"):
+                        t_txt = str(b.get("thinking") or b.get("reasoning") or b.get("text") or "")
+                        if t_txt:
+                            raw_asst += approx_tokens(t_txt)
+                    elif btype == "image":
+                        # Vision image blocks typically consume ~800-1600 tokens depending on resolution.
+                        raw_user += 1_000
                     elif btype == "text":
                         tok = approx_tokens(str(b.get("text", "")))
                         if role == "assistant":
@@ -210,10 +217,22 @@ class ConversationContext:
         raw_sum = raw_sys + raw_tools + raw_asst + raw_user
         if raw_sum > 0 and used > 0:
             scale = used / raw_sum
-            s_tok = int(round(raw_sys * scale))
-            t_tok = int(round(raw_tools * scale))
-            a_tok = int(round(raw_asst * scale))
-            u_tok = max(0, used - s_tok - t_tok - a_tok)
+            dyn_raw = raw_tools + raw_asst + raw_user
+            # In real tool/assistant conversations, prevent provider token
+            # discrepancies from over-inflating the fixed system prompt segment
+            # (BPE tokenization of prose stays well within ~1.5x of approx_tokens).
+            if raw_sys > 0 and (raw_tools > 0 or raw_asst > 0) and scale > 1.5 and dyn_raw > 0:
+                s_tok = min(used, int(round(raw_sys * 1.5)))
+                rem = max(0, used - s_tok)
+                dyn_scale = rem / dyn_raw
+                t_tok = int(round(raw_tools * dyn_scale))
+                a_tok = int(round(raw_asst * dyn_scale))
+                u_tok = max(0, rem - t_tok - a_tok)
+            else:
+                s_tok = int(round(raw_sys * scale))
+                t_tok = int(round(raw_tools * scale))
+                a_tok = int(round(raw_asst * scale))
+                u_tok = max(0, used - s_tok - t_tok - a_tok)
         else:
             s_tok, t_tok, a_tok, u_tok = raw_sys, raw_tools, raw_asst, raw_user
 
@@ -304,7 +323,9 @@ class ConversationContext:
         """
         ratio = self.config.compact_threshold_ratio
         count_hit = len(self.messages) >= int(self.config.max_context_messages * ratio)
-        clear_at = int(self.config.context_window * min(self.config.compact_clear_ratio, ratio))
+        clear_by_ratio = int(self.config.context_window * min(self.config.compact_clear_ratio, ratio))
+        max_cap = int(getattr(self.config, "compact_clear_max_tokens", 0) or 0)
+        clear_at = min(clear_by_ratio, max_cap) if max_cap > 0 else clear_by_ratio
 
         did = False
         if not count_hit and self.estimate_tokens() > clear_at:

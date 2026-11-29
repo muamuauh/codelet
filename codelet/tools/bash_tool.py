@@ -104,6 +104,22 @@ def decode_output(data: bytes | None) -> str:
     return data.decode("utf-8", errors="replace")
 
 
+_EXCESS_BLANKS_RE = re.compile(r"\n{4,}")
+
+
+def clean_shell_output(text: str) -> str:
+    """Reduce noisy terminal artifacts (carriage-return progress bars and runs
+    of blank lines) before sending command output to the model."""
+    if not text:
+        return ""
+    text = text.replace("\r\n", "\n")
+    if "\r" in text:
+        cleaned_lines = [line.rsplit("\r", 1)[-1] for line in text.split("\n")]
+        text = "\n".join(cleaned_lines)
+    text = _EXCESS_BLANKS_RE.sub("\n\n\n", text)
+    return text
+
+
 def is_read_only_command(command: str) -> bool:
     if not command.strip() or _SHELL_OPERATORS.search(command):
         return False
@@ -178,15 +194,23 @@ class BashTool(Tool):
                                         timeout=120)
             else:
                 result = subprocess.run(command, shell=True, capture_output=True, timeout=120)
-            stdout, stderr = decode_output(result.stdout), decode_output(result.stderr)
+            stdout = clean_shell_output(decode_output(result.stdout))
+            stderr = clean_shell_output(decode_output(result.stderr))
             parts: list[str] = []
             if stdout:
                 parts.append(stdout)
             if stderr:
                 parts.append(f"STDERR:\n{stderr}")
             output = "\n".join(parts) or "(no output)"
-            if len(output) > 50_000:
-                output = output[:50_000] + "\n... (truncated)"
+            # Memory backstop only; AgentLoop's L0 `_cap_output` handles normal
+            # capping + spilling full output to a temp file. Keep head + tail so
+            # errors/summaries at the bottom survive even massive logs.
+            if len(output) > 200_000:
+                output = (
+                    output[:40_000]
+                    + f"\n... ({len(output) - 200_000} chars omitted in bash memory guard) ...\n"
+                    + output[-160_000:]
+                )
             return ToolResult(output=output, is_error=result.returncode != 0)
         except subprocess.TimeoutExpired:
             return ToolResult(output="Error: command timed out after 120s", is_error=True)

@@ -5,7 +5,7 @@ from typing import Any
 
 from .base import Tool, ToolResult
 
-MAX_RESULTS = 500
+MAX_RESULTS = 150
 
 
 class GlobTool(Tool):

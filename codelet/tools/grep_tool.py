@@ -8,7 +8,12 @@ from typing import Any
 
 from .base import Tool, ToolResult
 
-MAX_MATCHES = 200
+MAX_MATCHES = 100
+MAX_LINE_CHARS = 300
+
+
+def _clip_line(line: str) -> str:
+    return line if len(line) <= MAX_LINE_CHARS else line[:MAX_LINE_CHARS] + "…"
 
 
 class GrepTool(Tool):
@@ -48,11 +53,13 @@ class GrepTool(Tool):
         if include:
             cmd.extend(["--glob", include])
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            result = subprocess.run(
+                cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30
+            )
             output = result.stdout.strip()
             if not output:
                 return ToolResult(output="No matches found.")
-            lines = output.split("\n")
+            lines = [_clip_line(ln) for ln in output.split("\n")]
             if len(lines) > MAX_MATCHES:
                 lines = lines[:MAX_MATCHES]
                 lines.append(f"... (truncated at {MAX_MATCHES} matches)")
@@ -73,9 +80,9 @@ class GrepTool(Tool):
             if not fp.is_file():
                 continue
             try:
-                for i, line in enumerate(fp.read_text(errors="replace").splitlines(), 1):
+                for i, line in enumerate(fp.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
                     if regex.search(line):
-                        matches.append(f"{fp}:{i}:{line.rstrip()}")
+                        matches.append(_clip_line(f"{fp}:{i}:{line.rstrip()}"))
                         if len(matches) >= MAX_MATCHES:
                             matches.append(f"... (truncated at {MAX_MATCHES} matches)")
                             return ToolResult(output="\n".join(matches))

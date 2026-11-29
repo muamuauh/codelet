@@ -112,3 +112,51 @@ def test_grep_finds_pattern(tmp_path: Path):
     result = GrepTool().execute({"pattern": r"ERROR", "path": str(tmp_path)})
     assert not result.is_error
     assert "boom" in result.output
+
+
+def test_file_read_utf8_chinese_and_default_pagination(tmp_path: Path):
+    from codelet.tools.file_read import DEFAULT_READ_LINES
+
+    # UTF-8 Chinese text (with BOM) must never turn into mojibake on Windows
+    zh_file = tmp_path / "cn.md"
+    zh_file.write_bytes("中文标题：上下文优化方案\n第二行测试\n".encode("utf-8-sig"))
+    r = FileReadTool().execute({"path": str(zh_file)})
+    assert not r.is_error
+    assert "中文标题：上下文优化方案" in r.output
+    assert "\ufeff" not in r.output
+
+    # Large file without explicit `limit` defaults to DEFAULT_READ_LINES + pagination hint
+    big = tmp_path / "big.txt"
+    big.write_text("\n".join(f"line-{i}" for i in range(1, DEFAULT_READ_LINES + 120)) + "\n", encoding="utf-8")
+    r_big = FileReadTool().execute({"path": str(big)})
+    assert not r_big.is_error
+    assert f"line-{DEFAULT_READ_LINES}" in r_big.output
+    assert f"line-{DEFAULT_READ_LINES + 1}" not in r_big.output
+    assert f"offset={DEFAULT_READ_LINES + 1}" in r_big.output
+
+    # Explicit offset + limit reads the next slice cleanly
+    r_next = FileReadTool().execute({"path": str(big), "offset": DEFAULT_READ_LINES + 1, "limit": 20})
+    assert f"line-{DEFAULT_READ_LINES + 1}" in r_next.output
+    assert f"line-{DEFAULT_READ_LINES + 20}" in r_next.output
+
+
+def test_clean_shell_output_and_bash_tail_biased_cap():
+    from codelet.agent_loop import AgentLoop
+    from codelet.config import Config
+    from codelet.llm.base import LLMClient, LLMResponse
+    from codelet.tools.bash_tool import clean_shell_output
+
+    raw = "downloading 10%\rdownloading 50%\rdownloading 100%\r\n\r\n\r\n\r\n\r\nDONE"
+    cleaned = clean_shell_output(raw)
+    assert cleaned == "downloading 100%\n\n\nDONE"
+
+    class _Dummy(LLMClient):
+        def chat(self, **kw):
+            return LLMResponse()
+
+    agent = AgentLoop(config=Config(max_output_chars=1_000), client=_Dummy())
+    big_log = ("H" * 2_000) + ("T" * 2_000)
+    capped = agent._cap_output("call-1", big_log, tool_name="bash")
+    # 25% head (250 H's) + 75% tail (750 T's)
+    assert capped.startswith("H" * 250 + "\n\n[...")
+    assert capped.endswith("T" * 750)

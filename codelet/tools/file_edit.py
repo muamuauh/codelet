@@ -66,7 +66,7 @@ class FileEditTool(Tool):
             return ToolResult(output="Error: old_string must not be empty", is_error=True)
 
         try:
-            content = filepath.read_text(errors="replace")
+            content = filepath.read_text(encoding="utf-8", errors="replace")
         except Exception as exc:
             return ToolResult(output=f"Error reading file: {exc}", is_error=True)
 

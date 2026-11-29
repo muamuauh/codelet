@@ -218,6 +218,30 @@ async def test_l1_placeholder_keeps_the_spill_path():
 
 
 @pytest.mark.asyncio
+async def test_l1_respects_absolute_max_tokens_cap_on_1m_window():
+    # On a 1M-token window, ratio-only L1 (0.5 * 1M = 524K) would never fire at 90K;
+    # compact_clear_max_tokens=80_000 forces a single batch clear of stale tool outputs.
+    cfg = Config(
+        context_window=1_048_576,
+        compact_clear_ratio=0.5,
+        compact_clear_max_tokens=80_000,
+        compact_threshold_ratio=0.75,
+        compact_keep_recent=2,
+    )
+    ctx = ConversationContext(config=cfg)
+    client = StubSummarizer()
+    _big_tool_rounds(ctx, 5, 4_000, name="bash")
+    ctx.note_usage({"input_tokens": 95_000})
+
+    assert await ctx.compact_if_needed(client) is True
+    assert client.calls == []                    # L1 only, no L2 summary call
+    assert ctx.cleared_results == 4 and ctx.compactions == 0
+    results = _results(ctx)
+    assert all(r.startswith("[cleared to save context: bash output, ") for r in results[:4])
+    assert results[4].startswith("out4 ")        # most recent tool result kept intact
+
+
+@pytest.mark.asyncio
 async def test_l2_prompt_is_structured():
     cfg = Config(context_window=1_000, compact_threshold_ratio=0.5, compact_keep_recent=2)
     ctx = ConversationContext(config=cfg)

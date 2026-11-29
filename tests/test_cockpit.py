@@ -768,4 +768,27 @@ def test_anthropic_and_relay_exclusive_cache_usage_anchors_context_and_telemetry
     assert resolve_input_tokens(oai_usage) == (10_000, 2_500, 7_500, 0)
 
 
+def test_breakdown_counts_thinking_and_does_not_inflate_system_prompt():
+    ctx = ConversationContext(Config(context_window=1_048_576))
+    ctx.set_system_prompt("You are codelet. " * 200)  # ~850 tokens
+    ctx.add_user_message("Inspect the logs")
+    ctx.add_assistant_message([
+        {"type": "thinking", "thinking": "deep reasoning " * 1000},
+        {"type": "tool_use", "id": "t1", "name": "bash", "input": {"command": "pytest"}},
+    ])
+    ctx.add_tool_results([
+        {"type": "tool_result", "tool_use_id": "t1", "content": "log line\n" * 2000},
+    ])
+    # Simulate provider reporting a much larger anchored token count (e.g. 200K)
+    ctx.note_usage({"input_tokens": 200_000})
+    bd = ctx.breakdown()
+    segs = bd["segments"]
+    assert bd["used"] == 200_000
+    # System prompt must stay bounded near its true ~1.5x estimate (never 49K!)
+    assert segs["system"] < 2_500
+    assert segs["tools"] > 50_000
+    assert segs["assistant"] > 10_000
+    assert segs["system"] + segs["tools"] + segs["assistant"] + segs["user"] == 200_000
+
+
 
