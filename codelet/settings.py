@@ -68,6 +68,55 @@ DEFAULT_API_KEY_ENV: dict[str, str] = {
     "openai": "OPENAI_API_KEY",
 }
 
+_PLACEHOLDER_KEY_TOKENS = (
+    "paste-key-here",
+    "your-api-key",
+    "your_api_key",
+    "replace-me",
+    "replace_me",
+    "changeme",
+    "example-key",
+)
+
+
+def is_placeholder_secret(value: str | None) -> bool:
+    """Return True if an API key string is clearly an unedited template placeholder."""
+    if not value or not isinstance(value, str):
+        return False
+    s = value.strip().lower()
+    if not s:
+        return False
+    if (s.startswith("<") and s.endswith(">")) or (s.startswith("${") and s.endswith("}")):
+        return True
+    if any(tok in s for tok in _PLACEHOLDER_KEY_TOKENS):
+        return True
+    if s in ("sk-...", "sk-xxx", "sk-xxxx", "xxx", "xxxx", "placeholder"):
+        return True
+    return False
+
+
+def is_example_profile(name: str, entry: dict[str, Any] | None) -> bool:
+    """Return True for sample/template profiles (e.g. `custom-inline-example`)
+    that should not appear as real configured providers in the UI."""
+    if not isinstance(entry, dict):
+        return False
+    lname = (name or "").strip().lower()
+    base_url = str(entry.get("base_url") or "").strip().lower()
+    model = str(entry.get("model") or "").strip().lower()
+    raw_key = entry.get("api_key")
+    has_placeholder_url = "example.com" in base_url or "your-proxy" in base_url
+    has_placeholder_key = is_placeholder_secret(raw_key if isinstance(raw_key, str) else None)
+    has_placeholder_model = model in ("your-model-name", "your-model", "<model>")
+    if lname == "custom-inline-example":
+        return True
+    if (lname.endswith("-example") or lname.startswith("example-")) and (
+        has_placeholder_url or has_placeholder_key or has_placeholder_model
+    ):
+        return True
+    if has_placeholder_url and (has_placeholder_key or has_placeholder_model):
+        return True
+    return False
+
 
 def _read_json(path: Path) -> dict[str, Any]:
     if not path.is_file():
@@ -272,10 +321,16 @@ def resolve_profile(settings: dict[str, Any], profile_name: str | None = None) -
     provider = prof.get("provider") or name
 
     # api_key resolution: inline > api_key_env > provider default
-    api_key: str | None = prof.get("api_key")
+    # Ignore obvious template placeholder strings (e.g. "sk-paste-key-here-...").
+    raw_inline = prof.get("api_key")
+    api_key: str | None = (
+        raw_inline if (isinstance(raw_inline, str) and raw_inline.strip() and not is_placeholder_secret(raw_inline)) else None
+    )
     api_key_env = prof.get("api_key_env") or DEFAULT_API_KEY_ENV.get(provider, "")
     if api_key is None and api_key_env:
-        api_key = os.environ.get(api_key_env)
+        env_val = os.environ.get(api_key_env)
+        if env_val and not is_placeholder_secret(env_val):
+            api_key = env_val
 
     # Top-level `model` (outside profiles) is a fallback for profiles that
     # don't specify their own.

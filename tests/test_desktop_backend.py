@@ -875,6 +875,52 @@ def test_session_persists_and_restores_full_telemetry_across_resume(tmp_path, mo
         assert resumed["cockpit"]["perf"]["latest_speed_tps"] == 50.0
 
 
+def test_settings_filters_example_and_placeholder_profiles(tmp_path, monkeypatch):
+    import json
+    from codelet.settings import resolve_profile
+
+    proj_cfg = tmp_path / ".codelet" / "settings.json"
+    proj_cfg.parent.mkdir(parents=True)
+    proj_cfg.write_text(json.dumps({
+        "profiles": {
+            "custom-inline-example": {
+                "provider": "openai",
+                "base_url": "https://your-proxy.example.com/v1",
+                "model": "your-model-name",
+                "api_key": "sk-paste-key-here-or-use-api_key_env-instead",
+            },
+            "demo-example": {
+                "provider": "openai",
+                "base_url": "https://api.example.com/v1",
+                "model": "your-model-name",
+                "api_key": "sk-your-api-key",
+            },
+            "real-relay": {
+                "provider": "openai",
+                "base_url": "https://relay.acme.dev/v1",
+                "model": "gpt-4o",
+                "api_key": "sk-real-secret-123456",
+            },
+        },
+    }), encoding="utf-8")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("codelet.web.server._user_settings_file", lambda: tmp_path / "user_settings.json")
+    monkeypatch.setattr("codelet.web.server._workspace_states_file", lambda: tmp_path / "ws_states.json")
+
+    # resolve_profile must treat placeholder API keys as unconfigured (None).
+    res_example = resolve_profile(json.loads(proj_cfg.read_text(encoding="utf-8")), "custom-inline-example")
+    assert res_example["api_key"] is None
+
+    app = create_app(auto_refresh=False)
+    client = TestClient(app)
+    data = client.get("/api/settings").json()
+    assert "custom-inline-example" not in data["profiles"]
+    assert "demo-example" not in data["profiles"]
+    assert "real-relay" in data["profiles"]
+    assert data["profiles"]["real-relay"]["api_key_configured"] is True
+
+
 
 
 

@@ -58,7 +58,7 @@ from ..persistence.session import (
     rename_session,
     restore_into,
 )
-from ..settings import load_env_files, load_settings, resolve_profile
+from ..settings import is_example_profile, load_env_files, load_settings, resolve_profile
 from ..skills.loader import load_skills
 from ..slash.loader import expand_command, load_commands
 from ..system_prompt import build_system_prompt
@@ -1412,7 +1412,10 @@ class Connection:
             "api_key_configured": bool(c.api_key),
             "models": model_ids, "model_catalog": model_catalog,
             "models_meta": models_meta, "user": _current_user(),
-            "profiles": sorted((self.settings.get("profiles") or {}).keys()),
+            "profiles": sorted(
+                k for k, v in (self.settings.get("profiles") or {}).items()
+                if not is_example_profile(k, v)
+            ),
         }
 
     def _workspace_data(self) -> dict[str, Any]:
@@ -1848,7 +1851,10 @@ def create_app(
             "api_key_configured": bool(c.api_key),
             "models": model_ids, "model_catalog": model_entries,
             "models_meta": models_meta, "user": _current_user(),
-            "profiles": sorted((settings.get("profiles") or {}).keys()),
+            "profiles": sorted(
+                k for k, v in (settings.get("profiles") or {}).items()
+                if not is_example_profile(k, v)
+            ),
         }
 
     def _plugins_settings_view() -> list[dict[str, Any]]:
@@ -1868,7 +1874,7 @@ def create_app(
         raw_profiles = settings.get("profiles") or {}
         profiles_out: dict[str, dict[str, Any]] = {}
         for pname, pentry in raw_profiles.items():
-            if not isinstance(pentry, dict):
+            if not isinstance(pentry, dict) or is_example_profile(pname, pentry):
                 continue
             r = resolve_profile(settings, pname)
             profiles_out[pname] = {
