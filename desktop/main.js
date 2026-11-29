@@ -84,6 +84,12 @@ function isSafeHttpUrl(url) {
 }
 
 function resolveAsset(filename) {
+  const unpacked = path.join(
+    __dirname.replace(/app\.asar([\\/]|$)/i, "app.asar.unpacked$1"),
+    "assets",
+    filename
+  );
+  if (fs.existsSync(unpacked)) return unpacked;
   return path.join(__dirname, "assets", filename);
 }
 
@@ -434,6 +440,10 @@ async function bootBackendAndLoad() {
         .catch(() => {});
     }
   }
+}
+
+if (process.platform === "win32") {
+  app.setAppUserModelId("io.github.gjq00.codelet");
 }
 
 const gotLock = app.requestSingleInstanceLock();

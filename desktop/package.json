@@ -26,6 +26,9 @@
     "productName": "codelet",
     "electronDist": "node_modules/electron/dist",
     "asar": true,
+    "asarUnpack": [
+      "assets/**/*"
+    ],
     "publish": [
       {
         "provider": "github",
@@ -56,7 +59,7 @@
     ],
     "win": {
       "icon": "assets/icon.ico",
-      "signAndEditExecutable": false,
+      "signAndEditExecutable": true,
       "target": [
         "dir",
         "portable",
@@ -73,6 +76,8 @@
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "shortcutName": "codelet",
+      "installerIcon": "assets/icon.ico",
+      "uninstallerIcon": "assets/icon.ico",
       "include": "scripts/installer.nsh",
       "artifactName": "codelet-Setup-${version}.exe"
     }
