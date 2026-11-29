@@ -1493,3 +1493,9 @@ sup.plan-hl-tag.submitted {
   #app.insp-open #inspector { position: fixed; top: 0; right: 0; bottom: 0; width: min(420px, 92vw); z-index: 28; box-shadow: var(--shadow); }
   .kbd-btn span, .kbd-btn kbd { display: none; }
 }
+
+/* Plugin UI overrides: image logos (ctx.set_branding(logo_url=...)) and plugin-started turns */
+.brand-logo-img { width: 1.15em; height: 1.15em; object-fit: contain; vertical-align: -0.18em; border-radius: 3px; }
+.avatar .brand-logo-img, .empty-logo .brand-logo-img, .st-about-logo .brand-logo-img { width: 70%; height: 70%; vertical-align: middle; }
+.msg.user.auto-prompt .bubble { border: 1px dashed var(--border-strong); background: var(--panel-2); color: var(--muted); }
+.msg.user.auto-prompt .who { color: var(--info); }

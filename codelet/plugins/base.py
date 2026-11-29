@@ -17,6 +17,18 @@ In `setup` it calls methods on `PluginContext` to contribute:
   - `on_turn(fn)`                  -- fn(text) -> TurnPolicy | None
   - `on_dispose(fn)` / `effect(fn)`-- reversible cleanup hooks run on unmount
   - `ctx.config` / `ctx.host`      -- plugin config dict and live AgentLoop
+
+Plugin API v2 (feature-detect with `ctx.has("<capability>")`):
+
+  - `notify(msg, level)`           -- show a notice line in the chat (thread-safe)
+  - `background(fn, interval=..)`  -- managed daemon thread, stopped on unmount
+  - `submit_prompt(text)`          -- start an agent turn without user input
+                                      (Web/Desktop; queued while a turn runs)
+  - `refresh_panel(panel_id)`      -- push fresh panel data to the open Inspector
+  - `set_branding(...)`            -- rename the app / logo / assistant label
+  - `set_theme(tokens, mode=..)`   -- override CSS design tokens (colors, fonts)
+  - `add_css(css)`                 -- inject a stylesheet into the Web UI
+  - `data_dir` / `file_data_uri()` -- per-plugin storage folder, inline logo files
 """
 from __future__ import annotations
 
@@ -27,6 +39,8 @@ from typing import Any, Awaitable, Callable, Protocol, runtime_checkable
 
 from ..skills.loader import Skill, iter_skill_files, parse_skill_file
 from ..tools.base import Tool, ToolRegistry, ToolResult
+from . import runtime as _rt
+from .runtime import CAPABILITIES, PLUGIN_API_VERSION, BackgroundTask
 
 
 @dataclass
@@ -97,6 +111,107 @@ class PluginContext:
         self.skills: list[Skill] = []
         self.panels: list[PluginPanel] = []
         self.disposers: list[Disposer] = []
+        self.ui: dict[str, Any] = _rt.empty_ui()
+        self.background_tasks: list[BackgroundTask] = []
+
+    # ------------------------------------------------------------------ v2: introspection
+
+    api_version: int = PLUGIN_API_VERSION
+    capabilities: frozenset[str] = CAPABILITIES
+
+    def has(self, capability: str) -> bool:
+        """Feature-detect an API capability, e.g. `ctx.has("background")`."""
+        return capability in self.capabilities
+
+    @property
+    def live(self) -> bool:
+        """True when mounted into a real session (False for throwaway listings,
+        e.g. the Settings page enumerating plugins). Background work only runs live."""
+        return self.host is not None
+
+    @property
+    def data_dir(self) -> Path:
+        """Persistent per-plugin folder `~/.codelet/plugin-data/<name>/` (created on access)."""
+        safe = "".join(c if (c.isalnum() or c in "-_.") else "-" for c in (self.plugin_name or "plugin"))
+        d = Path.home() / ".codelet" / "plugin-data" / safe
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    # ------------------------------------------------------------------ v2: runtime
+
+    def notify(self, message: str, *, level: str = "info") -> None:
+        """Show a notice in the chat (`info|warn|error|dim`). Safe from any thread."""
+        fn = getattr(self.host, "plugin_notify", None)
+        if callable(fn):
+            fn(self.plugin_name, str(message), level=level)
+        else:
+            print(f"[{self.plugin_name}] {message}", file=sys.stderr)
+
+    def background(
+        self,
+        fn: Callable[..., Any],
+        interval: float | None = None,
+        *,
+        delay: float = 0.0,
+        name: str = "",
+    ) -> BackgroundTask | None:
+        """Run `fn` on a managed daemon thread: once, or every `interval` seconds.
+
+        Stopped automatically on unmount. Returns None (and does nothing) when the
+        plugin is not mounted into a live session. `fn` may be `async def` and may
+        accept the task as its single argument to poll `task.stopped`/`task.wait(s)`.
+        """
+        if not self.live:
+            return None
+        label = f"{self.plugin_name}:{name or getattr(fn, '__name__', 'task')}"
+        task = BackgroundTask(
+            fn, interval=interval, delay=delay, name=label,
+            on_error=lambda msg: self.notify(f"background task '{label}' failed: {msg}", level="warn"),
+        )
+        self.background_tasks.append(task)
+        self.disposers.append(task.stop)
+        return task.start()
+
+    def submit_prompt(self, text: str) -> bool:
+        """Start an agent turn with `text` as if the user sent it (tagged with this
+        plugin's name). Queued if a turn is running. Returns False when the host
+        UI cannot accept automated prompts (CLI / no session)."""
+        fn = getattr(self.host, "submit_plugin_prompt", None)
+        if not callable(fn) or not str(text or "").strip():
+            return False
+        return bool(fn(self.plugin_name, str(text)))
+
+    def refresh_panel(self, panel_id: str) -> None:
+        """Re-render one of this plugin's panels and push it to the open Inspector."""
+        fn = getattr(self.host, "plugin_refresh_panel", None)
+        if callable(fn):
+            fn(panel_id)
+
+    # ------------------------------------------------------------------ v2: UI customization
+
+    def set_branding(self, **fields: Any) -> None:
+        """Rebrand the Web/Desktop UI while this plugin is enabled. Fields:
+        app_name, assistant_name, logo_text, logo_url, tagline, composer_placeholder,
+        window_title. Unknown fields raise ValueError (setup then fails visibly)."""
+        self.ui["branding"].update(_rt.validate_branding(fields))
+
+    def set_theme(self, tokens: dict[str, str], *, mode: str = "both") -> None:
+        """Override CSS design tokens, e.g. `{"accent": "#7c3aed", "sans": "Inter"}`.
+        Names map to `--<name>` variables (see codelet/web/static/style.css :root)."""
+        mode, clean = _rt.validate_theme(tokens, mode)
+        for scheme in (("light", "dark") if mode == "both" else (mode,)):
+            self.ui["theme"][scheme].update(clean)
+
+    def add_css(self, css: str) -> None:
+        """Inject a raw stylesheet into the Web UI (removed again on unmount)."""
+        text = _rt.validate_css(css)
+        if text.strip():
+            self.ui["css"].append(text)
+
+    @staticmethod
+    def file_data_uri(path: str | Path) -> str:
+        """Inline a small local image (png/svg/ico/…) as a `data:` URI for `logo_url`."""
+        return _rt.file_data_uri(path)
 
     def register_tool(self, tool: Tool) -> None:
         """Add a tool (or override an existing one; original is restored on dispose)."""
@@ -224,6 +339,8 @@ class PluginHandle:
     panels: list[PluginPanel] = field(default_factory=list)
     provided_services: list[str] = field(default_factory=list)
     disposers: list[Disposer] = field(default_factory=list)
+    ui: dict[str, Any] = field(default_factory=_rt.empty_ui)
+    background_tasks: list[BackgroundTask] = field(default_factory=list)
     active: bool = True
 
     def dispose(self, registry: ToolRegistry, services: dict[str, Any] | None = None) -> None:

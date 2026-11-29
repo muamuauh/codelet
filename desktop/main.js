@@ -240,6 +240,14 @@ function registerIpc() {
     }
   });
 
+  ipcMain.on("desktop:set-branding", (_event, branding) => {
+    // Plugins can rebrand the app (ctx.set_branding); keep the tray tooltip in sync.
+    const name = String((branding && branding.app_name) || "codelet").slice(0, 40);
+    if (tray && !tray.isDestroyed()) {
+      tray.setToolTip(name === "codelet" ? "codelet — Local AI Coding Workbench" : name);
+    }
+  });
+
   ipcMain.on("desktop:workspace-changed", (_event, cwd) => {
     if (cwd && typeof cwd === "string") {
       currentWorkspace = cwd;

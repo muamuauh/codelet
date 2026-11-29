@@ -355,8 +355,24 @@ const I18N = {
   },
 };
 
+// ---------- plugin UI overrides: branding state (declared early; t() depends on it) ----------
+const BRAND_DEFAULTS = {
+  app_name: "codelet", assistant_name: "", logo_text: "◆", logo_url: "",
+  tagline: "", composer_placeholder: "", window_title: "",
+};
+let brand = { ...BRAND_DEFAULTS };
+let lastWorkspaceName = "";
+// Replace the product word in UI copy, but never inside paths like ~/.codelet/ or codelet-backend.
+const BRAND_WORD_RE = /(?<![\w./~-])codelet(?![\w/-])/g;
+function brandText(s) {
+  if (typeof s !== "string" || !brand.app_name || brand.app_name === "codelet") return s;
+  return s.replace(BRAND_WORD_RE, brand.app_name);
+}
+function assistantName() { return brand.assistant_name || brand.app_name || "codelet"; }
+
 function t(key) {
-  return (I18N[currentLang] && I18N[currentLang][key]) || (I18N.zh && I18N.zh[key]) || key;
+  const raw = (I18N[currentLang] && I18N[currentLang][key]) || (I18N.zh && I18N.zh[key]) || key;
+  return brandText(raw);
 }
 
 function applyLanguage(lang) {
@@ -377,6 +393,7 @@ function applyLanguage(lang) {
     const key = node.getAttribute("data-i18n-prompt");
     if (key) node.dataset.prompt = t(key);
   });
+  applyBrandCopy();
 
   const langSel = $("st-gen-lang");
   if (langSel) langSel.value = currentLang;
@@ -600,10 +617,12 @@ function summarizeToolInput(name, input) {
 // ---------- messages & collapsible turn trace ----------
 function addMessage(role, { ts = null } = {}) {
   const msg = el("div", `msg ${role}`);
-  msg.appendChild(el("div", "avatar", role === "assistant" ? "◆" : "U"));
+  const avatar = el("div", "avatar", role === "assistant" ? "" : "U");
+  if (role === "assistant") setLogo(avatar);
+  msg.appendChild(avatar);
   const body = el("div", "body");
   const head = el("div", "msg-head");
-  head.appendChild(el("div", "who", role === "assistant" ? "codelet" : "You"));
+  head.appendChild(el("div", "who", role === "assistant" ? assistantName() : "You"));
   const tsSec = ts === null ? Date.now() / 1000 : Number(ts || 0);
   const timeEl = el("span", "msg-time mono");
   if (tsSec > 0) {
@@ -854,11 +873,14 @@ function render(ev) {
       return loadSessions();
     case "tools": return renderToolsList(ev.tools);
     case "skills": return renderSkillsList(ev.skills);
-    case "plugins": return renderPluginsList(ev.plugins);
+    case "plugins":
+      if (ev.ui_overrides) applyUiOverrides(ev.ui_overrides);
+      return renderPluginsList(ev.plugins);
     case "commands": availableCommands = Array.isArray(ev.commands) ? ev.commands : []; return;
     case "todos": return renderTodos(ev.todos || []);
     case "cockpit": return onCockpit(ev);
     case "panels": return syncPluginPanels(ev.panels || []);
+    case "external_prompt": return onExternalPrompt(ev);
     case "panel_data": return renderPluginPanelData(ev);
     case "ui_action": return onUiAction(ev);
     case "export_markdown": return downloadMarkdown(ev.filename || "codelet.md", ev.content || "");
@@ -1029,6 +1051,113 @@ function onUiAction(ev) {
   if (ev.open_modal === "model") openModelModal();
 }
 const desktopApi = () => (typeof window !== "undefined" && window.codeletDesktop) || null;
+
+// ---------- plugin UI overrides: apply branding / theme tokens / css ----------
+// Payload (`ui_overrides` field of the server `plugins` frame, merged from active plugins in mount order):
+//   { branding: {app_name, logo_text, ...}, theme: {light: {--tok: v}, dark: {...}}, css: [{plugin, css}] }
+function setLogo(node) {
+  if (!node) return;
+  node.textContent = "";
+  if (brand.logo_url) {
+    const im = document.createElement("img");
+    im.src = brand.logo_url; im.alt = ""; im.className = "brand-logo-img";
+    node.appendChild(im);
+  } else {
+    node.textContent = brand.logo_text || "◆";
+  }
+}
+function windowTitle() {
+  if (brand.window_title) return brand.window_title;
+  const name = brand.app_name || "codelet";
+  return lastWorkspaceName ? `${name} — ${lastWorkspaceName}` : name;
+}
+function applyBrandCopy() {
+  if (brand.tagline) document.querySelectorAll(".empty-sub").forEach((n) => { n.textContent = brand.tagline; });
+  if (brand.composer_placeholder && $("input")) $("input").placeholder = brand.composer_placeholder;
+}
+function themeCss(theme) {
+  const decl = (obj) => Object.entries(obj || {}).map(([k, v]) => `${k}: ${v};`).join(" ");
+  const light = decl(theme && theme.light);
+  const dark = decl(theme && theme.dark);
+  let css = "";
+  if (light) css += `:root { ${light} }\n`;
+  if (dark) {
+    css += `:root[data-theme="dark"] { ${dark} }\n`;
+    css += `@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { ${dark} } }\n`;
+  }
+  return css;
+}
+let lastUiOverridesJson = "";
+function applyUiOverrides(ev, { persist = true } = {}) {
+  const data = ev || {};
+  const json = JSON.stringify({ b: data.branding || {}, t: data.theme || {}, c: data.css || [] });
+  if (json === lastUiOverridesJson) return;
+  lastUiOverridesJson = json;
+  brand ={ ...BRAND_DEFAULTS, ...(data.branding || {}) };
+  if (!brand.app_name) brand.app_name = "codelet";
+
+  // Brand surfaces.
+  const brandEl = document.querySelector(".brand");
+  if (brandEl) {
+    brandEl.textContent = "";
+    const lg = el("span", "logo");
+    setLogo(lg);
+    brandEl.appendChild(lg);
+    brandEl.appendChild(document.createTextNode(" " + brand.app_name));
+  }
+  document.querySelectorAll(".empty-logo, .st-about-logo").forEach((n) => setLogo(n));
+  document.querySelectorAll(".empty-title, .st-about-name").forEach((n) => { n.textContent = brand.app_name; });
+  document.querySelectorAll(".msg.assistant .avatar").forEach((n) => setLogo(n));
+  document.querySelectorAll(".msg.assistant .who").forEach((n) => { n.textContent = assistantName(); });
+  document.title = windowTitle();
+  applyLanguage(currentLang); // re-renders i18n copy through brandText() + applyBrandCopy()
+
+  // Theme tokens.
+  let themeEl = document.getElementById("plugin-theme");
+  const tcss = themeCss(data.theme || {});
+  if (tcss) {
+    if (!themeEl) { themeEl = document.createElement("style"); themeEl.id = "plugin-theme"; document.head.appendChild(themeEl); }
+    themeEl.textContent = tcss;
+  } else if (themeEl) {
+    themeEl.remove();
+  }
+
+  // Plugin stylesheets (appended after the theme so they can use the tokens).
+  document.querySelectorAll("style[data-plugin-css]").forEach((n) => n.remove());
+  (Array.isArray(data.css) ? data.css : []).forEach((item) => {
+    if (!item || typeof item.css !== "string") return;
+    const st = document.createElement("style");
+    st.dataset.pluginCss = String(item.plugin || "plugin");
+    st.textContent = item.css;
+    document.head.appendChild(st);
+  });
+
+  const api = desktopApi();
+  if (api) {
+    if (typeof api.setTitle === "function") api.setTitle(windowTitle());
+    if (typeof api.setBranding === "function") api.setBranding({ app_name: brand.app_name });
+  }
+  if (persist) {
+    try {
+      const noBrand = !data.branding || !Object.keys(data.branding).length;
+      const noStyle = !tcss && !(Array.isArray(data.css) && data.css.length);
+      if (noBrand && noStyle) localStorage.removeItem("codelet_ui_overrides");
+      else localStorage.setItem("codelet_ui_overrides", JSON.stringify({ branding: data.branding || {}, theme: data.theme || {}, css: data.css || [] }));
+    } catch (_) {}
+  }
+}
+function onExternalPrompt(ev) {
+  // A plugin started this turn (ctx.submit_prompt) — show it like a user message.
+  const b = addMessage("user", { ts: ev.ts || null });
+  const who = b.head && b.head.querySelector(".who");
+  if (who) who.textContent = ev.source ? `⚙ ${ev.source}` : "⚙ plugin";
+  b.msg.classList.add("auto-prompt");
+  b.text = ev.text || "";
+  b.bubble.textContent = b.text;
+  current = null;
+  setBusy(true);
+  scroll(true);
+}
 function pushNotice(message, level = "info") {
   transcript.appendChild(el("div", `note ${level}`, message));
   toggleEmpty();
@@ -2163,9 +2292,11 @@ function onWorkspace(ev) {
     applyWorkspaceUiState(ev.ui_state);
     loadSessions();
   }
+  lastWorkspaceName = name || "";
+  document.title = windowTitle();
   const api = desktopApi();
   if (api) {
-    if (typeof api.setTitle === "function") api.setTitle(`codelet — ${name}`);
+    if (typeof api.setTitle === "function") api.setTitle(windowTitle());
     if (typeof api.reportWorkspace === "function" && ev.cwd) api.reportWorkspace(ev.cwd);
   }
 }
@@ -2885,12 +3016,12 @@ function renderSkillsList(rows) {
 async function triggerQuitApp() {
   const api = desktopApi();
   if (api && typeof api.quitApp === "function") {
-    const ok = await askConfirm({ title: "退出 codelet？", message: "将退出 codelet 桌面端并停止本地后端服务。", okText: "退出", danger: true });
+    const ok = await askConfirm({ title: brandText("退出 codelet？"), message: brandText("将退出 codelet 桌面端并停止本地后端服务。"), okText: "退出", danger: true });
     if (!ok) return;
     await api.quitApp();
     return;
   }
-  const ok = await askConfirm({ title: "停止 codelet 服务？", message: "将关闭本地后端服务并断开当前页面连接。", okText: "停止服务", danger: true });
+  const ok = await askConfirm({ title: brandText("停止 codelet 服务？"), message: "将关闭本地后端服务并断开当前页面连接。", okText: "停止服务", danger: true });
   if (!ok) return;
   try { await fetch("/api/shutdown", { method: "POST" }); } catch (_) {}
   if (ws) { ws.onclose = null; ws.close(); }
@@ -5114,6 +5245,10 @@ function onUserQuestionResolved(ev) {
 try {
   applyTheme(localStorage.getItem("codelet_theme"));
   applyLanguage(localStorage.getItem("codelet_lang") || "zh");
+  try {
+    const cachedUi = JSON.parse(localStorage.getItem("codelet_ui_overrides") || "null");
+    if (cachedUi && typeof cachedUi === "object") applyUiOverrides(cachedUi, { persist: false });
+  } catch (_) {}
   const savedSideW = Number(localStorage.getItem("codelet_side_w"));
   if (savedSideW >= 200 && savedSideW <= 520) setPaneWidth("--side-w", savedSideW);
   const savedInspW = Number(localStorage.getItem("codelet_insp_w"));

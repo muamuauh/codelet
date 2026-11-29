@@ -24,6 +24,7 @@ import json
 import mimetypes
 import os
 import subprocess
+import time
 import sys
 import uuid
 from datetime import datetime
@@ -508,6 +509,8 @@ class Connection:
         self._turn_base_msg_count: int = 0
         self._turn_user_text: str = ""
         self._btw_history: list[dict[str, str]] = []
+        self._plugin_prompt_queue: list[tuple[str, str]] = []
+        self._aux_tasks: set[asyncio.Task[Any]] = set()
         # State that survives an agent rebuild (new chat / workspace switch).
         self.model: str | None = None      # None -> restore workspace/default pref or .env/profile default
         self.mode: str | None = None       # None -> restore workspace/default pref or "ask"
@@ -616,6 +619,7 @@ class Connection:
             ask_user_callback=lambda qs, _s=bound_sink: self._ask_user(qs, _s),
             skill_index=load_skills(),
         )
+        self._wire_plugin_host(self.agent)
         for tname in ws_state.get("disabled_tools") or []:
             if isinstance(tname, str) and tname:
                 self.agent.set_tool_enabled(tname, False)
@@ -628,6 +632,51 @@ class Connection:
             self.store = None
         self._title_finalized = False
         self._apply_catalog_metadata(self._catalog_snapshot())
+
+    # ---- plugin API v2: host hooks ----
+
+    _PLUGIN_PROMPT_QUEUE_MAX = 5
+
+    def _wire_plugin_host(self, agent: AgentLoop) -> None:
+        """Let `agent`'s plugins reach this UI (submit_prompt / refresh_panel).
+        Hooks go quiet once the agent is no longer the foreground one (session
+        switched or detached), so a background session can't hijack the view."""
+        with contextlib.suppress(RuntimeError):
+            agent.bind_event_loop(asyncio.get_running_loop())
+
+        def _submit(text: str, source: str, _a: AgentLoop = agent) -> None:
+            if self.agent is _a:
+                self._submit_plugin_prompt(text, source)
+
+        def _event(frame: dict[str, Any], _a: AgentLoop = agent) -> None:
+            if self.agent is _a:
+                self.send(frame)
+
+        agent.prompt_submitter = _submit
+        agent.plugin_event_sink = _event
+
+    def _submit_plugin_prompt(self, text: str, source: str) -> None:
+        """Start (or queue) an agent turn requested by a plugin. Runs on the loop thread."""
+        if self.busy:
+            if len(self._plugin_prompt_queue) >= self._PLUGIN_PROMPT_QUEUE_MAX:
+                self.send({"type": "notice", "level": "warn",
+                           "message": f"[{source}] automated prompt dropped: queue full"})
+                return
+            self._plugin_prompt_queue.append((text, source))
+            return
+        self._start_plugin_prompt(text, source)
+
+    def _start_plugin_prompt(self, text: str, source: str) -> None:
+        prompt = f"[auto · plugin {source}]\n{text}"
+        self.send({"type": "external_prompt", "text": prompt, "source": source, "ts": time.time()})
+        task = asyncio.create_task(self._on_prompt(prompt))
+        self._aux_tasks.add(task)
+        task.add_done_callback(self._aux_tasks.discard)
+
+    def _drain_plugin_prompts(self) -> None:
+        if self._plugin_prompt_queue and not self.busy:
+            text, source = self._plugin_prompt_queue.pop(0)
+            self._start_plugin_prompt(text, source)
 
     def _catalog_snapshot(self) -> CatalogSnapshot:
         c = self.agent.config
@@ -738,6 +787,19 @@ class Connection:
 
     def send(self, frame: dict[str, Any]) -> None:
         self.outbound.put_nowait(frame)
+
+    def _send_panels(self) -> None:
+        self.send({"type": "panels", "panels": self.agent.panels_state()})
+
+    @staticmethod
+    def _plugins_frame(agent: AgentLoop, plugins: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        """`plugins` frame; also carries the merged UI overrides (branding/theme/css)
+        since those are derived purely from which plugins are active."""
+        return {
+            "type": "plugins",
+            "plugins": plugins if plugins is not None else agent.plugins_state(),
+            "ui_overrides": agent.ui_overrides_state(),
+        }
 
     # ---- inbound handlers ----
 
@@ -1063,8 +1125,9 @@ class Connection:
                 plugins_after = run_agent.plugins_state()
                 if {(s["name"], s["source"], s.get("category", "")) for s in skills_after} != skills_before:
                     self.send({"type": "skills", "skills": skills_after})
-                if [p["name"] for p in plugins_after if p["enabled"]] != plugins_before:
-                    self.send({"type": "plugins", "plugins": plugins_after})
+                plugins_changed = [p["name"] for p in plugins_after if p["enabled"]] != plugins_before
+                if plugins_changed:
+                    self.send(self._plugins_frame(run_agent, plugins_after))
                     self.send({"type": "commands", "commands": self._commands_data()})
                 panels_after = run_agent.panels_state()
                 if [p["id"] for p in panels_after] != panels_before:
@@ -1076,6 +1139,8 @@ class Connection:
                     "max_turns_hit": bool(getattr(run_agent, "last_max_turns_hit", False)),
                     "max_turns": int(run_agent.config.max_turns),
                 })
+                # Plugin-requested turns that arrived while this one ran.
+                asyncio.get_running_loop().call_soon(self._drain_plugin_prompts)
             else:
                 with contextlib.suppress(Exception):
                     run_agent._applied_plugins.dispose_all(run_agent.registry)
@@ -1153,7 +1218,7 @@ class Connection:
             )
             self.agent.reload_skills()
             self.send({"type": "skills", "skills": self.agent.skills_state()})
-            self.send({"type": "plugins", "plugins": self.agent.plugins_state()})
+            self.send(self._plugins_frame(self.agent))
             self.send({"type": "tools", "tools": self.agent.tools_state()})
             msg = f"Installed skill `{res.name}` → {res.target_path}"
             if res.warnings:
@@ -1474,11 +1539,11 @@ class Connection:
         self.agent.config.plugins["enabled"] = list(cur)
         _save_workspace_state(self.workspace, {"plugins_enabled": list(cur)})
 
-        self.send({"type": "plugins", "plugins": self.agent.plugins_state()})
+        self.send(self._plugins_frame(self.agent))
         self.send({"type": "tools", "tools": self.agent.tools_state()})
         self.send({"type": "skills", "skills": self.agent.skills_state()})
         self.send({"type": "commands", "commands": self._commands_data()})
-        self.send({"type": "panels", "panels": self.agent.panels_state()})
+        self._send_panels()
         self.send({"type": "cockpit", **self._cockpit_snapshot()})
 
     def _new_conversation(self) -> None:
@@ -1494,12 +1559,12 @@ class Connection:
         self.send({"type": "workspace", **self._workspace_data()})
         self.send({"type": "tools", "tools": self.agent.tools_state()})
         self.send({"type": "skills", "skills": self.agent.skills_state()})
-        self.send({"type": "plugins", "plugins": self.agent.plugins_state()})
+        self.send(self._plugins_frame(self.agent))
         self.send({"type": "commands", "commands": self._commands_data()})
         self.send({"type": "todos", "todos": self.agent.todos_state()})
         self.send({"type": "telemetry", **self.agent.telemetry.snapshot()})
         self.send({"type": "cockpit", **self._cockpit_snapshot()})
-        self.send({"type": "panels", "panels": self.agent.panels_state()})
+        self._send_panels()
 
     def _set_workspace(self, path: str) -> None:
         """Point the agent at another project directory: chdir, then rebuild so its
@@ -1527,12 +1592,12 @@ class Connection:
         self.send({"type": "profile", **self._profile_data()})
         self.send({"type": "tools", "tools": self.agent.tools_state()})
         self.send({"type": "skills", "skills": self.agent.skills_state()})
-        self.send({"type": "plugins", "plugins": self.agent.plugins_state()})
+        self.send(self._plugins_frame(self.agent))
         self.send({"type": "commands", "commands": self._commands_data()})
         self.send({"type": "todos", "todos": self.agent.todos_state()})
         self.send({"type": "telemetry", **self.agent.telemetry.snapshot()})
         self.send({"type": "cockpit", **self._cockpit_snapshot()})
-        self.send({"type": "panels", "panels": self.agent.panels_state()})
+        self._send_panels()
         self.send({"type": "sessions_changed", "running_sessions": self._running_session_ids()})
 
     def _set_profile(self, name: str) -> None:
@@ -1636,7 +1701,7 @@ class Connection:
             self.send({"type": "profile", **self._profile_data()})
             self.send({"type": "tools", "tools": self.agent.tools_state()})
             self.send({"type": "skills", "skills": self.agent.skills_state()})
-            self.send({"type": "plugins", "plugins": self.agent.plugins_state()})
+            self.send(self._plugins_frame(self.agent))
             self.send({"type": "commands", "commands": self._commands_data()})
             self.send({"type": "sessions_changed", "running_sessions": self._running_session_ids()})
 
@@ -1753,11 +1818,11 @@ class Connection:
             if not ok:
                 self.send({"type": "notice", "message": f"Reload {name}: {msg}", "level": "warn"})
             reloaded = ok
-        self.send({"type": "plugins", "plugins": self.agent.plugins_state()})
+        self.send(self._plugins_frame(self.agent))
         self.send({"type": "tools", "tools": self.agent.tools_state()})
         self.send({"type": "skills", "skills": self.agent.skills_state()})
         self.send({"type": "commands", "commands": self._commands_data()})
-        self.send({"type": "panels", "panels": self.agent.panels_state()})
+        self._send_panels()
         self.send({"type": "cockpit", **self._cockpit_snapshot()})
         return reloaded
 
@@ -2259,7 +2324,12 @@ def create_app(
         applied = None
         with contextlib.suppress(Exception):
             applied = apply_plugins(reg, settings.get("plugins") or {})
-        return list_available_plugins(settings.get("plugins") or {}, applied=applied)
+        try:
+            return list_available_plugins(settings.get("plugins") or {}, applied=applied)
+        finally:
+            if applied is not None:
+                with contextlib.suppress(Exception):
+                    applied.dispose_all(reg)
 
     def _settings_view() -> dict[str, Any]:
         c = _default_config()
@@ -2932,9 +3002,14 @@ def create_app(
         from ..plugins.loader import apply_plugins
         from ..tools.base import ToolRegistry
         reg = ToolRegistry.default()
+        applied = None
         with contextlib.suppress(Exception):
-            apply_plugins(reg, settings.get("plugins") or {})  # reflect plugin tools
-        return [{"name": t.name, "description": t.description} for t in reg.all_tools()]
+            applied = apply_plugins(reg, settings.get("plugins") or {})  # reflect plugin tools
+        out = [{"name": t.name, "description": t.description} for t in reg.all_tools()]
+        if applied is not None:
+            with contextlib.suppress(Exception):
+                applied.dispose_all(reg)
+        return out
 
     @app.get("/api/plugins")
     def api_plugins() -> list[dict[str, Any]]:
@@ -2944,7 +3019,12 @@ def create_app(
         applied = None
         with contextlib.suppress(Exception):
             applied = apply_plugins(reg, settings.get("plugins") or {})
-        return list_available_plugins(settings.get("plugins") or {}, applied=applied)
+        try:
+            return list_available_plugins(settings.get("plugins") or {}, applied=applied)
+        finally:
+            if applied is not None:
+                with contextlib.suppress(Exception):
+                    applied.dispose_all(reg)
 
     @app.get("/api/skills")
     def api_skills() -> list[dict[str, Any]]:
@@ -2964,6 +3044,9 @@ def create_app(
             for sk in applied.skills:
                 if sk.name not in idx.skills:
                     idx.add(sk)
+        if applied is not None:
+            with contextlib.suppress(Exception):
+                applied.dispose_all(reg)
         out = []
         for name in idx.names():
             s = idx.get(name)
@@ -3115,12 +3198,12 @@ def create_app(
         conn.send({"type": "workspace", **conn._workspace_data()})
         conn.send({"type": "tools", "tools": conn.agent.tools_state()})
         conn.send({"type": "skills", "skills": conn.agent.skills_state()})
-        conn.send({"type": "plugins", "plugins": conn.agent.plugins_state()})
+        conn.send(conn._plugins_frame(conn.agent))
         conn.send({"type": "commands", "commands": conn._commands_data()})
         conn.send({"type": "todos", "todos": conn.agent.todos_state()})
         conn.send({"type": "cockpit", **conn._cockpit_snapshot()})
         if conn.agent.panels_state():
-            conn.send({"type": "panels", "panels": conn.agent.panels_state()})
+            conn._send_panels()
         sender_task = asyncio.create_task(conn.sender())
         tasks: set[asyncio.Task] = set()
 
@@ -3151,6 +3234,9 @@ def create_app(
             connections.discard(conn)
             sender_task.cancel()
             for t in tasks:
+                t.cancel()
+            conn._plugin_prompt_queue.clear()
+            for t in list(conn._aux_tasks):
                 t.cancel()
             for bg in list(conn._bg_sessions.values()):
                 if bg.task is not None and not bg.task.done():

@@ -15,6 +15,10 @@ contextBridge.exposeInMainWorld("codeletDesktop", {
   openExternal: (url) => ipcRenderer.invoke("desktop:open-external", String(url || "")),
   revealPath: (targetPath) => ipcRenderer.invoke("desktop:reveal-path", String(targetPath || "")),
   setTitle: (title) => ipcRenderer.send("desktop:set-title", String(title || "codelet")),
+  setBranding: (branding) =>
+    ipcRenderer.send("desktop:set-branding", {
+      app_name: String((branding && branding.app_name) || "codelet").slice(0, 40),
+    }),
   reportWorkspace: (cwd) => ipcRenderer.send("desktop:workspace-changed", String(cwd || "")),
   quitApp: () => ipcRenderer.invoke("desktop:quit"),
   getVersion: () => ipcRenderer.invoke("desktop:version"),

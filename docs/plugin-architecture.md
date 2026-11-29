@@ -296,9 +296,39 @@ SWE-bench 那套已经跑通的 Docker 管路。`add_system_prompt_section` 告�
 - **缓存命中率影响**：纯面板 / 命令 / 策略型插件（如 `cockpit`、`router`）热插拔后 `tools` Schema 与 `system prompt` 文本逐字节不变，对 Prompt Cache **零失效**；增删工具或 prompt 段的插件（如 `rag`、`memory`、`sandbox`、`evolve`、`mcp`）仅在切换后的紧接 1 轮触发前缀重缓存，下一轮即恢复高命中率。`rag` 的自动注入走 `prompt_middleware` 拼在最新一条用户消息里，不破坏历史前缀缓存。
 - **声明式 `settings_schema` 自动渲染表单**：插件可在对象/类上声明可选的 `settings_schema = [...]`（支持 `boolean` / `string` / `number` / `select` / `json`），设置中心（**设置 → 插件 → 具体插件**）会自动渲染对应开关与表单，保存至 `~/.codelet/settings.json` 的 `plugins.config.<name>` 并在插件已启用时原地热重载；未声明 schema 的插件自动提供 JSON 配置编辑器兜底。
 
+## 插件 API v2：运行时能力与界面定制
+
+v2 在 `PluginContext` 上补齐了"插件能主动做事"和"插件能改外观"两类能力，实现集中在
+`codelet/plugins/runtime.py`，宿主侧钩子在 `AgentLoop.plugin_*` 与 Web `Connection._wire_plugin_host`。
+完整 API 参考与示例写在内置技能 `plugin-creator` 里（随桌面版打包；桌面版不带 Python 源码，
+所以那份技能就是给 Agent 看的权威文档）。
+
+| 能力 | API | 说明 |
+| :--- | :--- | :--- |
+| 特性探测 | `ctx.api_version` / `ctx.has(cap)` / `min_api_version` | 插件可声明最低 API 版本，旧版宿主会跳过它并给出原因 |
+| 聊天通知 | `ctx.notify(msg, level)` | 任意线程安全：经 `AgentLoop._call_in_loop` 用 `call_soon_threadsafe` 切回事件循环 |
+| 后台/定时任务 | `ctx.background(fn, interval=, delay=)` | 托管守护线程，卸载时自动停止；异常每分钟最多报告一次且不打断调度；仅在 `ctx.live`（真实会话）时启动 |
+| 唤醒 Agent | `ctx.submit_prompt(text)` | 仅 Web/桌面：以 `⚙ <插件名>` 身份发起一轮，忙时排队（上限 5）；仍受当前权限模式约束；CLI 返回 False |
+| 面板推送 | `ctx.refresh_panel(id)` | 主动把最新 `render()` 推到右侧 Inspector |
+| 品牌 | `ctx.set_branding(app_name=, logo_text=/logo_url=, assistant_name=, tagline=, composer_placeholder=, window_title=)` | 改应用名、Logo、窗口标题、托盘提示与 UI 文案中的 "codelet" |
+| 主题 | `ctx.set_theme(tokens, mode="both/light/dark")` | 覆写 `style.css` 的 `--accent` 等设计变量 |
+| 样式 | `ctx.add_css(css)` | 注入样式表 |
+| 存储 | `ctx.data_dir` / `ctx.file_data_uri(path)` | `~/.codelet/plugin-data/<name>/`；本地图片转 data URI 作 Logo |
+
+设计要点：
+
+- **UI 覆盖是"已启用插件"的派生状态**：各插件的 `ctx.ui` 记在 `PluginHandle.ui`，`AppliedPlugins.rebuild_aggregates()`
+  按挂载顺序合并（后挂载者按字段覆盖），随 `plugins` 帧的 `ui_overrides` 字段下发；卸载插件即自动还原。
+  前端把最近一次覆盖缓存在 `localStorage`，启动时先套用以避免默认品牌闪一下。
+- **后台任务不泄漏**：设置页、`/api/tools|plugins|skills` 等仅为列举而临时挂载的插件 `host=None`，后台任务不会启动，
+  且列举结束后会 `dispose_all()`。
+- **会话隔离**：会话切到后台后，其插件的 `submit_prompt` / `refresh_panel` 自动失效，不会劫持当前前台视图。
+- **`create_plugin_pack(plugin_source=...)`**：除按 `tools` 规格生成外，也可直接提交完整 `plugin.py`，以使用上述全部能力。
+
 ## 暂不做的事
 
-插件市场与远程分发体系保持克制；所有插件仍遵循本地显式白名单启用原则。
+插件市场与远程分发体系保持克制；所有插件仍遵循本地显式白名单启用原则。插件注入任意前端
+JS（`add_script`）、自定义设置页分区、多语言文案覆写等更深的 UI 扩展点留待需要时再加。
 
 ---
 

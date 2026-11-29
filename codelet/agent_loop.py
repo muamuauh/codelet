@@ -23,6 +23,7 @@ Public API:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import random
 import time
@@ -232,6 +233,16 @@ class AgentLoop:
         # system-prompt index.
         self._disabled_tools: set[str] = set()
         self._disabled_skills: set[str] = set()
+        # Plugin API v2 host wiring. The UI layer (web Connection) sets
+        # `prompt_submitter(text, source)` and `plugin_event_sink(frame)`; the CLI
+        # leaves them None, so `ctx.submit_prompt` reports False there. Plugin
+        # background threads reach the sink through `_call_in_loop`, which hops
+        # onto the bound asyncio loop (sinks enqueue onto non-thread-safe queues).
+        self.prompt_submitter: Callable[[str, str], Any] | None = None
+        self.plugin_event_sink: Callable[[dict[str, Any]], None] | None = None
+        self._event_loop: asyncio.AbstractEventLoop | None = None
+        with contextlib.suppress(RuntimeError):
+            self._event_loop = asyncio.get_running_loop()
         if not _is_subagent:
             self._apply_plugins()
 
@@ -254,6 +265,7 @@ class AgentLoop:
         # Mark a fresh user-turn boundary so telemetry can break this turn out
         # from cumulative session totals.
         self.telemetry.begin_user_turn()
+        self.bind_event_loop(asyncio.get_running_loop())
 
         # UserPromptSubmit hooks: can rewrite the prompt or block it outright.
         if self.hooks.has_hooks("UserPromptSubmit"):
@@ -497,6 +509,57 @@ class AgentLoop:
             self._sync_from_applied(reload_disk_skills=True)
             self.rebuild_system_prompt()
         return unmounted
+
+    # ---------- plugin API v2 host hooks ----------
+
+    def bind_event_loop(self, loop: "asyncio.AbstractEventLoop | None") -> None:
+        """Remember which asyncio loop owns the sink, so plugin threads can post to it."""
+        self._event_loop = loop
+
+    def _call_in_loop(self, fn: Callable[[], Any]) -> None:
+        """Run `fn` on the bound event loop thread (directly if already there or if
+        no loop is running, e.g. the CLI between turns)."""
+        loop = self._event_loop
+        if loop is None or loop.is_closed() or not loop.is_running():
+            fn()
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            fn()
+        else:
+            loop.call_soon_threadsafe(fn)
+
+    def plugin_notify(self, plugin: str, message: str, *, level: str = "info") -> None:
+        if level not in ("info", "warn", "error", "dim"):
+            level = "info"
+        text = f"[{plugin}] {message}" if plugin else message
+        self._call_in_loop(lambda: self._sink.notice(text, level=level))
+
+    def submit_plugin_prompt(self, plugin: str, text: str) -> bool:
+        submit = self.prompt_submitter
+        if submit is None:
+            return False
+        self._call_in_loop(lambda: submit(text, plugin))
+        return True
+
+    def plugin_refresh_panel(self, panel_id: str) -> None:
+        sink = self.plugin_event_sink
+        if sink is None:
+            return
+
+        def _push() -> None:
+            payload = self.render_panel(panel_id)
+            if payload is not None:
+                sink({"type": "panel_data", **payload})
+
+        self._call_in_loop(_push)
+
+    def ui_overrides_state(self) -> dict[str, Any]:
+        """Merged branding/theme/css contributed by active plugins (for the Web UI)."""
+        return self._applied_plugins.ui
 
     def panels_state(self) -> list[dict[str, Any]]:
         """List dynamic UI panels registered by currently active plugins."""

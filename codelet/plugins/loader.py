@@ -33,6 +33,7 @@ from .base import (
     ToolMiddleware,
     TurnPolicyFn,
 )
+from .runtime import PLUGIN_API_VERSION, merge_ui, ui_is_empty
 
 # Built-in plugins ship with codelet but load ONLY when named in
 # settings.json plugins.enabled (never auto-discovered -- a sandbox silently
@@ -222,6 +223,7 @@ class AppliedPlugins:
     handles: dict[str, PluginHandle] = field(default_factory=dict)
     services: dict[str, Any] = field(default_factory=dict)
     skipped: dict[str, str] = field(default_factory=dict)
+    ui: dict[str, Any] = field(default_factory=lambda: merge_ui([]))
 
     def rebuild_aggregates(self) -> None:
         """Recompute flat contribution lists/maps from active `handles` in mount order."""
@@ -236,6 +238,7 @@ class AppliedPlugins:
         self.tool_origins = {}
         self.skill_origins = {}
         self.details = {}
+        ui_contribs: list[tuple[str, dict[str, Any]]] = []
 
         for name, h in self.handles.items():
             if not h.active:
@@ -261,7 +264,11 @@ class AppliedPlugins:
                 "requires": list(h.requires),
                 "has_turn_policy": bool(h.turn_policies),
                 "has_middleware": bool(h.prompt_middleware or h.tool_middleware),
+                "contributes_ui": not ui_is_empty(h.ui),
+                "background_tasks": sum(1 for t in h.background_tasks if t.alive),
             }
+            ui_contribs.append((name, h.ui))
+        self.ui = merge_ui(ui_contribs)
 
     def mount_instance(
         self,
@@ -280,6 +287,13 @@ class AppliedPlugins:
         missing = [r for r in requires if r not in self.handles or not self.handles[r].active]
         if missing:
             reason = f"missing required plugin(s): {', '.join(missing)}"
+            self.skipped[name] = reason
+            _warn(f"plugin '{name}' skipped: {reason}")
+            return None
+
+        min_api = getattr(plugin, "min_api_version", None)
+        if isinstance(min_api, int) and min_api > PLUGIN_API_VERSION:
+            reason = f"needs plugin API v{min_api} (this codelet provides v{PLUGIN_API_VERSION}); update codelet"
             self.skipped[name] = reason
             _warn(f"plugin '{name}' skipped: {reason}")
             return None
@@ -330,6 +344,8 @@ class AppliedPlugins:
             panels=list(ctx.panels),
             provided_services=list(ctx.provided_services),
             disposers=list(ctx.disposers),
+            ui=ctx.ui,
+            background_tasks=list(ctx.background_tasks),
         )
         self.skipped.pop(name, None)
         self.handles[name] = handle
@@ -416,6 +432,8 @@ class _DirectoryBundlePlugin:
         self._skills_dir = skills_dir
         self.requires = tuple(getattr(inner, "requires", ()) or ()) if inner is not None else ()
         self.conflicts = tuple(getattr(inner, "conflicts", ()) or ()) if inner is not None else ()
+        self.min_api_version = getattr(inner, "min_api_version", None) if inner is not None else None
+        self.settings_schema = getattr(inner, "settings_schema", None) if inner is not None else None
         self.description = description or (
             getattr(inner, "description", "") if inner is not None
             else f"Skill pack plugin ({name})"
@@ -636,6 +654,8 @@ def list_available_plugins(
             "skipped_reason": applied_skipped.get(name, ""),
             "has_turn_policy": bool(det.get("has_turn_policy", False)),
             "has_middleware": bool(det.get("has_middleware", False)),
+            "contributes_ui": bool(det.get("contributes_ui", False)),
+            "background_tasks": int(det.get("background_tasks", 0) or 0),
             "settings_schema": schema,
             "config": dict(per_cfg.get(name) or {}) if isinstance(per_cfg.get(name), dict) else {},
         })
@@ -662,6 +682,8 @@ def list_available_plugins(
             "skipped_reason": applied_skipped.get(name, ""),
             "has_turn_policy": bool(det.get("has_turn_policy", False)),
             "has_middleware": bool(det.get("has_middleware", False)),
+            "contributes_ui": bool(det.get("contributes_ui", False)),
+            "background_tasks": int(det.get("background_tasks", 0) or 0),
             "settings_schema": schema,
             "config": dict(per_cfg.get(name) or {}) if isinstance(per_cfg.get(name), dict) else {},
         })

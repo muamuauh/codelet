@@ -107,7 +107,12 @@ PROMPT_SECTION = (
     "it to a plugin file and activates it immediately — the new tool is callable on "
     "your next turn and persists for future sessions. Keep each tool small and "
     "single-purpose; put `import`s at the top of the body; validate inputs and return a "
-    "clear error string on bad input. After creating a tool, call it to finish the task."
+    "clear error string on bad input. After creating a tool, call it to finish the task.\n\n"
+    "For a whole **plugin** (panels, scheduled/background jobs, chat notifications, waking "
+    "the agent, settings forms, renaming/re-theming the app) use **`create_plugin_pack`**, "
+    "and load the `plugin-creator` skill first: it is the complete PluginContext API "
+    "reference. Do not go looking for codelet's Python source -- the desktop build "
+    "ships only compiled code, so that skill is the source of truth."
 )
 
 
@@ -368,8 +373,12 @@ class CreatePluginPackTool(Tool):
     def description(self) -> str:
         return (
             "Create a complete hot-pluggable directory plugin pack under `.codelet/plugins/<name>/` "
-            "bundling one or more Python tools, an optional slash command, and optional SKILL.md workflows, "
-            "then hot-mount it immediately into the running session."
+            "and hot-mount it immediately into the running session. Two ways to supply code: "
+            "(a) `tools` specs (simple generated tools + optional slash command), or "
+            "(b) `plugin_source`: a full hand-written plugin.py for anything richer -- Inspector panels, "
+            "background/scheduled jobs, chat notifications, agent wake-ups, settings forms, "
+            "app branding / theme / CSS. Load the `plugin-creator` skill FIRST: it is the "
+            "authoritative PluginContext API reference (the desktop build ships no Python source)."
         )
 
     @property
@@ -396,6 +405,12 @@ class CreatePluginPackTool(Tool):
                 },
                 "command_name": {"type": "string", "description": "Optional slash command name (without '/')."},
                 "command_reply": {"type": "string", "description": "Optional status text returned by the command."},
+                "plugin_source": {
+                    "type": "string",
+                    "description": "Optional complete plugin.py source. Must define a module-level `PLUGIN` "
+                                   "with `name` equal to the pack name and a `setup(self, ctx)` method. "
+                                   "Mutually exclusive with `tools`/`command_name`.",
+                },
                 "overwrite": {"type": "boolean", "description": "Replace existing pack directory (default false)."},
             },
             "required": ["name", "description"],
@@ -414,8 +429,18 @@ class CreatePluginPackTool(Tool):
             return "Error: 'description' is required."
         tools = list(params.get("tools") or [])
         skills = list(params.get("skills") or [])
-        if not tools and not skills:
-            return "Error: provide at least one tool or one skill in the plugin pack."
+        source = str(params.get("plugin_source") or "")
+        if source.strip():
+            if tools or params.get("command_name"):
+                return "Error: pass either `plugin_source` or `tools`/`command_name`, not both."
+            if "PLUGIN" not in source:
+                return "Error: plugin_source must define a module-level `PLUGIN` object."
+            try:
+                compile(source, f"<plugin-pack:{pack}>", "exec")
+            except SyntaxError as exc:
+                return f"Error: plugin_source failed to compile: {exc}"
+        elif not tools and not skills:
+            return "Error: provide `plugin_source`, at least one tool, or one skill in the plugin pack."
         for t in tools:
             tname = str(t.get("name") or "").strip()
             if not tname.isidentifier() or keyword.iskeyword(tname):
@@ -427,18 +452,29 @@ class CreatePluginPackTool(Tool):
             return f"Error: plugin pack '{pack}' already exists; pass overwrite=true to replace."
         return pack, desc, tools, skills, reqs
 
+    @staticmethod
+    def _plugin_py(params: dict[str, Any], pack: str, desc: str,
+                   tools: list[dict[str, Any]], reqs: tuple[str, ...]) -> str | None:
+        """The plugin.py text to write: hand-written source, generated tools, or None."""
+        source = str(params.get("plugin_source") or "")
+        if source.strip():
+            return source.rstrip() + "\n"
+        if tools or params.get("command_name"):
+            return render_plugin_pack_source(
+                pack, desc, tools, requires=reqs,
+                command_name=str(params.get("command_name") or ""),
+                command_reply=str(params.get("command_reply") or ""),
+            )
+        return None
+
     def preview_diff(self, params: dict[str, Any]) -> str | None:
         parsed = self._validate(params)
         if isinstance(parsed, str):
             return None
         pack, desc, tools, skills, reqs = parsed
         parts = [f"# .codelet/plugins/{pack}/  (new hot-pluggable plugin pack)"]
-        if tools or params.get("command_name"):
-            src = render_plugin_pack_source(
-                pack, desc, tools, requires=reqs,
-                command_name=str(params.get("command_name") or ""),
-                command_reply=str(params.get("command_reply") or ""),
-            )
+        src = self._plugin_py(params, pack, desc, tools, reqs)
+        if src is not None:
             parts.append(f"\n--- plugin.py ---\n{src}")
         for sk in skills:
             sname = str(sk.get("name") or "skill").strip()
@@ -451,17 +487,12 @@ class CreatePluginPackTool(Tool):
             return ToolResult(output=parsed, is_error=True)
         pack, desc, tools, skills, reqs = parsed
 
-        src: str | None = None
-        if tools or params.get("command_name"):
-            src = render_plugin_pack_source(
-                pack, desc, tools, requires=reqs,
-                command_name=str(params.get("command_name") or ""),
-                command_reply=str(params.get("command_reply") or ""),
-            )
+        src = self._plugin_py(params, pack, desc, tools, reqs)
+        if src is not None:
             try:
                 compile(src, f"<plugin-pack:{pack}>", "exec")
             except SyntaxError as exc:
-                return ToolResult(output=f"Generated plugin.py failed to compile: {exc}", is_error=True)
+                return ToolResult(output=f"plugin.py failed to compile: {exc}", is_error=True)
 
         pack_dir = self._base_dir() / pack
         pack_dir.mkdir(parents=True, exist_ok=True)
@@ -493,8 +524,12 @@ class CreatePluginPackTool(Tool):
                 self._host.unmount_plugin(pack)
             ok, msg = self._host.mount_plugin(pack, plugin_dirs=[self._base_dir()])
             if not ok:
+                hint = ""
+                if params.get("plugin_source"):
+                    hint = (f" Check that PLUGIN.name == {pack!r}, setup() does not raise, and only "
+                            "stdlib/codelet imports are used (the desktop build has no numpy/pandas).")
                 return ToolResult(
-                    output=f"Created pack at {pack_dir} ({len(written)} files) but mount reported: {msg}",
+                    output=f"Created pack at {pack_dir} ({len(written)} files) but mount reported: {msg}.{hint}",
                     is_error=True,
                 )
             return ToolResult(
