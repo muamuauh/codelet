@@ -77,3 +77,24 @@ def test_a_quoted_executable_path_is_called_not_echoed(monkeypatch):
     monkeypatch.delenv("CODELET_SHELL", raising=False)
     r = BashTool().execute({"command": f'"{sys.executable}" -c "print(41 + 1)"'})
     assert not r.is_error and r.output.strip() == "42"
+
+
+@needs_pwsh
+def test_pwsh_detached_background_child_does_not_block_bash_tool(monkeypatch):
+    import sys
+    import time
+
+    monkeypatch.delenv("CODELET_SHELL", raising=False)
+    t0 = time.perf_counter()
+    # Spawns a background python process sleeping 8s via Start-Process; BashTool
+    # must return as soon as pwsh exits instead of blocking on inherited pipes.
+    cmd = (
+        f"Start-Process -FilePath '{sys.executable}' "
+        "-ArgumentList '-c', 'import time; time.sleep(8)' -WindowStyle Hidden; "
+        "Write-Output 'launched-ok'"
+    )
+    r = BashTool().execute({"command": cmd})
+    elapsed = time.perf_counter() - t0
+    assert not r.is_error
+    assert "launched-ok" in r.output
+    assert elapsed < 5.0, f"BashTool blocked on detached child for {elapsed:.1f}s"

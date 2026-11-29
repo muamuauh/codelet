@@ -21,6 +21,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import tempfile
 from typing import Any
 
 from .base import Tool, ToolResult
@@ -189,19 +190,52 @@ class BashTool(Tool):
             return ToolResult(output="Error: empty command", is_error=True)
         try:
             kind, exe = resolve_shell()
-            if kind == "pwsh":
-                result = subprocess.run(_pwsh_argv(exe, command), capture_output=True,
-                                        timeout=120)
-            else:
-                result = subprocess.run(command, shell=True, capture_output=True, timeout=120)
-            stdout = clean_shell_output(decode_output(result.stdout))
-            stderr = clean_shell_output(decode_output(result.stderr))
+            # Use OS temp files instead of pipes for stdout/stderr so that on Windows
+            # a detached background grandchild (e.g. `Start-Process`) inheriting handles
+            # never blocks `communicate()` after the shell exits or times out.
+            with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
+                if kind == "pwsh":
+                    proc = subprocess.Popen(
+                        _pwsh_argv(exe, command),
+                        stdout=out_f,
+                        stderr=err_f,
+                        stdin=subprocess.DEVNULL,
+                    )
+                else:
+                    proc = subprocess.Popen(
+                        command,
+                        shell=True,
+                        stdout=out_f,
+                        stderr=err_f,
+                        stdin=subprocess.DEVNULL,
+                    )
+                timed_out = False
+                try:
+                    proc.wait(timeout=120)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                out_f.seek(0)
+                err_f.seek(0)
+                stdout = clean_shell_output(decode_output(out_f.read()))
+                stderr = clean_shell_output(decode_output(err_f.read()))
+
             parts: list[str] = []
             if stdout:
                 parts.append(stdout)
             if stderr:
                 parts.append(f"STDERR:\n{stderr}")
             output = "\n".join(parts) or "(no output)"
+            if timed_out:
+                tail = output[-4_000:] if output != "(no output)" else ""
+                msg = "Error: command timed out after 120s"
+                if tail:
+                    msg += f"\n\nPartial output (tail):\n{tail}"
+                return ToolResult(output=msg, is_error=True)
             # Memory backstop only; AgentLoop's L0 `_cap_output` handles normal
             # capping + spilling full output to a temp file. Keep head + tail so
             # errors/summaries at the bottom survive even massive logs.
@@ -211,8 +245,6 @@ class BashTool(Tool):
                     + f"\n... ({len(output) - 200_000} chars omitted in bash memory guard) ...\n"
                     + output[-160_000:]
                 )
-            return ToolResult(output=output, is_error=result.returncode != 0)
-        except subprocess.TimeoutExpired:
-            return ToolResult(output="Error: command timed out after 120s", is_error=True)
+            return ToolResult(output=output, is_error=proc.returncode != 0)
         except Exception as exc:
             return ToolResult(output=f"Error: {exc}", is_error=True)
