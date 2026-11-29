@@ -7,26 +7,35 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag name (e.g. v0.1.0)"
+        description: "Existing release tag to (re)build and publish (e.g. v0.1.0). Leave empty for a build-only dry run of the selected branch."
         required: false
         default: ""
 
 permissions:
   contents: write
 
+env:
+  # Tag being released: the pushed tag, or the manual input. Empty = build artifacts only.
+  RELEASE_TAG: ${{ inputs.tag != '' && inputs.tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name || '') }}
+
 jobs:
   build-windows:
     runs-on: windows-latest
+    timeout-minutes: 40
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          # Manual runs with a tag must build that tag's commit, not the branch head.
+          ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
       - name: Set up Python 3.10
         uses: actions/setup-python@v5
         with:
           python-version: "3.10"
+          cache: pip
+          cache-dependency-path: pyproject.toml
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
@@ -34,6 +43,12 @@ jobs:
           node-version: "22"
           cache: "npm"
           cache-dependency-path: desktop/package-lock.json
+
+      - name: Verify tag matches the version in every file
+        shell: pwsh
+        run: |
+          if ($env:RELEASE_TAG) { python scripts/bump-version.py --check $env:RELEASE_TAG }
+          else { python scripts/bump-version.py --check }
 
       - name: Install Python dependencies
         shell: pwsh
@@ -51,19 +66,20 @@ jobs:
         shell: pwsh
         run: |
           python desktop/scripts/gen-icons.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           python -m PyInstaller --distpath desktop/backend-dist --workpath desktop/build/pyi -y desktop/scripts/codelet-backend.spec
 
       - name: Install Electron dependencies and check JS syntax
         shell: pwsh
+        # pwsh steps only fail on the LAST command's exit code, so check each file explicitly.
         run: |
           npm --prefix desktop ci
-          node --check codelet/web/static/app.js
-          node --check desktop/main.js
-          node --check desktop/preload.js
-          node --check desktop/backend.js
-          node --check desktop/secrets.js
-          node --check desktop/tray.js
-          node --check desktop/updater.js
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $files = @("codelet/web/static/app.js") + (@("main", "preload", "backend", "secrets", "tray", "updater") | ForEach-Object { "desktop/$_.js" })
+          foreach ($f in $files) {
+            node --check $f
+            if ($LASTEXITCODE -ne 0) { Write-Error "syntax error in $f"; exit 1 }
+          }
 
       - name: Package Windows Desktop executables
         shell: pwsh
@@ -71,6 +87,7 @@ jobs:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: |
           npm --prefix desktop run dist
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           $ver = (Get-Content desktop/package.json -Raw | ConvertFrom-Json).version
           Compress-Archive -Path "desktop/dist/win-unpacked/*" -DestinationPath "desktop/dist/codelet-$ver-win-x64-unpacked.zip" -Force
           Get-ChildItem desktop/dist/*.exe, desktop/dist/*.zip, desktop/dist/latest.yml
@@ -87,21 +104,21 @@ jobs:
             desktop/dist/latest.yml
 
       - name: Generate categorized English release notes
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        if: env.RELEASE_TAG != ''
         shell: pwsh
         env:
           PYTHONUTF8: "1"
         run: |
-          $tag = "${{ inputs.tag != '' && inputs.tag || github.ref_name }}"
-          python desktop/scripts/gen-release-notes.py --tag $tag --output desktop/dist/release-notes.md
+          python desktop/scripts/gen-release-notes.py --tag $env:RELEASE_TAG --output desktop/dist/release-notes.md
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           Get-Content desktop/dist/release-notes.md
 
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        if: env.RELEASE_TAG != ''
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
-          name: "codelet ${{ inputs.tag != '' && inputs.tag || github.ref_name }} (Windows Desktop)"
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: "codelet ${{ env.RELEASE_TAG }} (Windows Desktop)"
           generate_release_notes: false
           body_path: desktop/dist/release-notes.md
           files: |
