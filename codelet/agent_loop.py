@@ -291,6 +291,7 @@ class AgentLoop:
         final_text = ""
         llm_calls = 0
         max_turns_hit = False
+        self.last_max_turns_hit = False
 
         for _turn in range(self.config.max_turns):
             if self.trajectory is not None:
@@ -347,8 +348,15 @@ class AgentLoop:
                 self._trace("error", where="compaction", error=str(exc)[:2000])
         else:
             max_turns_hit = True
+            self.last_max_turns_hit = True
             if not final_text:
                 final_text = "(max turns reached without a final response)"
+            if not getattr(self._sink, "handles_max_turns_ui", False):
+                self._sink.notice(
+                    f"Reached max_turns limit ({self.config.max_turns} steps). "
+                    "Send 'continue' to resume or raise max_turns in settings.",
+                    level="warn",
+                )
 
         self._trace("turn_end", final_chars=len(final_text), llm_calls=llm_calls,
                     max_turns_hit=max_turns_hit)
@@ -646,6 +654,7 @@ class AgentLoop:
         *,
         history: list[dict[str, str]] | None = None,
         include_context: bool = True,
+        images: list[dict[str, Any]] | None = None,
         on_text: "Callable[[str], None] | None" = None,
     ) -> str:
         """Isolated side-panel Q&A (`/btw`): never mutates `self.context.messages`,
@@ -696,7 +705,14 @@ class AgentLoop:
             c = h.get("text") or h.get("content")
             if r in ("user", "assistant") and c:
                 msgs.append({"role": r, "content": str(c)})
-        msgs.append({"role": "user", "content": question})
+        if images:
+            blocks: list[dict[str, Any]] = []
+            if question:
+                blocks.append({"type": "text", "text": question})
+            blocks.extend(images)
+            msgs.append({"role": "user", "content": blocks})
+        else:
+            msgs.append({"role": "user", "content": question})
 
         loop = asyncio.get_running_loop()
         queue: "asyncio.Queue[str | None]" = asyncio.Queue()
@@ -1089,10 +1105,16 @@ class AgentLoop:
                     msg = "User rejected the proposed change."
                     return self._error_result(call.id, msg), "user_rejected", msg
 
+        import time as _time
+        started_wall = _time.time()
+        started_mono = _time.perf_counter()
+        self.context.record_tool_timing(call.id, started_wall)
         try:
             result: ToolResult = await self._exec_with_middleware(call.name, tool, tool_input)
         except Exception as exc:
             result = ToolResult(output=f"Tool raised: {exc}", is_error=True)
+        duration_ms = round((_time.perf_counter() - started_mono) * 1000.0, 1)
+        self.context.record_tool_timing(call.id, started_wall, duration_ms)
 
         self._tool_call_counts[call.name] = self._tool_call_counts.get(call.name, 0) + 1
         self._sink.tool_result(call.name, result.output, result.is_error)

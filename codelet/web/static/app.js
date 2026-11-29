@@ -5,7 +5,8 @@ const $ = (id) => document.getElementById(id);
 const transcript = $("transcript");
 const scroller = $("scroller");
 
-let ws = null, current = null, busy = false, activeSession = null, attachments = [];
+let ws = null, current = null, busy = false, activeSession = null, attachments = [], btwAttachments = [];
+const btwLocalUrls = new Map();
 let runningSessions = new Set();
 let activeModel = "", activeMode = "ask", activeEffort = "auto", modelCatalog = [], modelsMeta = {}, activeVendor = "all", refreshingModels = false;
 let availableCommands = [], slashIdx = 0;
@@ -109,7 +110,7 @@ const I18N = {
     "btw.clear": "清空",
     "btw.empty_title": "/btw 独立侧栏提问",
     "btw.empty_desc": "随时顺嘴问旁枝问题，绝不污染主对话上下文；即使主任务正在运行中也可以并发提问。",
-    "btw.ph": "顺便问一句… (Enter 发送 · Shift+Enter 换行)",
+    "btw.ph": "顺便问一句… (Enter 发送 · Shift+Enter 换行 · 支持粘贴/拖入图片或文件)",
     "st.title": "设置",
     "st.nav.general": "通用",
     "st.nav.models": "模型与接口",
@@ -195,6 +196,11 @@ const I18N = {
     "plan.approve_auto": "Auto 执行",
     "plan.edit": "编辑",
     "plan.delete": "删除",
+    "turn.max_turns_msg": "已达到单轮最大工具步数上限（{n} 步），任务已暂停。",
+    "turn.continue_btn": "继续执行",
+    "turn.continue_prompt": "继续",
+    "turn.open_settings": "调整上限",
+    "turn.resumed": "已继续执行",
   },
   en: {
     "side.new_chat": "New chat",
@@ -241,7 +247,7 @@ const I18N = {
     "btw.clear": "Clear",
     "btw.empty_title": "/btw Isolated Side Chat",
     "btw.empty_desc": "Ask side questions anytime without polluting the main conversation — even while a task is running.",
-    "btw.ph": "Ask a side question… (Enter to send · Shift+Enter for newline)",
+    "btw.ph": "Ask a side question… (Enter send · Shift+Enter newline · Paste/drop images or files)",
     "st.title": "Settings",
     "st.nav.general": "General",
     "st.nav.models": "Models & API",
@@ -327,6 +333,11 @@ const I18N = {
     "plan.approve_auto": "Approve (Auto)",
     "plan.edit": "Edit",
     "plan.delete": "Delete",
+    "turn.max_turns_msg": "Reached the per-turn tool step limit ({n} steps); execution paused.",
+    "turn.continue_btn": "Continue",
+    "turn.continue_prompt": "Continue",
+    "turn.open_settings": "Adjust limit",
+    "turn.resumed": "Resumed",
   },
 };
 
@@ -573,18 +584,27 @@ function summarizeToolInput(name, input) {
 }
 
 // ---------- messages & collapsible turn trace ----------
-function addMessage(role) {
+function addMessage(role, { ts = null } = {}) {
   const msg = el("div", `msg ${role}`);
   msg.appendChild(el("div", "avatar", role === "assistant" ? "◆" : "U"));
   const body = el("div", "body");
   const head = el("div", "msg-head");
   head.appendChild(el("div", "who", role === "assistant" ? "codelet" : "You"));
+  const tsSec = ts === null ? Date.now() / 1000 : Number(ts || 0);
+  const timeEl = el("span", "msg-time mono");
+  if (tsSec > 0) {
+    timeEl.textContent = fmtClockTime(tsSec);
+    timeEl.title = fmtFullDateTime(tsSec);
+  } else {
+    timeEl.classList.add("hidden");
+  }
+  head.appendChild(timeEl);
   const entry = {
-    msg, body, head, bubble: null, text: "", fallbackNotes: [],
+    msg, body, head, timeEl, bubble: null, text: "", fallbackNotes: [],
     traceEl: null, traceSteps: null, traceLabel: null, traceMeta: null,
     activeThinkBody: null, activeThinkText: "",
     toolCount: 0, toolNames: [], errCount: 0, thinkCount: 0,
-    startedAt: Date.now(), finalized: false,
+    startedAt: tsSec > 0 ? tsSec * 1000 : Date.now(), finalized: false,
     isPlan: false, planApproved: false, planComments: [], planUi: null,
   };
   if (typeof msgEntryMap !== "undefined") msgEntryMap.set(msg, entry);
@@ -657,7 +677,7 @@ function updateTraceSummary(a, { done = false, cancelled = false, showDuration =
       parts.push("执行中…");
     }
     a.traceLabel.textContent = parts.join(" ");
-    a.traceMeta.textContent = "运行中";
+    a.traceMeta.textContent = fmtLiveElapsed(a.startedAt);
     return;
   }
 
@@ -675,8 +695,7 @@ function updateTraceSummary(a, { done = false, cancelled = false, showDuration =
   if (cancelled) parts.push("· 已中断");
   a.traceLabel.textContent = parts.join(" ");
   if (showDuration && a.startedAt) {
-    const sec = Math.max(0.1, (Date.now() - a.startedAt) / 1000);
-    a.traceMeta.textContent = sec >= 60 ? `${Math.floor(sec / 60)}m ${(sec % 60).toFixed(0)}s` : `${sec.toFixed(1)}s`;
+    a.traceMeta.textContent = fmtDurationMs(Math.max(100, Date.now() - a.startedAt));
   } else {
     a.traceMeta.textContent = "";
   }
@@ -691,6 +710,20 @@ function appendTraceNote(a, text) {
   note.innerHTML = renderMarkdown(clean);
   wireCodeCopies(note);
   a.traceSteps.appendChild(note);
+}
+
+function appendTraceEvent(a, text, tsSec = 0) {
+  const clean = (text || "").trim();
+  if (!clean) return;
+  ensureTrace(a, { open: !a.finalized, running: !a.finalized });
+  const row = el("div", "trace-event");
+  row.appendChild(el("span", "te-dot"));
+  row.appendChild(el("span", "te-text", clean));
+  const tVal = tsSec > 0 ? tsSec : (Date.now() / 1000);
+  const timeEl = el("span", "te-time mono", fmtClockTime(tVal));
+  timeEl.title = fmtFullDateTime(tVal);
+  row.appendChild(timeEl);
+  a.traceSteps.appendChild(row);
 }
 
 function appendTraceThinking(a, text, { streaming = false } = {}) {
@@ -714,16 +747,36 @@ function appendTraceThinking(a, text, { streaming = false } = {}) {
   }
 }
 
-function appendToolCard(a, { name, input, output = "", is_error = false, status = "running" }) {
+function appendToolCard(a, { name, input, output = "", is_error = false, status = "running", startedAt = 0, durationMs = null }) {
   ensureTrace(a, { open: !a.finalized, running: !a.finalized });
-  const card = el("div", "tool");
+  const isRunning = status === "running";
+  const card = el("div", "tool" + (isRunning ? " is-running" : ""));
   const head = el("div", "head");
   head.innerHTML = SVG_CHEV_R;
   head.appendChild(el("span", "tname", name || "?"));
   const summary = summarizeToolInput(name, input);
   if (summary) head.appendChild(el("span", "tsum", summary));
-  const badgeCls = status === "running" ? "run" : (is_error ? "err" : "ok");
-  const badgeTxt = status === "running" ? "running" : (is_error ? "error" : "ok");
+
+  const startedMs = startedAt > 0
+    ? (startedAt > 1e12 ? startedAt : startedAt * 1000)
+    : (isRunning ? Date.now() : 0);
+  const ttime = el("span", "ttime mono");
+  if (startedMs > 0) {
+    ttime.title = fmtFullDateTime(startedMs / 1000);
+    if (isRunning) {
+      ttime.textContent = `${fmtClockTime(startedMs / 1000)} · ${fmtDurationMs(Math.max(0, Date.now() - startedMs), true)}`;
+    } else if (durationMs != null && Number.isFinite(Number(durationMs))) {
+      ttime.textContent = `${fmtClockTime(startedMs / 1000)} · ${fmtDurationMs(Number(durationMs))}`;
+    } else {
+      ttime.textContent = fmtClockTime(startedMs / 1000);
+    }
+  } else {
+    ttime.classList.add("hidden");
+  }
+  head.appendChild(ttime);
+
+  const badgeCls = isRunning ? "run" : (is_error ? "err" : "ok");
+  const badgeTxt = isRunning ? "running" : (is_error ? "error" : "ok");
   head.appendChild(el("span", `badge ${badgeCls}`, badgeTxt));
   head.onclick = () => card.classList.toggle("open");
   const tbody = el("div", "tbody");
@@ -738,8 +791,10 @@ function appendToolCard(a, { name, input, output = "", is_error = false, status 
   card.appendChild(head);
   card.appendChild(tbody);
   card._name = name;
-  card._done = status !== "running";
+  card._done = !isRunning;
   card._tbody = tbody;
+  card._startedMs = startedMs;
+  card._ttime = ttime;
   if (is_error) card.classList.add("open");
   a.traceSteps.appendChild(card);
   a.toolCount += 1;
@@ -830,7 +885,7 @@ function render(ev) {
         a.bubble.innerHTML = "";
         a.bubble.classList.add("empty-bubble");
       }
-      appendToolCard(a, { name: ev.name, input: ev.input || {}, status: "running" });
+      appendToolCard(a, { name: ev.name, input: ev.input || {}, status: "running", startedAt: ev.ts || 0 });
       if (a.traceEl) a.traceEl.open = true;
       updateTraceSummary(a, { done: false });
       if (atBottom()) scroll();
@@ -842,6 +897,13 @@ function render(ev) {
       const card = [...scope.querySelectorAll(".tool")].reverse().find((c) => c._name === ev.name && !c._done);
       if (card) {
         card._done = true;
+        card.classList.remove("is-running");
+        if (card._ttime && card._startedMs > 0) {
+          const endMs = ev.ts ? (ev.ts > 1e12 ? ev.ts : ev.ts * 1000) : Date.now();
+          const durMs = Math.max(0, endMs - card._startedMs);
+          card._ttime.textContent = `${fmtClockTime(card._startedMs / 1000)} · ${fmtDurationMs(durMs)}`;
+          card._ttime.classList.remove("hidden");
+        }
         const badge = card.querySelector(".badge");
         badge.className = "badge " + (ev.is_error ? "err" : "ok");
         badge.textContent = ev.is_error ? "error" : "ok";
@@ -861,7 +923,20 @@ function render(ev) {
       if (atBottom()) scroll();
       return;
     }
-    case "notice": { transcript.appendChild(el("div", `note ${ev.level || "info"}`, ev.message)); toggleEmpty(); if (atBottom()) scroll(); return; }
+    case "notice": {
+      const lvl = ev.level || "info";
+      if (lvl === "dim" && (busy || (current && !current.finalized))) {
+        const a = ensureAssistant();
+        appendTraceEvent(a, ev.message || "", ev.ts || 0);
+        updateTraceSummary(a, { done: false });
+        if (atBottom()) scroll();
+        return;
+      }
+      transcript.appendChild(el("div", `note ${lvl}`, ev.message));
+      toggleEmpty();
+      if (atBottom()) scroll();
+      return;
+    }
     case "permission_request": return showDiff(ev);
     case "telemetry": return onTelemetry(ev);
     case "turn_cancelled":
@@ -871,6 +946,9 @@ function render(ev) {
         finalizeAssistantTurn(current, { cancelled: ev.type === "turn_cancelled", mode: ev.mode || "" });
       }
       current = null; setBusy(false);
+      if (ev.type === "turn_done" && ev.max_turns_hit) {
+        appendMaxTurnsBanner(ev.max_turns || 60);
+      }
       if (atBottom()) scroll();
       return;
     }
@@ -882,6 +960,30 @@ function render(ev) {
       return;
     }
   }
+}
+
+function appendMaxTurnsBanner(limit) {
+  const card = el("div", "max-turns-banner");
+  const msg = el("div", "mt-msg", t("turn.max_turns_msg").replace("{n}", String(limit)));
+  const acts = el("div", "mt-acts");
+  const contBtn = el("button", "plan-btn primary", t("turn.continue_btn"));
+  contBtn.type = "button";
+  contBtn.onclick = () => {
+    if (busy) return;
+    contBtn.disabled = true;
+    contBtn.textContent = t("turn.resumed");
+    card.classList.add("resumed");
+    dispatchPlanPrompt(t("turn.continue_prompt"));
+  };
+  const cfgBtn = el("button", "plan-btn ghost", t("turn.open_settings"));
+  cfgBtn.type = "button";
+  cfgBtn.onclick = () => openSettingsModal("general");
+  acts.appendChild(cfgBtn);
+  acts.appendChild(contBtn);
+  card.appendChild(msg);
+  card.appendChild(acts);
+  transcript.appendChild(card);
+  toggleEmpty();
 }
 
 function onThinking(on) {
@@ -1064,6 +1166,7 @@ $("tel-pill")?.addEventListener("click", (e) => {
   if (!pop) return;
   const open = pop.classList.toggle("hidden") === false;
   $("tel-pill").setAttribute("aria-expanded", open ? "true" : "false");
+  if (open && ws && ws.readyState === 1) send({ type: "get_cockpit" });
 });
 $("tp-open-cockpit")?.addEventListener("click", () => { closeTelPopover(); openInspector("cockpit"); });
 document.addEventListener("click", (e) => {
@@ -1092,6 +1195,9 @@ function onCockpit(ev, { fromHistory = false } = {}) {
   if (fromHistory && ev && ev.viewing_history === false) {
     cockpitViewSession = "__live__";
     renderCockpitToolbar();
+  }
+  if (!fromHistory && !ev?.viewing_history && ev?.session) {
+    onTelemetry(ev.session);
   }
   if (!fromHistory && cockpitViewSession !== "__live__") return;
   cockpitData = ev;
@@ -1367,7 +1473,9 @@ function resetCockpitPoller() {
   const ms = Number($("ckPollSelect")?.value || 0);
   if (ms >= 1000) {
     cockpitPollTimer = setInterval(() => {
-      if ($("app").classList.contains("insp-open") && activeInspectorTab === "cockpit") {
+      const cockpitOpen = $("app").classList.contains("insp-open") && activeInspectorTab === "cockpit";
+      const telPopOpen = Boolean($("tel-popover") && !$("tel-popover").classList.contains("hidden"));
+      if (cockpitOpen || telPopOpen || busy) {
         refreshCockpitData({ manual: false, reloadList: false });
       }
     }, ms);
@@ -1461,7 +1569,26 @@ function onBtwStart(ev) {
   const box = $("btw-messages");
   box.querySelector(".btw-empty")?.remove();
   const u = el("div", "btw-item user");
-  u.appendChild(el("div", "btw-bub", ev.question));
+  const qText = (ev.question || "").trim();
+  const atts = Array.isArray(ev.attachments) ? ev.attachments : [];
+  if (qText || !atts.length) {
+    u.appendChild(el("div", "btw-bub", qText || "(sent attachments)"));
+  }
+  if (atts.length) {
+    const attBox = el("div", "btw-att");
+    atts.forEach((att) => {
+      const localUrl = att.path ? btwLocalUrls.get(att.path) : "";
+      if (att.is_image && localUrl) {
+        const im = document.createElement("img");
+        im.src = localUrl;
+        im.alt = att.name || "image";
+        attBox.appendChild(im);
+      } else {
+        attBox.appendChild(el("span", "file", att.name || "file"));
+      }
+    });
+    u.appendChild(attBox);
+  }
   box.appendChild(u);
   const a = el("div", "btw-item assistant");
   const bub = el("div", "btw-bub md", "…");
@@ -1492,13 +1619,66 @@ function onBtwError(ev) {
   const slot = btwItems.get(ev.id);
   if (slot) slot.bub.textContent = "Error: " + (ev.message || "failed");
 }
+async function uploadBtwFiles(fileList) {
+  const files = [...fileList];
+  if (!files.length) return;
+  const fd = new FormData();
+  files.forEach((f) => fd.append("files", f));
+  const locals = files.map((f) => ({ is_image: f.type.startsWith("image/"), url: URL.createObjectURL(f) }));
+  let res;
+  try { res = await (await fetch("/api/upload", { method: "POST", body: fd })).json(); }
+  catch (_) {
+    const box = $("btw-messages");
+    box?.appendChild(el("div", "note error", "upload failed"));
+    return;
+  }
+  (res.files || []).forEach((sv, i) => {
+    const url = locals[i] && locals[i].url;
+    if (sv.path && url) btwLocalUrls.set(sv.path, url);
+    btwAttachments.push({ ...sv, url });
+  });
+  renderBtwAttachments();
+  $("btw-input")?.focus();
+}
+function renderBtwAttachments() {
+  const box = $("btw-attachments");
+  if (!box) return;
+  box.innerHTML = "";
+  btwAttachments.forEach((a, idx) => {
+    const chip = el("div", "att-chip");
+    if (a.is_image && a.url) { const im = document.createElement("img"); im.src = a.url; chip.appendChild(im); }
+    chip.appendChild(el("span", null, a.name));
+    const x = el("span", "x", "×");
+    x.onclick = () => { btwAttachments.splice(idx, 1); renderBtwAttachments(); };
+    chip.appendChild(x);
+    box.appendChild(chip);
+  });
+}
+function sendBtwQuestion(q, atts = []) {
+  atts.forEach((a) => { if (a.path && a.url) btwLocalUrls.set(a.path, a.url); });
+  send({
+    type: "btw_ask",
+    text: q,
+    include_context: $("btw-ctx").checked,
+    attachments: atts.map((a) => ({ name: a.name, path: a.path, is_image: Boolean(a.is_image) })),
+  });
+}
 function submitBtw() {
   const q = $("btw-input").value.trim();
-  if (!q) return;
+  const atts = btwAttachments.slice();
+  if (!q && !atts.length) return;
   $("btw-input").value = "";
-  send({ type: "btw_ask", text: q, include_context: $("btw-ctx").checked });
+  btwAttachments = [];
+  renderBtwAttachments();
+  sendBtwQuestion(q, atts);
 }
 $("btw-form").addEventListener("submit", (e) => { e.preventDefault(); submitBtw(); });
+$("btw-attach")?.addEventListener("click", () => $("btw-file-input")?.click());
+$("btw-file-input")?.addEventListener("change", (e) => { uploadBtwFiles(e.target.files); e.target.value = ""; });
+$("btw-input").addEventListener("paste", (e) => {
+  const files = extractClipboardFiles(e);
+  if (files.length) { e.preventDefault(); uploadBtwFiles(files); }
+});
 $("btw-input").addEventListener("keydown", (e) => {
   if (e.isComposing || e.keyCode === 229) return;
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submitBtw(); }
@@ -1721,17 +1901,69 @@ function fmtAge(ts) {
   if (sec < 86400) return Math.floor(sec / 3600) + "h ago";
   return Math.floor(sec / 86400) + "d ago";
 }
-function fmtSessionTime(raw) {
-  if (!raw) return "";
+function _parseIsoDate(raw) {
+  if (!raw) return null;
+  if (typeof raw === "number") {
+    const d = new Date(raw > 1e12 ? raw : raw * 1000);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
   const iso = /[Zz]|[+-]\d{2}:?\d{2}$/.test(raw) ? raw : raw + "Z";
   const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return raw;
-  const sec = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000));
-  if (sec < 60) return "just now";
-  if (sec < 3600) return Math.floor(sec / 60) + "m ago";
-  if (sec < 86400) return Math.floor(sec / 3600) + "h ago";
-  return `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  return Number.isNaN(d.getTime()) ? null : d;
 }
+function _pad2(n) { return String(n).padStart(2, "0"); }
+function fmtFullDateTime(raw) {
+  const d = _parseIsoDate(raw);
+  if (!d) return raw ? String(raw) : "";
+  return `${d.getFullYear()}-${_pad2(d.getMonth() + 1)}-${_pad2(d.getDate())} ${_pad2(d.getHours())}:${_pad2(d.getMinutes())}:${_pad2(d.getSeconds())}`;
+}
+function fmtClockTime(raw) {
+  const d = _parseIsoDate(raw);
+  if (!d) return "";
+  const now = new Date();
+  const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  const hms = `${_pad2(d.getHours())}:${_pad2(d.getMinutes())}:${_pad2(d.getSeconds())}`;
+  return sameDay ? hms : `${_pad2(d.getMonth() + 1)}-${_pad2(d.getDate())} ${hms}`;
+}
+function fmtDurationMs(ms, live = false) {
+  const sec = Math.max(0, ms / 1000);
+  if (sec >= 3600) {
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    return `${h}h ${_pad2(m)}m`;
+  }
+  if (sec >= 60) {
+    return `${Math.floor(sec / 60)}m ${_pad2(Math.floor(sec % 60))}s`;
+  }
+  return live ? `${Math.floor(sec)}s` : `${Math.max(0.1, sec).toFixed(1)}s`;
+}
+function fmtLiveElapsed(startedMs) {
+  if (!startedMs) return currentLang === "en" ? "running" : "运行中";
+  return `${fmtClockTime(startedMs / 1000)} · ${fmtDurationMs(Math.max(0, Date.now() - startedMs), true)}`;
+}
+function fmtSessionTime(raw) {
+  if (!raw) return "";
+  const d = _parseIsoDate(raw);
+  if (!d) return String(raw);
+  const now = new Date();
+  const mdhm = `${_pad2(d.getMonth() + 1)}-${_pad2(d.getDate())} ${_pad2(d.getHours())}:${_pad2(d.getMinutes())}`;
+  return d.getFullYear() === now.getFullYear() ? mdhm : `${d.getFullYear()}-${mdhm}`;
+}
+// Live 1s ticker for running tool cards and active turn trace elapsed timers.
+setInterval(() => {
+  const runningTools = transcript?.querySelectorAll(".tool.is-running");
+  if (runningTools && runningTools.length) {
+    const now = Date.now();
+    runningTools.forEach((card) => {
+      if (card._ttime && card._startedMs > 0) {
+        card._ttime.textContent = `${fmtClockTime(card._startedMs / 1000)} · ${fmtDurationMs(Math.max(0, now - card._startedMs), true)}`;
+      }
+    });
+  }
+  if (current && !current.finalized && current.traceMeta) {
+    current.traceMeta.textContent = fmtLiveElapsed(current.startedAt);
+  }
+}, 1000);
 function modelMetaText() {
   const n = modelCatalog.length;
   const parts = [`${n} model${n === 1 ? "" : "s"}`];
@@ -1881,7 +2113,7 @@ function onResumed(ev) {
   cockpitViewSession = "__live__";
   let lastPlanCandidate = null;
   (ev.messages || []).forEach((m) => {
-    const b = addMessage(m.role);
+    const b = addMessage(m.role, { ts: m.ts || 0 });
     b.finalized = true;
     b.text = m.text || "";
     if (m.role === "assistant") {
@@ -1900,6 +2132,8 @@ function onResumed(ev) {
               output: st.output || "",
               is_error: Boolean(st.is_error),
               status: "done",
+              startedAt: st.started_at || 0,
+              durationMs: st.duration_ms != null ? st.duration_ms : null,
             });
           }
         });
@@ -2119,11 +2353,20 @@ function renderAttachments() {
     chip.appendChild(x); box.appendChild(chip);
   });
 }
+function extractClipboardFiles(e) {
+  const cd = e.clipboardData;
+  if (!cd) return [];
+  const fromItems = [...(cd.items || [])]
+    .filter((it) => it.kind === "file")
+    .map((it) => it.getAsFile())
+    .filter(Boolean);
+  if (fromItems.length) return fromItems;
+  return [...(cd.files || [])].filter(Boolean);
+}
 $("attach").addEventListener("click", () => $("file-input").click());
 $("file-input").addEventListener("change", (e) => { uploadFiles(e.target.files); e.target.value = ""; });
 $("input").addEventListener("paste", (e) => {
-  const items = [...(e.clipboardData?.items || [])];
-  const files = items.filter((it) => it.kind === "file").map((it) => it.getAsFile()).filter(Boolean);
+  const files = extractClipboardFiles(e);
   if (files.length) { e.preventDefault(); uploadFiles(files); }
 });
 let dragDepth = 0;
@@ -2135,7 +2378,16 @@ window.addEventListener("dragover", (e) => { if (e.dataTransfer?.types?.includes
 window.addEventListener("dragleave", () => { dragDepth = Math.max(0, dragDepth - 1); if (dragDepth === 0) $("drop-overlay").classList.add("hidden"); });
 window.addEventListener("drop", (e) => {
   dragDepth = 0; $("drop-overlay").classList.add("hidden");
-  if (e.dataTransfer?.files?.length) { e.preventDefault(); uploadFiles(e.dataTransfer.files); }
+  if (!e.dataTransfer?.files?.length) return;
+  e.preventDefault();
+  const insp = $("inspector");
+  const inBtw = Boolean(
+    $("app")?.classList.contains("insp-open") &&
+    activeInspectorTab === "btw" &&
+    (e.target?.closest?.("#inspector") || (insp && e.clientX >= insp.getBoundingClientRect().left))
+  );
+  if (inBtw) uploadBtwFiles(e.dataTransfer.files);
+  else uploadFiles(e.dataTransfer.files);
 });
 
 // ---------- slash menu ----------
@@ -2171,11 +2423,13 @@ function submit() {
   hideSlashMenu();
 
   // `/btw` runs in the isolated Side panel without polluting main transcript or busy lock.
-  if (/^\/btw(?:\s|$)/i.test(text) && !attachments.length) {
+  if (/^\/btw(?:\s|$)/i.test(text)) {
     const q = text.replace(/^\/btw\s*/i, "").trim();
+    const atts = attachments.slice();
     $("input").value = ""; $("input").style.height = "auto";
+    attachments = []; renderAttachments();
     openInspector("btw");
-    if (q) send({ type: "btw_ask", text: q, include_context: $("btw-ctx").checked });
+    if (q || atts.length) sendBtwQuestion(q, atts);
     return;
   }
 
@@ -2359,9 +2613,13 @@ function buildSessionRow(r) {
   const li = el("li", "session");
   const main = el("div", "s-main");
   main.appendChild(el("span", "title", r.title || r.summary || "(untitled)"));
-  const when = fmtSessionTime(r.updated_at);
+  const startRaw = r.created_at || r.updated_at;
+  const when = fmtSessionTime(startRaw);
   const metaEl = el("span", "meta", `${when}${when ? " · " : ""}${r.message_count ?? "?"} msgs`);
-  if (r.updated_at) metaEl.title = r.updated_at;
+  const tips = [];
+  if (r.created_at) tips.push(`开始: ${fmtFullDateTime(r.created_at)}`);
+  if (r.updated_at && r.updated_at !== r.created_at) tips.push(`更新: ${fmtFullDateTime(r.updated_at)}`);
+  if (tips.length) metaEl.title = tips.join("\n");
   main.appendChild(metaEl);
   main.onclick = () => { activeSession = r.id; send({ type: "resume", id: r.id }); highlight(); };
   const acts = el("div", "s-acts");

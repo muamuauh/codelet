@@ -512,10 +512,17 @@
           </div>
         </div>
         <form id="btw-form" class="btw-form">
-          <textarea id="btw-input" rows="2" data-i18n-ph="btw.ph" placeholder="顺便问一句… (Enter 发送 · Shift+Enter 换行)"></textarea>
-          <button id="btw-send" class="send sm-send" type="submit" title="Send side question">
-            <svg class="ic" viewBox="0 0 24 24"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
-          </button>
+          <div id="btw-attachments" class="attachments btw-attachments"></div>
+          <div class="btw-compose">
+            <input id="btw-file-input" type="file" multiple hidden />
+            <button id="btw-attach" class="btw-add" type="button" title="Attach image or file">
+              <svg class="ic" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </button>
+            <textarea id="btw-input" rows="2" data-i18n-ph="btw.ph" placeholder="顺便问一句… (Enter 发送 · Shift+Enter 换行 · 支持粘贴/拖入图片或文件)"></textarea>
+            <button id="btw-send" class="send sm-send" type="submit" title="Send side question">
+              <svg class="ic" viewBox="0 0 24 24"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+            </button>
+          </div>
         </form>
       </section>
 

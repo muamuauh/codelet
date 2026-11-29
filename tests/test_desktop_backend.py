@@ -1151,6 +1151,232 @@ def test_switch_away_and_back_during_running_turn_preserves_context_and_replays_
         assert "all done cleanly" in seen_text
 
 
+def test_max_turns_hit_emits_turn_done_flag_and_default_is_60(tmp_path, monkeypatch):
+    from codelet.config import Config
+    from codelet.llm.base import LLMClient, LLMResponse, ToolCall
+
+    assert Config().max_turns == 60
+
+    class _LoopClient(LLMClient):
+        def chat(self, **kw):
+            tc = ToolCall(id="loop-1", name="glob", input={"pattern": "*.py"})
+            return LLMResponse(
+                text_blocks=[],
+                tool_calls=[tc],
+                raw_content=[{"type": "tool_use", "id": tc.id, "name": tc.name, "input": tc.input}],
+                stop_reason="tool_use",
+            )
+
+    settings_file = tmp_path / "settings.json"
+    settings_file.write_text('{"max_turns": 2}\n', encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("codelet.agent_loop.build_client", lambda cfg: _LoopClient())
+    monkeypatch.setattr("codelet.persistence.session.SESSION_DIR", tmp_path / "sessions")
+    monkeypatch.setattr("codelet.web.server._workspace_states_file", lambda: tmp_path / "ws_states.json")
+    monkeypatch.setattr("codelet.web.server._user_settings_file", lambda: settings_file)
+
+    app = create_app(auto_refresh=False)
+    client = TestClient(app)
+
+    with client.websocket_connect("/ws") as ws:
+        for _ in range(8):
+            ws.receive_json()
+        ws.send_json({"type": "set_mode", "mode": "auto"})
+        ws.receive_json()
+        ws.receive_json()
+
+        ws.send_json({"type": "prompt", "text": "loop until max_turns"})
+        done_frame = None
+        notices = []
+        for _ in range(40):
+            f = ws.receive_json()
+            if f["type"] == "notice":
+                notices.append(f.get("message", ""))
+            if f["type"] == "turn_done":
+                done_frame = f
+                break
+        assert done_frame is not None
+        assert done_frame.get("max_turns_hit") is True
+        assert done_frame.get("max_turns") == 2
+        assert not any("max_turns" in n for n in notices)
+
+
+def test_session_preserves_created_at_and_message_tool_timestamps_across_resume(tmp_path, monkeypatch):
+    import json
+    from codelet.llm.base import LLMClient, LLMResponse, ToolCall
+
+    class _ToolOnceClient(LLMClient):
+        def __init__(self):
+            self.n = 0
+
+        def chat(self, **kw):
+            self.n += 1
+            if self.n == 1:
+                tc = ToolCall(id="ts-call-1", name="glob", input={"pattern": "*.txt"})
+                return LLMResponse(
+                    text_blocks=[],
+                    tool_calls=[tc],
+                    raw_content=[{"type": "tool_use", "id": tc.id, "name": tc.name, "input": tc.input}],
+                    stop_reason="tool_use",
+                )
+            return LLMResponse(
+                text_blocks=["done"],
+                raw_content=[{"type": "text", "text": "done"}],
+                stop_reason="end_turn",
+            )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("codelet.agent_loop.build_client", lambda cfg: _ToolOnceClient())
+    monkeypatch.setattr("codelet.persistence.session.SESSION_DIR", tmp_path / "sessions")
+    monkeypatch.setattr("codelet.web.server._workspace_states_file", lambda: tmp_path / "ws_states.json")
+    monkeypatch.setattr("codelet.web.server._user_settings_file", lambda: tmp_path / "settings.json")
+
+    app = create_app(auto_refresh=False)
+    client = TestClient(app)
+
+    with client.websocket_connect("/ws") as ws:
+        for _ in range(8):
+            ws.receive_json()
+        ws.send_json({"type": "set_mode", "mode": "auto"})
+        ws.receive_json()
+        ws.receive_json()
+
+        ws.send_json({"type": "prompt", "text": "find txt files"})
+        sid = None
+        saw_start_ts = False
+        saw_res_ts = False
+        for _ in range(40):
+            f = ws.receive_json()
+            if f["type"] == "sessions_changed" and f.get("active_session_id"):
+                sid = f["active_session_id"]
+            if f["type"] == "tool_start" and isinstance(f.get("ts"), (int, float)) and f["ts"] > 0:
+                saw_start_ts = True
+            if f["type"] == "tool_result" and isinstance(f.get("ts"), (int, float)) and f["ts"] > 0:
+                saw_res_ts = True
+            if f["type"] == "turn_done":
+                break
+        assert sid and saw_start_ts and saw_res_ts
+
+        # Inspect persisted snapshot: created_at, message_timestamps, and tool_timestamps exist.
+        snap_path = tmp_path / "sessions" / f"{sid}.json"
+        snap = json.loads(snap_path.read_text(encoding="utf-8"))
+        orig_created = "2026-11-28T08:00:00"
+        snap["created_at"] = orig_created
+        snap_path.write_text(json.dumps(snap, ensure_ascii=False), encoding="utf-8")
+
+        # Switch away and resume -> created_at preserved, message ts & tool started_at/duration_ms returned!
+        ws.send_json({"type": "new_conversation"})
+        for _ in range(14):
+            if ws.receive_json()["type"] == "panels":
+                break
+        ws.send_json({"type": "resume", "id": sid})
+        res = ws.receive_json()
+        assert res["type"] == "resumed"
+        assert res["messages"][0]["ts"] > 0
+        asst = res["messages"][1]
+        assert asst["ts"] > 0
+        tstep = next(s for s in asst["steps"] if s["type"] == "tool")
+        assert tstep["started_at"] > 0
+        assert tstep["duration_ms"] is not None and tstep["duration_ms"] >= 0
+        for _ in range(3):
+            ws.receive_json()
+
+        # Run a second turn and ensure created_at is NOT overwritten!
+        ws.send_json({"type": "prompt", "text": "second turn"})
+        for _ in range(40):
+            if ws.receive_json()["type"] == "turn_done":
+                break
+        snap2 = json.loads(snap_path.read_text(encoding="utf-8"))
+        assert snap2["created_at"] == orig_created
+
+
+def test_btw_accepts_image_and_text_file_attachments(tmp_path, monkeypatch):
+    import base64
+    from codelet.llm.base import LLMClient, LLMResponse
+
+    captured: list[dict] = []
+
+    class _BtwCaptureClient(LLMClient):
+        def chat(self, *, messages, tools, on_text=None, **kw):
+            captured.append({"messages": messages, "tools": tools})
+            ans = "got image and log excerpt"
+            if on_text:
+                on_text(ans)
+            return LLMResponse(
+                text_blocks=[ans],
+                raw_content=[{"type": "text", "text": ans}],
+                stop_reason="end_turn",
+            )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("codelet.agent_loop.build_client", lambda cfg: _BtwCaptureClient())
+    monkeypatch.setattr("codelet.persistence.session.SESSION_DIR", tmp_path / "sessions")
+    monkeypatch.setattr("codelet.web.server._workspace_states_file", lambda: tmp_path / "ws_states.json")
+    monkeypatch.setattr("codelet.web.server._user_settings_file", lambda: tmp_path / "settings.json")
+
+    app = create_app(auto_refresh=False)
+    client = TestClient(app)
+
+    # Verify index.html exposes btw attach controls
+    html = client.get("/").text
+    assert 'id="btw-attachments"' in html
+    assert 'id="btw-attach"' in html
+    assert 'id="btw-file-input"' in html
+
+    # Upload a tiny PNG + a UTF-8 log file via /api/upload
+    png_bytes = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    )
+    up = client.post(
+        "/api/upload",
+        files=[
+            ("files", ("shot.png", png_bytes, "image/png")),
+            ("files", ("notes.txt", b"ERROR: connection timeout on port 8080\n", "text/plain")),
+        ],
+    )
+    assert up.status_code == 200
+    uploaded = up.json()["files"]
+    assert len(uploaded) == 2
+
+    with client.websocket_connect("/ws") as ws:
+        for _ in range(8):
+            ws.receive_json()
+
+        ws.send_json({
+            "type": "btw_ask",
+            "text": "What failed here?",
+            "include_context": True,
+            "attachments": uploaded,
+        })
+        btw_start = None
+        btw_done = None
+        for _ in range(20):
+            f = ws.receive_json()
+            if f["type"] == "btw_start":
+                btw_start = f
+            if f["type"] == "btw_done":
+                btw_done = f
+                break
+        assert btw_start is not None
+        assert btw_done is not None
+        assert len(btw_start.get("attachments") or []) == 2
+        assert btw_start["attachments"][0]["is_image"] is True
+        assert btw_start["attachments"][1]["is_image"] is False
+
+    assert len(captured) == 1
+    assert captured[0]["tools"] == []
+    user_msg = captured[0]["messages"][-1]
+    assert user_msg["role"] == "user"
+    assert isinstance(user_msg["content"], list)
+    text_blocks = [b["text"] for b in user_msg["content"] if b.get("type") == "text"]
+    img_blocks = [b for b in user_msg["content"] if b.get("type") == "image"]
+    assert len(img_blocks) == 1
+    assert img_blocks[0]["source"]["media_type"] == "image/png"
+    assert any("connection timeout on port 8080" in t for t in text_blocks)
+    assert any("What failed here?" in t for t in text_blocks)
+
+
+
 
 
 

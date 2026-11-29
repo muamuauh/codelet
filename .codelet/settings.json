@@ -49,7 +49,7 @@
     }
   },
   "permission_mode": "ask",
-  "max_turns": 30,
+  "max_turns": 60,
   "context_window": 200000,
   "compact_threshold_ratio": 0.75,
   "compact_keep_recent": 4,

@@ -68,11 +68,12 @@ class SessionStore:
         base_dir: Path | None = None,
         project_dir: Path | None = None,
         title: str | None = None,
+        created_at: str | None = None,
     ) -> None:
         self.id = session_id or _new_session_id()
         self.base_dir = base_dir or SESSION_DIR
         self.project_dir = project_dir
-        self.created_at = _utcnow_iso()
+        self.created_at = created_at if (isinstance(created_at, str) and created_at.strip()) else _utcnow_iso()
         self.title: str | None = title.strip() if isinstance(title, str) and title.strip() else None
 
     @property
@@ -96,6 +97,7 @@ class SessionStore:
                     self.project_dir,
                     session_id=self.id,
                     title=snapshot.get("summary", ""),
+                    created_at=snapshot.get("created_at"),
                     updated_at=snapshot["updated_at"],
                     model=snapshot.get("model"),
                     provider=snapshot.get("provider"),
@@ -212,6 +214,7 @@ def list_sessions_by_workspace(
                 "title": entry.get("title") or "",
                 "summary": entry.get("title") or "",
                 "workspace": cur_ws,
+                "created_at": entry.get("created_at") or entry.get("updated_at"),
                 "updated_at": entry.get("updated_at"),
                 "model": entry.get("model"),
                 "provider": entry.get("provider"),
@@ -313,14 +316,17 @@ def record_project_session(
     session_id: str,
     title: str,
     updated_at: str,
+    created_at: str | None = None,
     model: str | None = None,
     provider: str | None = None,
     message_count: int = 0,
 ) -> Path:
     """Upsert this session's entry into `{project_dir}/sessions.json`."""
     reg = _read_registry(project_dir)
+    prev = reg.get(session_id) if isinstance(reg.get(session_id), dict) else {}
     reg[session_id] = {
         "title": title,
+        "created_at": created_at or prev.get("created_at") or updated_at,
         "updated_at": updated_at,
         "model": model,
         "provider": provider,
@@ -373,6 +379,8 @@ def _serialize(
         "depth": agent.context.depth,
         "todos": todos,
         "tool_call_counts": tool_counts,
+        "message_timestamps": list(getattr(agent.context, "message_timestamps", []) or []),
+        "tool_timestamps": dict(getattr(agent.context, "tool_timestamps", {}) or {}),
         "telemetry": _telemetry_dump(agent),
     }
 
@@ -404,6 +412,16 @@ def restore_into(agent: "AgentLoop", snapshot: dict[str, Any]) -> None:
     agent.context.compactions = int(snapshot.get("compactions") or 0)
     agent.context.depth = int(snapshot.get("depth") or 0)
     agent.context._anchor = None
+    if hasattr(agent.context, "message_timestamps"):
+        raw_mts = snapshot.get("message_timestamps")
+        if isinstance(raw_mts, list):
+            agent.context.message_timestamps = [float(x or 0.0) for x in raw_mts]
+        else:
+            agent.context.message_timestamps = []
+        agent.context._sync_msg_ts_len()
+    if hasattr(agent.context, "tool_timestamps"):
+        raw_tts = snapshot.get("tool_timestamps")
+        agent.context.tool_timestamps = dict(raw_tts) if isinstance(raw_tts, dict) else {}
 
     # Clean any dangling/orphaned tool blocks from interrupted snapshots.
     if hasattr(agent.context, "sanitize_tool_pairs"):

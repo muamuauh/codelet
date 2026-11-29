@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import re
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -95,6 +96,27 @@ class ConversationContext:
     cleared_results: int = 0    # L1 tool outputs replaced by a placeholder
     # (input_tokens the provider reported, len(messages) sent on that call)
     _anchor: tuple[int, int] | None = None
+    # Sidecar UI timestamps (never included in `get_api_messages()`):
+    # `message_timestamps[i]` is the epoch seconds when `messages[i]` was added;
+    # `tool_timestamps[tool_use_id]` stores `{"started_at": float, "duration_ms": float}`.
+    message_timestamps: list[float] = field(default_factory=list)
+    tool_timestamps: dict[str, dict[str, float]] = field(default_factory=dict)
+
+    def _sync_msg_ts_len(self) -> None:
+        n = len(self.messages)
+        cur = len(self.message_timestamps)
+        if cur < n:
+            self.message_timestamps.extend([0.0] * (n - cur))
+        elif cur > n:
+            self.message_timestamps = self.message_timestamps[:n]
+
+    def record_tool_timing(self, tool_use_id: str, started_at: float, duration_ms: float | None = None) -> None:
+        if not tool_use_id:
+            return
+        entry: dict[str, float] = {"started_at": float(started_at)}
+        if duration_ms is not None:
+            entry["duration_ms"] = round(float(duration_ms), 1)
+        self.tool_timestamps[str(tool_use_id)] = entry
 
     def set_system_prompt(self, prompt: str) -> None:
         self._system_prompt = prompt
@@ -104,18 +126,24 @@ class ConversationContext:
         return self._system_prompt
 
     def add_user_message(self, content: str) -> None:
+        self._sync_msg_ts_len()
         self.messages.append({"role": "user", "content": content})
+        self.message_timestamps.append(time.time())
         self._truncate_if_needed()
 
     def add_assistant_message(self, content: Any) -> None:
+        self._sync_msg_ts_len()
         self.messages.append({"role": "assistant", "content": content})
+        self.message_timestamps.append(time.time())
         self._truncate_if_needed()
 
     def add_tool_results(self, results: list[dict[str, Any]]) -> None:
         """Append a single user turn carrying multiple tool_result blocks (Anthropic format)."""
         if not results:
             return
+        self._sync_msg_ts_len()
         self.messages.append({"role": "user", "content": results})
+        self.message_timestamps.append(time.time())
         self._truncate_if_needed()
 
     def get_api_messages(self) -> list[dict[str, Any]]:
@@ -139,6 +167,9 @@ class ConversationContext:
             while start < len(self.messages) and _is_tool_result_turn(self.messages[start]):
                 start += 1
             self.messages = self.messages[:1] + self.messages[start:]
+            if len(self.message_timestamps) >= start:
+                self.message_timestamps = self.message_timestamps[:1] + self.message_timestamps[start:]
+            self._sync_msg_ts_len()
             self._anchor = None
 
     # ---------- token budget ----------
@@ -350,6 +381,10 @@ class ConversationContext:
                 if pinned:
                     content += f"\n\n<current_state>\n{pinned}\n</current_state>"
                 self.messages = head + [{"role": "user", "content": content}] + tail
+                ts_head = self.message_timestamps[:1] if self.message_timestamps else [0.0]
+                ts_tail = self.message_timestamps[tail_start:] if len(self.message_timestamps) >= tail_start else [0.0] * len(tail)
+                self.message_timestamps = ts_head + [time.time()] + ts_tail
+                self._sync_msg_ts_len()
                 self.compactions += 1
                 self._anchor = None
                 summarized = True
@@ -422,6 +457,10 @@ class ConversationContext:
             content += f"\n\n<current_state>\n{pinned}\n</current_state>"
 
         self.messages = head + [{"role": "user", "content": content}] + tail
+        ts_head = self.message_timestamps[:1] if self.message_timestamps else [0.0]
+        ts_tail = self.message_timestamps[tail_start:] if len(self.message_timestamps) >= tail_start else [0.0] * len(tail)
+        self.message_timestamps = ts_head + [time.time()] + ts_tail
+        self._sync_msg_ts_len()
         self.compactions += 1
         self._anchor = None
         return True

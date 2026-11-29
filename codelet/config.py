@@ -35,7 +35,7 @@ class Config:
     profile_name: str | None = None  # diagnostic; what profile produced this config
 
     # Loop
-    max_turns: int = 30
+    max_turns: int = 60
     max_tokens: int = 8192
     reasoning_effort: str = "auto"   # auto | off | low | medium | high
 

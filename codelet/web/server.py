@@ -262,6 +262,7 @@ class WebSocketSink:
     """
 
     wants_stream = True
+    handles_max_turns_ui = True
 
     def __init__(self, outbound: "asyncio.Queue[dict[str, Any]]") -> None:
         self._out = outbound
@@ -305,13 +306,16 @@ class WebSocketSink:
         self._emit({"type": "stream_end"})
 
     def tool_start(self, name: str, tool_input: dict[str, Any]) -> None:
-        self._emit({"type": "tool_start", "name": name, "input": tool_input})
+        import time as _time
+        self._emit({"type": "tool_start", "name": name, "input": tool_input, "ts": _time.time()})
 
     def tool_result(self, name: str, output: str, is_error: bool) -> None:
-        self._emit({"type": "tool_result", "name": name, "output": output, "is_error": is_error})
+        import time as _time
+        self._emit({"type": "tool_result", "name": name, "output": output, "is_error": is_error, "ts": _time.time()})
 
     def notice(self, message: str, *, level: str = "info") -> None:
-        self._emit({"type": "notice", "message": message, "level": level})
+        import time as _time
+        self._emit({"type": "notice", "message": message, "level": level, "ts": _time.time()})
 
     @contextlib.contextmanager
     def thinking(self):
@@ -772,6 +776,7 @@ class Connection:
             await self._on_btw(
                 str(frame.get("text", "")),
                 include_context=bool(frame.get("include_context", True)),
+                attachments=frame.get("attachments") or [],
             )
         elif kind == "btw_clear":
             self._btw_history.clear()
@@ -998,7 +1003,12 @@ class Connection:
                 if [p["id"] for p in panels_after] != panels_before:
                     self.send({"type": "panels", "panels": panels_after})
                 self.send({"type": "cockpit", **self._cockpit_snapshot()})
-                self.send({"type": "turn_done", "mode": run_agent.config.permission_mode.value})
+                self.send({
+                    "type": "turn_done",
+                    "mode": run_agent.config.permission_mode.value,
+                    "max_turns_hit": bool(getattr(run_agent, "last_max_turns_hit", False)),
+                    "max_turns": int(run_agent.config.max_turns),
+                })
             else:
                 with contextlib.suppress(Exception):
                     run_agent._applied_plugins.dispose_all(run_agent.registry)
@@ -1025,7 +1035,12 @@ class Connection:
         rt = getattr(self.agent, "_cockpit", None)
         sid = self.store.id if self.store is not None else ""
         if rt is None:
-            return {"enabled": False, "session_id": sid, "viewing_history": False}
+            return {
+                "enabled": False,
+                "session_id": sid,
+                "viewing_history": False,
+                "session": self.agent.telemetry.snapshot(),
+            }
         snap = rt.snapshot(balance_view=balance_view)
         snap["session_id"] = sid
         snap["viewing_history"] = False
@@ -1106,22 +1121,65 @@ class Connection:
             self.busy = False
             self.send({"type": "turn_done"})
 
-    async def _on_btw(self, question: str, *, include_context: bool = True) -> None:
+    async def _on_btw(
+        self,
+        question: str,
+        *,
+        include_context: bool = True,
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> None:
         """Isolated side-panel Q&A (`/btw`). Runs independently of `self.busy`."""
         q = question.strip()
         self.send({"type": "ui_action", "open_drawer": "btw"})
-        if not q:
+        images: list[dict[str, Any]] = []
+        file_blocks: list[str] = []
+        ui_attachments: list[dict[str, Any]] = []
+        for a in attachments or []:
+            if not isinstance(a, dict):
+                continue
+            path = str(a.get("path") or "").strip()
+            if not path:
+                continue
+            name = str(a.get("name") or Path(path).name or "file")
+            is_img = bool(a.get("is_image"))
+            block = _image_block(path) if is_img else None
+            if block is not None:
+                images.append(block)
+                ui_attachments.append({"name": name, "path": path, "is_image": True})
+            else:
+                excerpt = _btw_file_excerpt(path)
+                file_blocks.append(f'<attached_file name="{name}">\n{excerpt}\n</attached_file>')
+                ui_attachments.append({"name": name, "path": path, "is_image": False})
+        if not q and not images and not file_blocks:
             return
+        prompt_text = q or "Please inspect the attached content."
+        if file_blocks:
+            prompt_text = (
+                f"{prompt_text}\n\n"
+                "[Attached files — read-only excerpts provided directly because /btw has no tools:\n"
+                + "\n\n".join(file_blocks)
+                + "\n]"
+            )
         req_id = uuid.uuid4().hex[:8]
-        self.send({"type": "btw_start", "id": req_id, "question": q})
+        self.send({
+            "type": "btw_start",
+            "id": req_id,
+            "question": q,
+            "attachments": ui_attachments,
+        })
         try:
             ans = await self.agent.ask_btw(
-                q,
+                prompt_text,
                 history=self._btw_history,
                 include_context=include_context,
+                images=images or None,
                 on_text=lambda d: self.send({"type": "btw_delta", "id": req_id, "text": d}),
             )
-            self._btw_history.append({"role": "user", "text": q})
+            hist_user = q
+            if ui_attachments:
+                att_note = "[attached: " + ", ".join(a["name"] for a in ui_attachments) + "]"
+                hist_user = f"{hist_user}\n{att_note}".strip()
+            self._btw_history.append({"role": "user", "text": hist_user})
             self._btw_history.append({"role": "assistant", "text": ans})
             if len(self._btw_history) > 24:
                 self._btw_history = self._btw_history[-24:]
@@ -1455,9 +1513,15 @@ class Connection:
             self._turn_base_msg_count = bg.base_msg_count
             self._turn_user_text = bg.pending_user_text
 
-            base_msgs = _transcript(self.agent.context.messages[: bg.base_msg_count])
+            base_msgs = _transcript(
+                self.agent.context.messages[: bg.base_msg_count],
+                message_timestamps=(getattr(self.agent.context, "message_timestamps", []) or [])[: bg.base_msg_count],
+                tool_timestamps=getattr(self.agent.context, "tool_timestamps", None),
+            )
             if bg.pending_user_text:
-                base_msgs.append({"role": "user", "text": bg.pending_user_text, "tools": [], "steps": []})
+                ts_list = getattr(self.agent.context, "message_timestamps", []) or []
+                u_ts = ts_list[bg.base_msg_count] if bg.base_msg_count < len(ts_list) else 0.0
+                base_msgs.append({"role": "user", "text": bg.pending_user_text, "tools": [], "steps": [], "ts": u_ts})
             live_events = list(bg.sink.turn_events)
             bg.sink.attached = True
 
@@ -1511,12 +1575,17 @@ class Connection:
             session_id=session_id,
             project_dir=Path.cwd() / ".codelet",
             title=snapshot.get("summary") or None,
+            created_at=snapshot.get("created_at") or None,
         )
         self._title_finalized = True
         self.send({
             "type": "resumed",
             "id": session_id,
-            "messages": _transcript(self.agent.context.messages),
+            "messages": _transcript(
+                self.agent.context.messages,
+                message_timestamps=getattr(self.agent.context, "message_timestamps", None),
+                tool_timestamps=getattr(self.agent.context, "tool_timestamps", None),
+            ),
             "busy": False,
             "live_events": [],
             "running_sessions": self._running_session_ids(),
@@ -1756,6 +1825,23 @@ def _image_block(path: str) -> dict[str, Any] | None:
     }}
 
 
+def _btw_file_excerpt(path: str, max_chars: int = 12_000) -> str:
+    """Read a bounded text excerpt of a non-image attachment for `/btw` (which has tools=[])."""
+    p = Path(path)
+    try:
+        size = p.stat().st_size
+        with p.open("rb") as fh:
+            raw = fh.read(max_chars * 4 + 1024)
+    except OSError as exc:
+        return f"[unable to read file: {exc}]"
+    if b"\x00" in raw[:4096]:
+        return f"[binary file: {p.name}, {size:,} bytes]"
+    text = raw.decode("utf-8", errors="replace")
+    if len(text) > max_chars or size > len(raw):
+        return text[:max_chars] + f"\n… (truncated; total {size:,} bytes)"
+    return text
+
+
 def _stringify_tool_result_content(content: Any) -> str:
     if content is None:
         return ""
@@ -1799,9 +1885,16 @@ def _clean_generated_title(raw: str, limit: int = 36) -> str:
     return line if len(line) <= limit else line[: limit - 1] + "…"
 
 
-def _transcript(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _transcript(
+    messages: list[dict[str, Any]],
+    *,
+    message_timestamps: list[float] | None = None,
+    tool_timestamps: dict[str, dict[str, float]] | None = None,
+) -> list[dict[str, Any]]:
     """Group stored context messages into UI turns with chronological `steps`
     (thinking, intermediate notes, tool calls + outputs) and final `text`."""
+    mts = message_timestamps or []
+    tts = tool_timestamps or {}
     tool_results: dict[str, dict[str, Any]] = {}
     for m in messages:
         content = m.get("content")
@@ -1819,14 +1912,15 @@ def _transcript(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     active_assistant: dict[str, Any] | None = None
 
-    for m in messages:
+    for idx, m in enumerate(messages):
         role = m.get("role")
         content = m.get("content")
+        msg_ts = float(mts[idx]) if idx < len(mts) and mts[idx] else 0.0
 
         if role == "user":
             if isinstance(content, str):
                 active_assistant = None
-                out.append({"role": "user", "text": content, "tools": [], "steps": []})
+                out.append({"role": "user", "text": content, "tools": [], "steps": [], "ts": msg_ts})
                 continue
             text_parts: list[str] = []
             has_tool_result = False
@@ -1840,7 +1934,7 @@ def _transcript(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     text_parts.append(str(block.get("text")))
             if text_parts:
                 active_assistant = None
-                out.append({"role": "user", "text": "".join(text_parts), "tools": [], "steps": []})
+                out.append({"role": "user", "text": "".join(text_parts), "tools": [], "steps": [], "ts": msg_ts})
             elif not has_tool_result:
                 active_assistant = None
             continue
@@ -1848,7 +1942,7 @@ def _transcript(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if role == "assistant":
             if isinstance(content, str):
                 if active_assistant is None:
-                    active_assistant = {"role": "assistant", "text": content, "tools": [], "steps": []}
+                    active_assistant = {"role": "assistant", "text": content, "tools": [], "steps": [], "ts": msg_ts}
                     out.append(active_assistant)
                 else:
                     if active_assistant["text"].strip():
@@ -1875,19 +1969,22 @@ def _transcript(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     tid = str(block.get("id") or "")
                     name = str(block.get("name") or "?")
                     res = tool_results.get(tid) or {}
+                    tinfo = tts.get(tid) if isinstance(tts.get(tid), dict) else {}
                     tool_calls.append({
                         "type": "tool",
                         "name": name,
                         "input": block.get("input") if isinstance(block.get("input"), dict) else {},
                         "output": res.get("output", ""),
                         "is_error": bool(res.get("is_error", False)),
+                        "started_at": float(tinfo.get("started_at") or 0.0),
+                        "duration_ms": tinfo.get("duration_ms"),
                     })
 
             if not (think_parts or text_parts or tool_calls):
                 continue
 
             if active_assistant is None:
-                active_assistant = {"role": "assistant", "text": "", "tools": [], "steps": []}
+                active_assistant = {"role": "assistant", "text": "", "tools": [], "steps": [], "ts": msg_ts}
                 out.append(active_assistant)
             elif active_assistant["text"].strip():
                 active_assistant["steps"].append({"type": "note", "text": active_assistant["text"]})
@@ -1910,7 +2007,7 @@ def _transcript(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         # Any other role: preserve text safely
         active_assistant = None
         if isinstance(content, str):
-            out.append({"role": role or "assistant", "text": content, "tools": [], "steps": []})
+            out.append({"role": role or "assistant", "text": content, "tools": [], "steps": [], "ts": msg_ts})
 
     return out
 
