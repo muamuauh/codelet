@@ -45,8 +45,13 @@ class Config:
     stream: bool = True
 
     # Context
-    max_context_messages: int = 100             # L3 hard ceiling
+    max_context_messages: int = 400             # L3 hard ceiling (1 tool step = 2 msgs)
     max_output_chars: int = 16_000              # L0: longer tool outputs spill to a temp file
+
+    # SubAgent (`task` tool)
+    subagent_max_turns: int = 20                # max tool-loop steps per subagent
+    subagent_max_depth: int = 2                 # max nested subagent recursion depth
+    subagent_max_summary_chars: int = 8_000     # max characters returned by a subagent
 
     # Compaction (P4; layers documented in context.py). Per profile, see
     # cli._build_config: `context_window` and `compact_model` follow the model.

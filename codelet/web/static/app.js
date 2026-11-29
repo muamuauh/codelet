@@ -137,8 +137,13 @@ const I18N = {
     "st.gen.ctx_win": "默认上下文窗口 (context_window)",
     "st.gen.compact_ratio": "自动压缩阈值比例 (0.30 ~ 0.95)",
     "st.gen.keep_recent": "压缩保留最近消息数 (compact_keep_recent)",
+    "st.gen.max_ctx_msgs": "上下文消息条数上限 (max_context_messages)",
     "st.gen.cache_ttl": "模型目录缓存时间（秒）",
     "st.gen.auto_refresh": "启动及缓存过期后自动从接口拉取模型列表 (models_auto_refresh)",
+    "st.gen.subagent_sec": "子代理 (SubAgent) 运行参数",
+    "st.gen.sub_turns": "子代理最大工具步数 (subagent_max_turns)",
+    "st.gen.sub_depth": "子代理最大嵌套深度 (subagent_max_depth)",
+    "st.gen.sub_summary": "子代理返回摘要上限字符数 (subagent_max_summary_chars)",
     "st.gen.app_sec": "应用与服务",
     "st.gen.quit_app": "停止服务 / 退出应用",
     "st.gen.save": "保存通用设置",
@@ -276,8 +281,13 @@ const I18N = {
     "st.gen.ctx_win": "Default context window (context_window)",
     "st.gen.compact_ratio": "Auto-compact threshold (0.30 ~ 0.95)",
     "st.gen.keep_recent": "Keep recent messages on compact (compact_keep_recent)",
+    "st.gen.max_ctx_msgs": "Max context messages ceiling (max_context_messages)",
     "st.gen.cache_ttl": "Model catalog cache TTL (seconds)",
     "st.gen.auto_refresh": "Auto-refresh model list on startup and cache expiry (models_auto_refresh)",
+    "st.gen.subagent_sec": "SubAgent Parameters",
+    "st.gen.sub_turns": "SubAgent max tool steps (subagent_max_turns)",
+    "st.gen.sub_depth": "SubAgent max nesting depth (subagent_max_depth)",
+    "st.gen.sub_summary": "SubAgent summary char limit (subagent_max_summary_chars)",
     "st.gen.app_sec": "Application & Service",
     "st.gen.quit_app": "Stop Server / Quit App",
     "st.gen.save": "Save General Settings",
@@ -942,6 +952,8 @@ function render(ev) {
       return;
     }
     case "permission_request": return showDiff(ev);
+    case "user_question": return showUserQuestion(ev);
+    case "user_question_resolved": return onUserQuestionResolved(ev);
     case "telemetry": return onTelemetry(ev);
     case "turn_cancelled":
     case "turn_done": {
@@ -3324,11 +3336,15 @@ function populateGeneralSettings(gen) {
   }
   if ($("st-gen-lang")) $("st-gen-lang").value = currentLang;
   if ($("st-gen-close") && g.close_behavior) $("st-gen-close").value = g.close_behavior;
-  if ($("st-gen-max-turns")) $("st-gen-max-turns").value = g.max_turns ?? 30;
+  if ($("st-gen-max-turns")) $("st-gen-max-turns").value = g.max_turns ?? 60;
   if ($("st-gen-max-tokens")) $("st-gen-max-tokens").value = g.max_tokens ?? 8192;
   if ($("st-gen-ctx-win")) $("st-gen-ctx-win").value = g.context_window ?? 200000;
   if ($("st-gen-compact-ratio")) $("st-gen-compact-ratio").value = g.compact_threshold_ratio ?? 0.75;
-  if ($("st-gen-keep-recent")) $("st-gen-keep-recent").value = g.compact_keep_recent ?? 6;
+  if ($("st-gen-keep-recent")) $("st-gen-keep-recent").value = g.compact_keep_recent ?? 4;
+  if ($("st-gen-max-ctx-msgs")) $("st-gen-max-ctx-msgs").value = g.max_context_messages ?? 400;
+  if ($("st-gen-sub-turns")) $("st-gen-sub-turns").value = g.subagent_max_turns ?? 20;
+  if ($("st-gen-sub-depth")) $("st-gen-sub-depth").value = g.subagent_max_depth ?? 2;
+  if ($("st-gen-sub-summary")) $("st-gen-sub-summary").value = g.subagent_max_summary_chars ?? 8000;
   if ($("st-gen-cache-ttl")) $("st-gen-cache-ttl").value = g.models_cache_ttl ?? 86400;
   if ($("st-gen-auto-refresh")) $("st-gen-auto-refresh").checked = g.models_auto_refresh !== false;
   setGeneralFeedback("");
@@ -3908,6 +3924,10 @@ $("st-gen-save")?.addEventListener("click", async () => {
       context_window: Number($("st-gen-ctx-win").value),
       compact_threshold_ratio: Number($("st-gen-compact-ratio").value),
       compact_keep_recent: Number($("st-gen-keep-recent").value),
+      max_context_messages: Number($("st-gen-max-ctx-msgs").value),
+      subagent_max_turns: Number($("st-gen-sub-turns").value),
+      subagent_max_depth: Number($("st-gen-sub-depth").value),
+      subagent_max_summary_chars: Number($("st-gen-sub-summary").value),
       models_cache_ttl: Number($("st-gen-cache-ttl").value),
       models_auto_refresh: Boolean($("st-gen-auto-refresh").checked),
     };
@@ -4879,6 +4899,216 @@ document.addEventListener("mousedown", (e) => {
     hidePlanOverlays();
   }
 });
+
+// ---------- Interactive Clarifying Questions (Claude Code-style Plan mode) ----------
+const activeQuestionCards = new Map();
+
+function showUserQuestion(ev) {
+  const reqId = String(ev.id || "");
+  const questions = Array.isArray(ev.questions) ? ev.questions : [];
+  if (!reqId || !questions.length) return;
+  if (activeQuestionCards.has(reqId)) return;
+
+  const a = ensureAssistant();
+  clearThinking(a);
+  const isEn = currentLang === "en";
+  const states = questions.map(() => ({ selected: new Set(), custom: "" }));
+  let activeIdx = 0;
+  let submitted = false;
+
+  const card = el("div", "uq-card");
+  card.dataset.qid = reqId;
+  a.body.insertBefore(card, a.bubble);
+
+  function isAnswered(i) {
+    return states[i].selected.size > 0 || Boolean(states[i].custom.trim());
+  }
+
+  function renderResolved(skipped, answersObj) {
+    submitted = true;
+    card.classList.add("resolved");
+    card.innerHTML = "";
+    const head = el("div", "uq-res-head");
+    const badge = el("span", "uq-badge done");
+    badge.innerHTML = SVG_CHECK + `<span>${skipped ? (isEn ? "Skipped (using defaults)" : "已跳过，按推荐继续") : (isEn ? "Choices confirmed" : "已确认方案偏好")}</span>`;
+    head.appendChild(badge);
+    card.appendChild(head);
+
+    if (!skipped && answersObj && typeof answersObj === "object") {
+      const list = el("div", "uq-res-list");
+      questions.forEach((q) => {
+        const ans = answersObj[q.id] || {};
+        const parts = [];
+        if (Array.isArray(ans.selected)) parts.push(...ans.selected);
+        if (ans.custom && String(ans.custom).trim()) parts.push(String(ans.custom).trim());
+        const row = el("div", "uq-res-row");
+        row.appendChild(el("span", "uq-res-h", q.header || "Q"));
+        row.appendChild(el("span", "uq-res-v", parts.length ? parts.join(" · ") : (isEn ? "Default" : "按推荐默认")));
+        list.appendChild(row);
+      });
+      card.appendChild(list);
+    }
+  }
+
+  function submitAnswers(skipped) {
+    if (submitted) return;
+    const answers = {};
+    if (!skipped) {
+      questions.forEach((q, idx) => {
+        const st = states[idx];
+        answers[q.id] = {
+          selected: [...st.selected],
+          custom: st.custom.trim(),
+        };
+      });
+    }
+    renderResolved(skipped, answers);
+    activeQuestionCards.delete(reqId);
+    send({ type: "answer_question", id: reqId, skipped: Boolean(skipped), answers });
+    if (atBottom()) scroll();
+  }
+
+  function renderBody() {
+    if (submitted) return;
+    card.innerHTML = "";
+    const q = questions[activeIdx];
+    const st = states[activeIdx];
+    const answeredCount = questions.filter((_, i) => isAnswered(i)).length;
+
+    const head = el("div", "uq-head");
+    head.appendChild(el("span", "uq-badge", isEn ? "Clarify before planning" : "生成计划前请确认"));
+    head.appendChild(el(
+      "span",
+      "uq-progress mono",
+      isEn ? `${answeredCount}/${questions.length} answered` : `已选 ${answeredCount}/${questions.length}`
+    ));
+    card.appendChild(head);
+
+    if (questions.length > 1) {
+      const tabs = el("div", "uq-tabs");
+      questions.forEach((item, i) => {
+        const tb = el("button", "uq-tab" + (i === activeIdx ? " active" : "") + (isAnswered(i) ? " done" : ""));
+        tb.type = "button";
+        tb.appendChild(el("span", "uq-tab-dot", isAnswered(i) ? "✓" : String(i + 1)));
+        tb.appendChild(el("span", null, item.header || `Q${i + 1}`));
+        tb.onclick = () => { activeIdx = i; renderBody(); };
+        tabs.appendChild(tb);
+      });
+      card.appendChild(tabs);
+    }
+
+    const qWrap = el("div", "uq-qwrap");
+    const qMeta = el("div", "uq-qmeta");
+    if (questions.length === 1 && q.header) qMeta.appendChild(el("span", "uq-chip", q.header));
+    if (q.multiSelect) qMeta.appendChild(el("span", "uq-multi-hint", isEn ? "Multi-select" : "可多选"));
+    if (qMeta.childNodes.length) qWrap.appendChild(qMeta);
+    qWrap.appendChild(el("div", "uq-question", q.question || ""));
+    card.appendChild(qWrap);
+
+    const optsBox = el("div", "uq-opts");
+    (q.options || []).forEach((opt, oi) => {
+      const isSel = st.selected.has(opt.label);
+      const btn = el("button", "uq-opt" + (isSel ? " selected" : ""));
+      btn.type = "button";
+
+      const ind = el("span", "uq-ind" + (q.multiSelect ? " multi" : ""), isSel ? (q.multiSelect ? "✓" : "●") : "");
+      const body = el("div", "uq-opt-body");
+      const top = el("div", "uq-opt-top");
+      top.appendChild(el("span", "uq-opt-idx mono", String(oi + 1)));
+      top.appendChild(el("span", "uq-opt-lbl", opt.label));
+      if (opt.recommended) top.appendChild(el("span", "uq-rec", isEn ? "Recommended" : "推荐"));
+      body.appendChild(top);
+      if (opt.description) body.appendChild(el("div", "uq-opt-desc", opt.description));
+
+      btn.appendChild(ind);
+      btn.appendChild(body);
+      btn.onclick = () => {
+        if (q.multiSelect) {
+          if (st.selected.has(opt.label)) st.selected.delete(opt.label);
+          else st.selected.add(opt.label);
+        } else {
+          st.selected = new Set([opt.label]);
+        }
+        renderBody();
+      };
+      optsBox.appendChild(btn);
+    });
+    card.appendChild(optsBox);
+
+    const otherRow = el("div", "uq-other");
+    const inp = document.createElement("input");
+    inp.type = "text";
+    inp.className = "uq-other-input";
+    inp.placeholder = isEn ? "Other / custom note (optional)…" : "其他想法或补充说明（可选）…";
+    inp.value = st.custom;
+    inp.addEventListener("input", () => {
+      st.custom = inp.value;
+      const doneNow = questions.filter((_, i) => isAnswered(i)).length;
+      const prog = card.querySelector(".uq-progress");
+      if (prog) prog.textContent = isEn ? `${doneNow}/${questions.length} answered` : `已选 ${doneNow}/${questions.length}`;
+      const tabEls = card.querySelectorAll(".uq-tab");
+      if (tabEls[activeIdx]) {
+        const ok = isAnswered(activeIdx);
+        tabEls[activeIdx].classList.toggle("done", ok);
+        const dot = tabEls[activeIdx].querySelector(".uq-tab-dot");
+        if (dot) dot.textContent = ok ? "✓" : String(activeIdx + 1);
+      }
+    });
+    inp.addEventListener("keydown", (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        if (activeIdx < questions.length - 1) { activeIdx += 1; renderBody(); }
+        else submitAnswers(false);
+      }
+    });
+    otherRow.appendChild(inp);
+    card.appendChild(otherRow);
+
+    const foot = el("div", "uq-foot");
+    const skipBtn = el("button", "plan-btn ghost", isEn ? "Skip (use defaults)" : "跳过，按推荐继续");
+    skipBtn.type = "button";
+    skipBtn.onclick = () => submitAnswers(true);
+
+    const rightActs = el("div", "uq-foot-right");
+    if (questions.length > 1 && activeIdx > 0) {
+      const prevBtn = el("button", "plan-btn", isEn ? "Back" : "上一题");
+      prevBtn.type = "button";
+      prevBtn.onclick = () => { activeIdx -= 1; renderBody(); };
+      rightActs.appendChild(prevBtn);
+    }
+    if (questions.length > 1 && activeIdx < questions.length - 1) {
+      const nextBtn = el("button", "plan-btn primary", isEn ? "Next →" : "下一题 →");
+      nextBtn.type = "button";
+      nextBtn.onclick = () => { activeIdx += 1; renderBody(); };
+      rightActs.appendChild(nextBtn);
+    } else {
+      const subBtn = el("button", "plan-btn primary", isEn ? "Submit & Generate Plan" : "确认选择并生成计划");
+      subBtn.type = "button";
+      subBtn.onclick = () => submitAnswers(false);
+      rightActs.appendChild(subBtn);
+    }
+
+    foot.appendChild(skipBtn);
+    foot.appendChild(rightActs);
+    card.appendChild(foot);
+  }
+
+  activeQuestionCards.set(reqId, {
+    card,
+    resolveUI: () => { if (!submitted) renderResolved(true, {}); },
+  });
+  renderBody();
+  scroll(true);
+}
+
+function onUserQuestionResolved(ev) {
+  const entry = activeQuestionCards.get(String(ev.id || ""));
+  if (entry) {
+    entry.resolveUI();
+    activeQuestionCards.delete(String(ev.id || ""));
+  }
+}
 
 // ---------- bootstrap ----------
 try {

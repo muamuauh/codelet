@@ -31,9 +31,9 @@ if TYPE_CHECKING:  # avoid circular at runtime
     from ..agent_loop import AgentLoop
 
 
-MAX_SUBAGENT_DEPTH = 2          # parent (depth=0) -> subagent (1) -> sub-subagent (2). Beyond this, Task refuses.
-PER_SUBAGENT_TURN_CAP = 8       # plan: each subagent capped at 8 turns
-MAX_SUMMARY_CHARS = 4_000       # ~4 KB summary back to parent
+MAX_SUBAGENT_DEPTH = 2          # default cap: parent (0) -> subagent (1) -> sub-subagent (2).
+PER_SUBAGENT_TURN_CAP = 20      # default max turns per subagent (configurable via Config.subagent_max_turns)
+MAX_SUMMARY_CHARS = 8_000       # default summary char cap back to parent (configurable via Config.subagent_max_summary_chars)
 
 
 @dataclass(frozen=True)
@@ -96,6 +96,7 @@ def _build_subagent_prompt(
     agent_type: str,
     registry: ToolRegistry,
     skill_index: SkillIndex | None,
+    max_depth: int = MAX_SUBAGENT_DEPTH,
 ) -> str:
     tool_list = "\n".join(
         f"- **{t.name}**: {t.description}" for t in registry.all_tools()
@@ -113,7 +114,7 @@ def _build_subagent_prompt(
     return SUBAGENT_PROMPT_TEMPLATE.format(
         agent_type=agent_type,
         tool_list=tool_list,
-        max_depth=MAX_SUBAGENT_DEPTH,
+        max_depth=max_depth,
         skill_section=skill_section,
     ).strip()
 
@@ -156,28 +157,36 @@ class SubAgentSession:
         return self._parent_depth
 
     @property
+    def max_depth(self) -> int:
+        raw = getattr(self._parent_config, "subagent_max_depth", MAX_SUBAGENT_DEPTH)
+        return max(0, int(raw if raw is not None else MAX_SUBAGENT_DEPTH))
+
+    @property
     def at_depth_cap(self) -> bool:
-        return self._parent_depth + 1 > MAX_SUBAGENT_DEPTH
+        return self._parent_depth + 1 > self.max_depth
 
     async def run(self, spec: SubAgentSpec) -> SubAgentResult:
         if self.at_depth_cap:
             return SubAgentResult(
                 summary=(
                     f"SubAgent rejected: depth cap reached "
-                    f"(parent depth={self._parent_depth}, max={MAX_SUBAGENT_DEPTH})."
+                    f"(parent depth={self._parent_depth}, max={self.max_depth})."
                 ),
                 turns=0,
                 depth_capped=True,
             )
 
         # Imported here to avoid the agent_loop -> subagent -> agent_loop cycle.
+        import asyncio
         from ..agent_loop import AgentLoop
 
         # Hand the child a copy so unregister/replace inside the child can't
         # mutate the parent's registry.
         registry = _shallow_copy_registry(self._parent_registry)
 
-        max_turns = spec.max_turns or min(PER_SUBAGENT_TURN_CAP, self._parent_config.max_turns)
+        cfg_turns = getattr(self._parent_config, "subagent_max_turns", PER_SUBAGENT_TURN_CAP)
+        default_turns = max(1, int(cfg_turns if cfg_turns is not None else PER_SUBAGENT_TURN_CAP))
+        max_turns = max(1, int(spec.max_turns)) if spec.max_turns else default_turns
         child_config = replace(self._parent_config, max_turns=max_turns)
 
         # AgentLoop applies `allowed_tools` itself (strip + rebind). We pass it
@@ -210,13 +219,46 @@ class SubAgentSession:
             agent_type=spec.agent_type,
             registry=child.registry,
             skill_index=self._skill_index,
+            max_depth=self.max_depth,
         ))
 
         summary_text = await child.run_async(spec.prompt)
 
+        # If the subagent exhausted its turn cap without emitting a final answer,
+        # run one tool-less synthesis pass so the parent still receives findings
+        # instead of an empty "(max turns reached)" placeholder.
+        if (
+            getattr(child, "last_max_turns_hit", False)
+            and (not summary_text.strip() or summary_text.strip() == "(max turns reached without a final response)")
+        ):
+            try:
+                synth_msgs = list(child.context.get_api_messages()) + [{
+                    "role": "user",
+                    "content": (
+                        "You reached the step limit. Do NOT call any tools. "
+                        "Provide a concise final summary of everything you found so far "
+                        "and note anything still incomplete."
+                    ),
+                }]
+                resp = await asyncio.to_thread(
+                    self._client.chat,
+                    messages=synth_msgs,
+                    system=child.context.system_prompt,
+                    tools=[],
+                    model=child_config.model,
+                    max_tokens=min(child_config.max_tokens, 2048),
+                )
+                synth_text = "\n".join(resp.text_blocks).strip()
+                if synth_text:
+                    summary_text = synth_text + f"\n\n[note: reached subagent max_turns={max_turns}; synthesized from partial progress]"
+            except Exception:
+                pass
+
+        cfg_summary_cap = getattr(self._parent_config, "subagent_max_summary_chars", MAX_SUMMARY_CHARS)
+        summary_cap = max(500, int(cfg_summary_cap if cfg_summary_cap is not None else MAX_SUMMARY_CHARS))
         truncated = False
-        if len(summary_text) > MAX_SUMMARY_CHARS:
-            summary_text = summary_text[:MAX_SUMMARY_CHARS] + "\n... (summary truncated)"
+        if len(summary_text) > summary_cap:
+            summary_text = summary_text[:summary_cap] + "\n... (summary truncated)"
             truncated = True
 
         # Approximate turns as count of assistant messages in child context.

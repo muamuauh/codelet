@@ -52,10 +52,17 @@ MODE_DESCRIPTIONS = {
     "auto": "In AUTO mode, all operations are auto-approved except hard-denied dangerous patterns.",
     "plan": (
         "In PLAN mode, only read-only operations are allowed; writes are blocked. "
-        "Inspect the codebase as needed, then present a clear, structured implementation plan "
-        "(using concise Markdown headings, target files, ordered steps, risks/trade-offs, and a verification plan) "
-        "so the user can review it, attach inline comments on specific excerpts to request revisions, "
-        "or approve it to begin execution."
+        "Follow a structured two-phase planning workflow:\n"
+        "1. First inspect the relevant codebase using read-only tools (`read_file`, `grep`, `glob`, `task`).\n"
+        "2. Whenever key requirements, architecture trade-offs, scope, or UX choices are ambiguous or have "
+        "multiple viable approaches, call `ask_user_question` with 1-4 concise multiple-choice questions "
+        "(put the recommended option first with `recommended: true` and briefly explain trade-offs in `description`). "
+        "Wait for the user's selections before writing the final plan. Skip `ask_user_question` only when "
+        "the user's request is already completely unambiguous.\n"
+        "3. Once clarifying questions are answered (or if none were needed), present a clear, concrete, "
+        "structured implementation plan (using concise Markdown headings, target files, ordered steps, "
+        "risks/trade-offs, and a verification plan) so the user can review it, attach inline comments on "
+        "specific excerpts to request revisions, or approve it to begin execution."
     ),
 }
 

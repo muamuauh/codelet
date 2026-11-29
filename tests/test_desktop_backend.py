@@ -1468,6 +1468,172 @@ def test_todo_reminder_injection_and_ws_set_todos(tmp_path, monkeypatch):
         assert snap2["todos"] == []
 
 
+def test_general_settings_subagent_and_context_message_ceiling(tmp_path, monkeypatch):
+    import json
+    from codelet.config import Config
+    from codelet.context import ConversationContext
+
+    # Default ceiling raised to 400 so 75 small tool messages no longer trigger premature L2 compaction.
+    assert Config().max_context_messages == 400
+    ctx = ConversationContext(Config(context_window=1_000_000, compact_threshold_ratio=0.75))
+    ctx.add_user_message("seed")
+    for i in range(40):  # 81 messages (previously tripped 100 * 0.75 = 75!)
+        ctx.add_assistant_message([{"type": "tool_use", "id": f"t{i}", "name": "glob", "input": {"pattern": "*"}}])
+        ctx.add_tool_results([{"type": "tool_result", "tool_use_id": f"t{i}", "content": "ok"}])
+    assert ctx.should_compact() is False
+
+    fake_settings = tmp_path / "settings.json"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("codelet.web.server._user_settings_file", lambda: fake_settings)
+    monkeypatch.setattr("codelet.web.server._workspace_states_file", lambda: tmp_path / "workspace_states.json")
+
+    app = create_app(auto_refresh=False)
+    client = TestClient(app)
+
+    html = client.get("/").text
+    assert 'id="st-gen-max-ctx-msgs"' in html
+    assert 'id="st-gen-sub-turns"' in html
+    assert 'id="st-gen-sub-depth"' in html
+    assert 'id="st-gen-sub-summary"' in html
+
+    r = client.post(
+        "/api/settings/general",
+        json={
+            "max_context_messages": 600,
+            "subagent_max_turns": 25,
+            "subagent_max_depth": 3,
+            "subagent_max_summary_chars": 12000,
+        },
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True
+    assert body["general"]["max_context_messages"] == 600
+    assert body["general"]["subagent_max_turns"] == 25
+    assert body["general"]["subagent_max_depth"] == 3
+    assert body["general"]["subagent_max_summary_chars"] == 12000
+
+    saved = json.loads(fake_settings.read_text(encoding="utf-8"))
+    assert saved["max_context_messages"] == 600
+    assert saved["subagent_max_turns"] == 25
+    assert saved["subagent_max_depth"] == 3
+    assert saved["subagent_max_summary_chars"] == 12000
+
+
+def test_plan_mode_ask_user_question_roundtrip(tmp_path, monkeypatch):
+    from codelet.llm.base import LLMClient, LLMResponse, ToolCall
+    from codelet.system_prompt import MODE_DESCRIPTIONS
+
+    assert "ask_user_question" in MODE_DESCRIPTIONS["plan"]
+
+    seen_calls: list[list[dict]] = []
+
+    class _PlanQuestionClient(LLMClient):
+        def __init__(self):
+            self.step = 0
+
+        def chat(self, *, messages, on_text=None, **kw):
+            seen_calls.append(messages)
+            self.step += 1
+            if self.step == 1:
+                call = ToolCall(
+                    id="ask_1",
+                    name="ask_user_question",
+                    input={
+                        "questions": [
+                            {
+                                "header": "Storage",
+                                "question": "Where should preferences be persisted?",
+                                "options": [
+                                    {"label": "SQLite", "description": "Local structured DB", "recommended": True},
+                                    {"label": "JSON file", "description": "Simple human-readable file"},
+                                ],
+                            },
+                            {
+                                "header": "Scope",
+                                "question": "Which platforms should be included?",
+                                "multiSelect": True,
+                                "options": [
+                                    {"label": "Web", "description": "Browser workbench"},
+                                    {"label": "CLI", "description": "Terminal REPL"},
+                                ],
+                            },
+                        ],
+                    },
+                )
+                return LLMResponse(
+                    tool_calls=[call],
+                    raw_content=[{"type": "tool_use", "id": call.id, "name": call.name, "input": call.input}],
+                    stop_reason="tool_use",
+                )
+            plan_md = "## Final Plan\n\nUsing JSON file for Web + CLI."
+            if on_text:
+                on_text(plan_md)
+            return LLMResponse(
+                text_blocks=[plan_md],
+                raw_content=[{"type": "text", "text": plan_md}],
+                stop_reason="end_turn",
+            )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("codelet.agent_loop.build_client", lambda cfg: _PlanQuestionClient())
+    monkeypatch.setattr("codelet.persistence.session.SESSION_DIR", tmp_path / "sessions")
+    monkeypatch.setattr("codelet.web.server._workspace_states_file", lambda: tmp_path / "ws_states.json")
+    monkeypatch.setattr("codelet.web.server._user_settings_file", lambda: tmp_path / "settings.json")
+
+    app = create_app(auto_refresh=False)
+    client = TestClient(app)
+
+    with client.websocket_connect("/ws") as ws:
+        for _ in range(8):
+            ws.receive_json()
+        ws.send_json({"type": "set_mode", "mode": "plan"})
+        assert ws.receive_json()["mode"] == "plan"
+        assert ws.receive_json()["type"] == "cockpit"
+
+        ws.send_json({"type": "prompt", "text": "Plan a settings sync feature"})
+        q_frame = None
+        for _ in range(20):
+            f = ws.receive_json()
+            if f["type"] == "user_question":
+                q_frame = f
+                break
+        assert q_frame is not None
+        assert len(q_frame["questions"]) == 2
+        assert q_frame["questions"][0]["header"] == "Storage"
+
+        ws.send_json({
+            "type": "answer_question",
+            "id": q_frame["id"],
+            "skipped": False,
+            "answers": {
+                "q0": {"selected": ["JSON file"], "custom": "Keep atomic writes"},
+                "q1": {"selected": ["Web", "CLI"], "custom": ""},
+            },
+        })
+
+        saw_resolved = False
+        done_frame = None
+        for _ in range(30):
+            f = ws.receive_json()
+            if f["type"] == "user_question_resolved" and f["id"] == q_frame["id"]:
+                saw_resolved = True
+            if f["type"] == "turn_done":
+                done_frame = f
+                break
+        assert saw_resolved
+        assert done_frame is not None
+        assert done_frame.get("mode") == "plan"
+
+    assert len(seen_calls) == 2
+    tool_res_msg = seen_calls[1][-1]
+    res_text = tool_res_msg["content"][0]["content"]
+    assert "JSON file" in res_text
+    assert "Keep atomic writes" in res_text
+    assert "Web" in res_text and "CLI" in res_text
+
+
+
 
 
 

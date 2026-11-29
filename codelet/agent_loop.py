@@ -142,6 +142,7 @@ class AgentLoop:
         hook_runner: HookRunner | None = None,
         telemetry: Telemetry | None = None,
         confirm_callback: "ConfirmCallback | None" = None,
+        ask_user_callback: "Callable[[list[dict[str, Any]]], Any] | None" = None,
         trajectory: Trajectory | None = None,
         _is_subagent: bool = False,
     ) -> None:
@@ -191,6 +192,10 @@ class AgentLoop:
         self._confirm_callback: Callable[[str, str], bool] | None = (
             confirm_callback if confirm_callback is not None
             else (None if _is_subagent else self._default_confirm)
+        )
+        self._ask_user_callback: Callable[[list[dict[str, Any]]], Any] | None = (
+            ask_user_callback if ask_user_callback is not None
+            else (None if _is_subagent else self._default_ask_user)
         )
 
         # Honor an explicit `allowed_tools` whitelist by stripping anything
@@ -389,7 +394,9 @@ class AgentLoop:
         maybe("todo_write", lambda: TodoWriteTool(self.todo_store))
         if self.context.depth == 0:
             from .tools.install_skill import InstallSkillTool
+            from .tools.ask_user import AskUserQuestionTool
             maybe("install_skill", InstallSkillTool)
+            maybe("ask_user_question", lambda: AskUserQuestionTool(self))
 
     def _apply_plugins(self) -> None:
         """Discover + apply plugins to this loop. Failures are non-fatal."""
@@ -1215,6 +1222,44 @@ class AgentLoop:
             "content": message,
             "is_error": True,
         }
+
+    async def ask_user_questions(self, questions: list[dict[str, Any]]) -> dict[str, Any]:
+        """Prompt the user with structured clarifying questions (used by `ask_user_question`)."""
+        if self._ask_user_callback is None:
+            return {"skipped": True, "answers": {}}
+        res = self._ask_user_callback(questions)
+        if inspect.isawaitable(res):
+            res = await res
+        return res if isinstance(res, dict) else {"skipped": True, "answers": {}}
+
+    def _default_ask_user(self, questions: list[dict[str, Any]]) -> dict[str, Any]:
+        """Interactive terminal fallback for `ask_user_question` in CLI REPL mode."""
+        answers: dict[str, Any] = {}
+        for q in questions:
+            self.console.print(f"\n[bold cyan][{q.get('header', 'Question')}][/bold cyan] [bold]{q.get('question', '')}[/bold]")
+            opts = q.get("options") or []
+            for idx, opt in enumerate(opts, 1):
+                rec = " [green](Recommended)[/green]" if opt.get("recommended") else ""
+                desc = f" — [dim]{opt['description']}[/dim]" if opt.get("description") else ""
+                self.console.print(f"  {idx}. {opt['label']}{rec}{desc}")
+            hint = "number(s) comma-separated, custom text, or Enter for #1" if q.get("multiSelect") else "number, custom text, or Enter for #1"
+            try:
+                raw = self.console.input(f"[bold]Choice[/bold] ({hint}): ").strip()
+            except (EOFError, KeyboardInterrupt):
+                return {"skipped": True, "answers": {}}
+            if not raw:
+                answers[q["id"]] = {"selected": [opts[0]["label"]] if opts else [], "custom": ""}
+                continue
+            selected: list[str] = []
+            custom_parts: list[str] = []
+            tokens = [p.strip() for p in raw.split(",")] if q.get("multiSelect") else [raw]
+            for tok in tokens:
+                if tok.isdigit() and 1 <= int(tok) <= len(opts):
+                    selected.append(opts[int(tok) - 1]["label"])
+                elif tok:
+                    custom_parts.append(tok)
+            answers[q["id"]] = {"selected": selected, "custom": ", ".join(custom_parts)}
+        return {"skipped": False, "answers": answers}
 
     def _default_confirm(self, tool_name: str, diff: str) -> bool:
         """Render a colored diff via Rich and prompt for y/n.

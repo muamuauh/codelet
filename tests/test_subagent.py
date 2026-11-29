@@ -279,3 +279,49 @@ async def test_subagent_allowed_tools_filters_registry():
     tool_schemas = sub_calls[0].get("tools") or []
     names = {s["name"] for s in tool_schemas}
     assert names == {"marker"}, f"expected only ['marker'], got {names}"
+
+
+@pytest.mark.asyncio
+async def test_subagent_respects_config_limits_and_synthesizes_on_max_turns():
+    from codelet.subagent.runner import SubAgentSession, SubAgentSpec
+
+    # 1. Custom subagent_max_depth=1 rejects spawning at parent_depth=1
+    client_cap = ScriptedClient({})
+    cfg_cap = Config(permission_mode=PermissionMode.AUTO, subagent_max_depth=1)
+    sess_cap = SubAgentSession(
+        parent_config=cfg_cap,
+        parent_registry=ToolRegistry(),
+        client=client_cap,
+        parent_depth=1,
+    )
+    res_cap = await sess_cap.run(SubAgentSpec(description="deep", prompt="blocked"))
+    assert res_cap.depth_capped is True
+    assert client_cap.history == []
+
+    # 2. SubAgent hits subagent_max_turns=2 while calling tools -> synthesis pass returns findings
+    sub_responses = [
+        _tool(ToolCall(id="m1", name="marker", input={"tag": "one"})),
+        _tool(ToolCall(id="m2", name="marker", input={"tag": "two"})),
+        _text("Synthesized partial findings: saw one and two"),
+    ]
+    client = ScriptedClient({"You are a SubAgent": sub_responses})
+    reg = ToolRegistry()
+    reg.register(MarkerTool())
+    cfg = Config(
+        permission_mode=PermissionMode.AUTO,
+        max_turns=60,
+        subagent_max_turns=2,
+        subagent_max_summary_chars=600,
+    )
+    sess = SubAgentSession(
+        parent_config=cfg,
+        parent_registry=reg,
+        client=client,
+        parent_depth=0,
+    )
+    res = await sess.run(SubAgentSpec(description="probe", prompt="gather markers"))
+    assert "Synthesized partial findings" in res.summary
+    assert "max_turns=2" in res.summary
+    # Final synthesis call must be tool-less
+    assert client.history[-1]["tools"] == []
+

@@ -501,6 +501,7 @@ class Connection:
         self.outbound: "asyncio.Queue[dict[str, Any]]" = asyncio.Queue()
         self.sink = WebSocketSink(self.outbound)
         self.pending: dict[str, asyncio.Future[bool]] = {}
+        self.pending_questions: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self.busy = False
         self._active_turn_task: asyncio.Task[Any] | None = None
         self._bg_sessions: dict[str, _BgSession] = {}
@@ -606,11 +607,13 @@ class Connection:
         self.mode = config.permission_mode.value
         self.effort = config.reasoning_effort
         quiet = Console(file=open(os.devnull, "w"))  # sink handles all output
+        bound_sink = self.sink
         self.agent = AgentLoop(
             config=config,
             console=quiet,
-            sink=self.sink,
+            sink=bound_sink,
             confirm_callback=self._confirm,
+            ask_user_callback=lambda qs, _s=bound_sink: self._ask_user(qs, _s),
             skill_index=load_skills(),
         )
         for tname in ws_state.get("disabled_tools") or []:
@@ -682,6 +685,31 @@ class Connection:
         finally:
             self.pending.pop(req_id, None)
 
+    async def _ask_user(
+        self,
+        questions: list[dict[str, Any]],
+        sink: WebSocketSink | None = None,
+    ) -> dict[str, Any]:
+        """Async clarifying questions: show interactive option cards in the browser
+        and await the user's selections."""
+        req_id = uuid.uuid4().hex[:8]
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self.pending_questions[req_id] = fut
+        target_sink = sink or self.sink
+        target_sink._emit({
+            "type": "user_question",
+            "id": req_id,
+            "questions": questions,
+        })
+        try:
+            return await fut
+        finally:
+            self.pending_questions.pop(req_id, None)
+            target_sink._emit({
+                "type": "user_question_resolved",
+                "id": req_id,
+            })
+
     # ---- outbound pump ----
 
     async def sender(self) -> None:
@@ -721,6 +749,14 @@ class Connection:
             fut = self.pending.get(str(frame.get("id")))
             if fut is not None and not fut.done():
                 fut.set_result(kind == "approve")
+        elif kind == "answer_question":
+            fut = self.pending_questions.get(str(frame.get("id")))
+            if fut is not None and not fut.done():
+                raw_ans = frame.get("answers")
+                fut.set_result({
+                    "skipped": bool(frame.get("skipped", False)),
+                    "answers": raw_ans if isinstance(raw_ans, dict) else {},
+                })
         elif kind == "set_mode":
             self._set_mode(str(frame.get("mode", "")))
         elif kind == "set_effort":
@@ -1055,10 +1091,13 @@ class Connection:
                     self.send({"type": "notice", "message": f"后台对话「{label}」已完成", "level": "info"})
 
     def _cancel_turn(self) -> None:
-        """Stop an in-flight main turn and reject any pending approval prompt."""
+        """Stop an in-flight main turn and reject any pending approval/question prompt."""
         for fut in list(self.pending.values()):
             if not fut.done():
                 fut.set_result(False)
+        for fut in list(self.pending_questions.values()):
+            if not fut.done():
+                fut.set_result({"skipped": True, "answers": {}})
         if self._active_turn_task is not None and not self._active_turn_task.done():
             self._active_turn_task.cancel()
 
@@ -1676,6 +1715,20 @@ class Connection:
         if new_settings.get("compact_keep_recent") is not None:
             with contextlib.suppress(TypeError, ValueError):
                 cfg.compact_keep_recent = max(1, int(new_settings["compact_keep_recent"]))
+        if new_settings.get("max_context_messages") is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                cfg.max_context_messages = max(40, min(2000, int(new_settings["max_context_messages"])))
+        if new_settings.get("subagent_max_turns") is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                cfg.subagent_max_turns = max(1, min(100, int(new_settings["subagent_max_turns"])))
+        if new_settings.get("subagent_max_depth") is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                cfg.subagent_max_depth = max(0, min(5, int(new_settings["subagent_max_depth"])))
+        if new_settings.get("subagent_max_summary_chars") is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                cfg.subagent_max_summary_chars = max(500, min(32000, int(new_settings["subagent_max_summary_chars"])))
+        with contextlib.suppress(Exception):
+            self._refresh_system_prompt()
         self.send({"type": "cockpit", **self._cockpit_snapshot()})
 
     def apply_plugin_config(self, name: str, plugin_cfg: dict[str, Any]) -> bool:
@@ -2255,6 +2308,16 @@ def create_app(
                 else c.compact_threshold_ratio
             ),
             "compact_keep_recent": int(settings.get("compact_keep_recent") or c.compact_keep_recent),
+            "max_context_messages": int(settings.get("max_context_messages") or c.max_context_messages),
+            "subagent_max_turns": int(settings.get("subagent_max_turns") or c.subagent_max_turns),
+            "subagent_max_depth": int(
+                settings.get("subagent_max_depth")
+                if settings.get("subagent_max_depth") is not None
+                else c.subagent_max_depth
+            ),
+            "subagent_max_summary_chars": int(
+                settings.get("subagent_max_summary_chars") or c.subagent_max_summary_chars
+            ),
             "models_auto_refresh": bool(settings.get("models_auto_refresh", True)),
             "models_cache_ttl": int(resolve_ttl_seconds(settings)),
         }
@@ -2292,6 +2355,10 @@ def create_app(
             "max_tokens": (256, 131072),
             "context_window": (4096, 2_000_000),
             "compact_keep_recent": (1, 50),
+            "max_context_messages": (40, 2000),
+            "subagent_max_turns": (1, 100),
+            "subagent_max_depth": (0, 5),
+            "subagent_max_summary_chars": (500, 32000),
         }
         for k, (lo, hi) in int_bounds.items():
             if k in body and body[k] not in (None, ""):

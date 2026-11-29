@@ -37,13 +37,16 @@ class TaskTool(Tool):
 
     @property
     def description(self) -> str:
+        max_depth = int(getattr(self._parent.config, "subagent_max_depth", MAX_SUBAGENT_DEPTH))
+        max_turns = int(getattr(self._parent.config, "subagent_max_turns", 20))
         return (
             "Spawn a SubAgent to handle a focused task in an isolated context. "
             "Multiple Task calls in one turn run in parallel. The subagent "
-            "returns a single short summary string. Use this for: research "
+            "returns a single concise summary string. Use this for: research "
             "across many files, repetitive analysis you'd otherwise loop, or "
             "any subtask whose intermediate state would clutter the main "
-            f"context. Recursion is capped at depth {MAX_SUBAGENT_DEPTH}."
+            f"context. Defaults: up to {max_turns} tool steps per subagent, "
+            f"recursion capped at depth {max_depth}."
         )
 
     @property
@@ -68,6 +71,10 @@ class TaskTool(Tool):
                     "items": {"type": "string"},
                     "description": "Optional whitelist of tool names; defaults to all parent tools.",
                 },
+                "max_turns": {
+                    "type": "integer",
+                    "description": "Optional per-subagent step cap override (defaults to settings.subagent_max_turns).",
+                },
             },
             "required": ["description", "prompt"],
         }
@@ -83,6 +90,12 @@ class TaskTool(Tool):
         allowed_tools = (
             tuple(str(t) for t in allowed_tools_raw) if isinstance(allowed_tools_raw, list) else None
         )
+        max_turns_override: int | None = None
+        if params.get("max_turns") is not None:
+            try:
+                max_turns_override = max(1, min(100, int(params["max_turns"])))
+            except (TypeError, ValueError):
+                max_turns_override = None
 
         session = SubAgentSession(
             parent_config=self._parent.config,
@@ -100,6 +113,7 @@ class TaskTool(Tool):
             prompt=prompt,
             agent_type=agent_type,
             allowed_tools=allowed_tools,
+            max_turns=max_turns_override,
         )
         result = await session.run(spec)
 
