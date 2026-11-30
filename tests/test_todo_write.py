@@ -54,3 +54,13 @@ def test_overwrite_drops_old_items():
     tool.execute({"todos": [{"content": "second", "status": "pending"}]})
     assert len(tool.store.todos) == 1
     assert tool.store.todos[0].content == "second"
+
+
+def test_render_plain_is_compact_text_for_the_model():
+    from codelet.tools.todo_write import Todo, TodoStore
+
+    store = TodoStore()
+    store.replace([Todo(content="baseline", status="completed"), Todo(content="runner", status="in_progress")])
+    text = store.render_plain()
+    assert text.splitlines()[1:] == ["1. [completed] baseline", "2. [in_progress] runner"]
+    assert "┌" not in text and "│" not in text

@@ -210,6 +210,17 @@ const I18N = {
     "plan.delete": "删除",
     "turn.max_turns_msg": "已达到单轮最大工具步数上限（{n} 步），任务已暂停。",
     "turn.continue_btn": "继续执行",
+    "turn.pause.needs_input": "模型在等你回复（任务清单还有 {n} 项未完成）。回答它的问题，或直接继续。",
+    "turn.pause.manual_mode": "本轮已结束，任务清单还有 {n} 项未完成。当前不是 AUTO 模式，不会自动继续。",
+    "turn.pause.read_only": "这是只读的问答回合，任务清单还有 {n} 项未完成。",
+    "turn.pause.auto_continue_off": "本轮已结束，任务清单还有 {n} 项未完成（自动继续已关闭）。",
+    "turn.pause.auto_continue_limit": "已自动继续 {k} 次（达到上限），任务清单还有 {n} 项未完成。",
+    "turn.pause.stalled": "自动继续后模型没有新进展，已暂停。任务清单还有 {n} 项未完成。",
+    "turn.switch_auto_btn": "切到 AUTO 并继续",
+    "turn.auto_continue_note": "自动继续 {k}/{max}：任务清单还有 {n} 项未完成",
+    "turn.auto_continue_marker": "自动继续 {x}",
+    "st.gen.auto_continue": "AUTO 模式下，任务清单未完成时自动继续执行 (auto_continue)",
+    "st.gen.auto_continue_max": "每轮最多自动继续次数 (auto_continue_max)",
     "turn.continue_prompt": "继续",
     "turn.open_settings": "调整上限",
     "turn.resumed": "已继续执行",
@@ -359,6 +370,17 @@ const I18N = {
     "plan.delete": "Delete",
     "turn.max_turns_msg": "Reached the per-turn tool step limit ({n} steps); execution paused.",
     "turn.continue_btn": "Continue",
+    "turn.pause.needs_input": "The model is waiting for your reply ({n} todo item(s) still open). Answer it, or just continue.",
+    "turn.pause.manual_mode": "Turn ended with {n} todo item(s) still open. Not in AUTO mode, so it won't continue by itself.",
+    "turn.pause.read_only": "This was a read-only Q&A turn; {n} todo item(s) are still open.",
+    "turn.pause.auto_continue_off": "Turn ended with {n} todo item(s) still open (auto-continue is off).",
+    "turn.pause.auto_continue_limit": "Auto-continued {k} times (the limit); {n} todo item(s) still open.",
+    "turn.pause.stalled": "Paused: no progress after auto-continue. {n} todo item(s) still open.",
+    "turn.switch_auto_btn": "Switch to AUTO & continue",
+    "turn.auto_continue_note": "Auto-continue {k}/{max}: {n} todo item(s) still open",
+    "turn.auto_continue_marker": "Auto-continue {x}",
+    "st.gen.auto_continue": "In AUTO mode, keep going automatically while the todo list has open items (auto_continue)",
+    "st.gen.auto_continue_max": "Max auto-continues per turn (auto_continue_max)",
     "turn.continue_prompt": "Continue",
     "turn.open_settings": "Adjust limit",
     "turn.resumed": "Resumed",
@@ -971,6 +993,8 @@ function render(ev) {
     }
     case "notice": {
       const lvl = ev.level || "info";
+      const acm = /^auto-continue (\d+)\/(\d+): (\d+) open/.exec(ev.message || "");
+      if (acm) ev = { ...ev, message: "↻ " + t("turn.auto_continue_note").replace("{k}", acm[1]).replace("{max}", acm[2]).replace("{n}", acm[3]) };
       if (lvl === "dim" && (busy || (current && !current.finalized))) {
         const a = ensureAssistant();
         appendTraceEvent(a, ev.message || "", ev.ts || 0);
@@ -996,6 +1020,8 @@ function render(ev) {
       current = null; setBusy(false);
       if (ev.type === "turn_done" && ev.max_turns_hit) {
         appendMaxTurnsBanner(ev.max_turns || 60);
+      } else if (ev.type === "turn_done" && (ev.open_todos || 0) > 0 && ev.stop_reason && ev.stop_reason !== "done") {
+        appendPauseBanner(ev);
       }
       if (atBottom()) scroll();
       return;
@@ -1008,6 +1034,37 @@ function render(ev) {
       return;
     }
   }
+}
+
+function appendPauseBanner(ev) {
+  const reason = ev.stop_reason;
+  const tmpl = t("turn.pause." + reason);
+  if (!tmpl || tmpl === "turn.pause." + reason) return;
+  const card = el("div", "max-turns-banner pause-banner");
+  const text = tmpl.replace("{n}", String(ev.open_todos || 0)).replace("{k}", String(ev.auto_continues || 0));
+  card.appendChild(el("div", "mt-msg", "⏸ " + text));
+  const acts = el("div", "mt-acts");
+  const mkBtn = (label, cls, onClick) => {
+    const b = el("button", "plan-btn " + cls, label);
+    b.type = "button";
+    b.onclick = () => {
+      if (busy) return;
+      if (onClick() === false) return;
+      card.classList.add("resumed");
+      acts.querySelectorAll("button").forEach((x) => { x.disabled = true; });
+    };
+    return b;
+  };
+  if (reason === "auto_continue_limit" || reason === "auto_continue_off") {
+    acts.appendChild(mkBtn(t("turn.open_settings"), "ghost", () => { openSettingsModal("general"); return false; }));
+  }
+  if (reason === "manual_mode") {
+    acts.appendChild(mkBtn(t("turn.switch_auto_btn"), "ghost", () => dispatchPlanPrompt(t("turn.continue_prompt"), { switchMode: "auto" })));
+  }
+  acts.appendChild(mkBtn(t("turn.continue_btn"), "primary", () => dispatchPlanPrompt(t("turn.continue_prompt"))));
+  card.appendChild(acts);
+  transcript.appendChild(card);
+  toggleEmpty();
 }
 
 function appendMaxTurnsBanner(limit) {
@@ -2385,6 +2442,10 @@ function onResumed(ev) {
   let lastPlanCandidate = null;
   (ev.messages || []).forEach((m) => {
     if (m.role === "compaction") { addCompactionMarker(m.text || "", m.ts || 0); return; }
+    if (m.role === "auto_continue") {
+      transcript.appendChild(el("div", "note dim", "↻ " + t("turn.auto_continue_marker").replace("{x}", m.text || "")));
+      return;
+    }
     const b = addMessage(m.role, { ts: m.ts || 0 });
     b.finalized = true;
     b.text = m.text || "";
@@ -3555,6 +3616,8 @@ function populateGeneralSettings(gen) {
   if ($("st-gen-sub-summary")) $("st-gen-sub-summary").value = g.subagent_max_summary_chars ?? 8000;
   if ($("st-gen-cache-ttl")) $("st-gen-cache-ttl").value = g.models_cache_ttl ?? 86400;
   if ($("st-gen-auto-refresh")) $("st-gen-auto-refresh").checked = g.models_auto_refresh !== false;
+  if ($("st-gen-auto-continue")) $("st-gen-auto-continue").checked = g.auto_continue !== false;
+  if ($("st-gen-auto-continue-max")) $("st-gen-auto-continue-max").value = g.auto_continue_max ?? 5;
   setGeneralFeedback("");
 }
 
@@ -4140,6 +4203,8 @@ $("st-gen-save")?.addEventListener("click", async () => {
       subagent_max_summary_chars: Number($("st-gen-sub-summary").value),
       models_cache_ttl: Number($("st-gen-cache-ttl").value),
       models_auto_refresh: Boolean($("st-gen-auto-refresh").checked),
+      auto_continue: Boolean($("st-gen-auto-continue")?.checked),
+      auto_continue_max: Number($("st-gen-auto-continue-max")?.value ?? 5),
     };
     const r = await (await fetch("/api/settings/general", {
       method: "POST",

@@ -110,7 +110,9 @@ def _build_config(args: argparse.Namespace, settings: dict[str, Any]) -> Config:
         eff_val = str(settings["reasoning_effort"]).strip().lower()
         if eff_val in ("auto", "off", "low", "medium", "high"):
             cfg.reasoning_effort = eff_val
-    for key in ("max_turns", "max_tokens", "context_window", "compact_keep_recent",
+    if isinstance(settings.get("auto_continue"), bool):
+        cfg.auto_continue = settings["auto_continue"]
+    for key in ("max_turns", "auto_continue_max", "max_tokens", "context_window", "compact_keep_recent",
                 "compact_summary_target_tokens", "compact_clear_min_chars",
                 "compact_clear_max_tokens", "max_output_chars", "max_context_messages",
                 "subagent_max_turns", "subagent_max_depth", "subagent_max_summary_chars"):

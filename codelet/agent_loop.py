@@ -25,9 +25,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
+import os
 import random
+import re
 import time
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterator, Union
 
 from rich.console import Console
@@ -312,6 +315,16 @@ class AgentLoop:
         llm_calls = 0
         max_turns_hit = False
         self.last_max_turns_hit = False
+        # Why this turn ended (surfaced to the UI so a pause is never silent):
+        # done | needs_input | manual_mode | read_only | auto_continue_off |
+        # auto_continue_limit | stalled | max_turns
+        stop_reason = "done"
+        auto_continues = 0
+        tool_rounds_since_nudge = 0
+        todos_at_nudge = self._todo_signature()
+        self.last_stop_reason = "done"
+        self.last_open_todos = 0
+        self.last_auto_continues = 0
 
         for _turn in range(self.config.max_turns):
             if self.trajectory is not None:
@@ -338,9 +351,25 @@ class AgentLoop:
             if not response.tool_calls:
                 if response.raw_content:
                     self.context.add_assistant_message(response.raw_content)
-                break
+                stop_reason = self._auto_continue_decision(
+                    final_text, auto_continues,
+                    progressed=tool_rounds_since_nudge > 0 or self._todo_signature() != todos_at_nudge,
+                )
+                if stop_reason != "continue":
+                    break
+                auto_continues += 1
+                open_items = self._open_todos()
+                self._sink.notice(
+                    f"auto-continue {auto_continues}/{self.config.auto_continue_max}: "
+                    f"{len(open_items)} open todo item(s)", level="dim")
+                self._trace("auto_continue", n=auto_continues, open_todos=len(open_items))
+                self.context.add_user_message(self._auto_continue_prompt(auto_continues, open_items))
+                tool_rounds_since_nudge = 0
+                todos_at_nudge = self._todo_signature()
+                continue
 
             self.context.add_assistant_message(response.raw_content)
+            tool_rounds_since_nudge += 1
             try:
                 tool_results = await self._dispatch_parallel(response.tool_calls)
             except asyncio.CancelledError:
@@ -369,6 +398,7 @@ class AgentLoop:
         else:
             max_turns_hit = True
             self.last_max_turns_hit = True
+            stop_reason = "max_turns"
             if not final_text:
                 final_text = "(max turns reached without a final response)"
             if not getattr(self._sink, "handles_max_turns_ui", False):
@@ -378,9 +408,62 @@ class AgentLoop:
                     level="warn",
                 )
 
+        self.last_stop_reason = stop_reason
+        self.last_open_todos = len(self._open_todos())
+        self.last_auto_continues = auto_continues
         self._trace("turn_end", final_chars=len(final_text), llm_calls=llm_calls,
-                    max_turns_hit=max_turns_hit)
+                    max_turns_hit=max_turns_hit, stop_reason=stop_reason,
+                    auto_continues=auto_continues)
         return final_text
+
+    # ---------- auto-continue (AUTO mode) ----------
+
+    AUTO_CONTINUE_TAG = "<auto_continue>"
+
+    def _open_todos(self) -> list[Any]:
+        return [t for t in self.todo_store.todos if t.status != "completed"]
+
+    def _todo_signature(self) -> tuple:
+        return tuple((t.content, t.status) for t in self.todo_store.todos)
+
+    @staticmethod
+    def _asks_user(text: str) -> bool:
+        """Does the reply end by asking the user something? (Then wait for them.)"""
+        tail = re.sub(r"```.*?```", "", text or "", flags=re.S).strip()[-400:]
+        last_lines = [ln for ln in tail.splitlines() if ln.strip()][-3:]
+        return any(("?" in ln or "？" in ln) for ln in last_lines)
+
+    def _auto_continue_decision(self, final_text: str, done_so_far: int, *, progressed: bool) -> str:
+        """'continue' to keep the turn going, else the stop reason."""
+        if not self._open_todos():
+            return "done"
+        if getattr(self.context, "depth", 0) != 0:
+            return "done"                                # subagents report back to their parent
+        if self.config.permission_mode != PermissionMode.AUTO:
+            return "manual_mode"
+        if self._turn is not None and self._turn.read_only:
+            return "read_only"                           # e.g. "where are we?" -- just answer
+        if not getattr(self.config, "auto_continue", True):
+            return "auto_continue_off"
+        if self._asks_user(final_text):
+            return "needs_input"
+        if done_so_far >= max(0, int(getattr(self.config, "auto_continue_max", 5))):
+            return "auto_continue_limit"
+        if done_so_far > 0 and not progressed:
+            return "stalled"                             # replied to the nudge without doing anything
+        return "continue"
+
+    def _auto_continue_prompt(self, n: int, open_items: list[Any]) -> str:
+        items = "\n".join(f"- [{t.status}] {t.content}" for t in open_items[:12])
+        return (
+            f"{self.AUTO_CONTINUE_TAG}\n"
+            f"Automatic continuation {n}/{self.config.auto_continue_max} (AUTO mode): your todo list "
+            f"still has {len(open_items)} open item(s):\n{items}\n"
+            "Continue with the next step now. Do not stop to summarize progress or ask whether to "
+            "continue. End your turn only when every item is completed, or if you genuinely need "
+            "the user's decision -- then ask it as a direct question.\n"
+            "</auto_continue>"
+        )
 
     # ---------- internals ----------
 
@@ -999,6 +1082,8 @@ class AgentLoop:
         last = api_messages[-1]
         if last.get("role") != "user":
             return api_messages
+        if isinstance(last.get("content"), str) and last["content"].startswith(self.AUTO_CONTINUE_TAG):
+            return api_messages                          # the auto-continue prompt already lists open items
 
         done = len(self.todo_store.todos) - len(open_items)
         total = len(self.todo_store.todos)
@@ -1071,7 +1156,7 @@ class AgentLoop:
     def _pinned_state(self) -> str:
         """State re-attached verbatim after an L2 summary: the plan must not be
         paraphrased away along with the conversation that produced it."""
-        return self.todo_store.render() if self.todo_store.todos else ""
+        return self.todo_store.render_plain() if self.todo_store.todos else ""
 
     def _cap_output(self, tool_use_id: str, output: str, *, tool_name: str = "") -> str:
         """L0: cap one tool output at `max_output_chars`, keeping head and tail
@@ -1134,20 +1219,53 @@ class AgentLoop:
         if len(tool_calls) == 1:
             return [await self._dispatch_one(tool_calls[0], batch=1)]
 
-        coros = [self._dispatch_one(call, batch=len(tool_calls)) for call in tool_calls]
+        # Writes to the SAME file must not overlap: two concurrent edit_file calls
+        # each read-modify-write the whole file, so one edit would silently be lost.
+        # Group them per file and run each group in order; everything else (and
+        # writes to different files) still runs fully in parallel.
+        groups: dict[str, list[ToolCall]] = {}
+        for call in tool_calls:
+            groups.setdefault(self._write_target(call) or f"#{call.id}", []).append(call)
+
+        batch = len(tool_calls)
+
+        async def _run_group(calls: list[ToolCall]) -> list[tuple[ToolCall, Any]]:
+            out: list[tuple[ToolCall, Any]] = []
+            for c in calls:
+                try:
+                    out.append((c, await self._dispatch_one(c, batch=batch)))
+                except Exception as exc:          # isolate like gather(return_exceptions=True)
+                    out.append((c, exc))
+            return out
+
         # return_exceptions=True isolates sibling failures: one tool blowing up
         # never cancels the others. Each exception is converted to a tool_result.
-        completed = await asyncio.gather(*coros, return_exceptions=True)
+        completed = await asyncio.gather(*(_run_group(g) for g in groups.values()), return_exceptions=True)
 
         by_id: dict[str, dict[str, Any]] = {}
-        for call, item in zip(tool_calls, completed):
-            if isinstance(item, BaseException):
-                by_id[call.id] = self._error_result(call.id, f"Dispatcher error: {item}")
-            else:
-                by_id[call.id] = item
+        for group, res in zip(groups.values(), completed):
+            pairs = [(c, res) for c in group] if isinstance(res, BaseException) else res
+            for call, item in pairs:
+                if isinstance(item, BaseException):
+                    by_id[call.id] = self._error_result(call.id, f"Dispatcher error: {item}")
+                else:
+                    by_id[call.id] = item
 
         # Order-preservation: walk tool_calls again, not `completed`.
         return [by_id[call.id] for call in tool_calls]
+
+    @staticmethod
+    def _write_target(call: ToolCall) -> str | None:
+        """Normalized file path a file-writing tool call targets (None otherwise)."""
+        if call.name not in ("write_file", "edit_file"):
+            return None
+        raw = (call.input or {}).get("path") or (call.input or {}).get("file_path")
+        if not raw:
+            return None
+        try:
+            return "file:" + os.path.normcase(str(Path(str(raw)).expanduser().resolve()))
+        except (OSError, ValueError):
+            return "file:" + os.path.normcase(str(raw))
 
     async def _dispatch_one(self, call: ToolCall, batch: int = 1) -> dict[str, Any]:
         started = Trajectory.now_ms()

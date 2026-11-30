@@ -306,3 +306,88 @@ def test_cjk_is_not_undercounted():
     from codelet.context import approx_tokens
     assert approx_tokens("x" * 800) == 200
     assert approx_tokens("上下文压缩" * 40) == 200    # ~1 token per CJK char, not len // 4
+
+
+@pytest.mark.asyncio
+async def test_l1_does_not_fire_every_round_once_over_the_line():
+    """Regression: with the non-tool bulk already above the L1 line, L1 used to
+    re-trigger after EVERY tool round, clearing the single output that had just
+    left the tail ("context compacted: 1 old tool outputs cleared" each call) --
+    the model then re-read the same file over and over. With hysteresis it waits
+    until the context has grown by a step, then clears a batch."""
+    cfg = Config(context_window=1_048_576, compact_clear_ratio=0.5, compact_clear_max_tokens=80_000,
+                 compact_threshold_ratio=0.75, compact_keep_recent=4)
+    ctx = ConversationContext(config=cfg)
+    client = StubSummarizer()
+    ctx.add_user_message("seed " + "x" * 360_000)          # ~90k tokens of non-tool context
+    fired = []
+    for i in range(30):                                    # 30 rounds x ~1.25k-token outputs
+        ctx.add_assistant_message([{"type": "tool_use", "id": f"r{i}", "name": "read_file", "input": {}}])
+        ctx.add_tool_results([{"type": "tool_result", "tool_use_id": f"r{i}", "content": "y" * 5_000}])
+        if await ctx.compact_if_needed(client):
+            fired.append(i)
+
+    assert client.calls == []                              # L1 only
+    assert 1 <= len(fired) <= 4, fired                     # was 29 (every round after the first)
+    gaps = [b - a for a, b in zip(fired, fired[1:])]
+    assert all(g >= 5 for g in gaps), fired                # recent outputs survive several rounds
+    assert _orphan_tool_results(ctx.messages) == []
+
+
+@pytest.mark.asyncio
+async def test_l1_hysteresis_resets_after_l2_summary():
+    cfg = Config(context_window=20_000, compact_clear_ratio=0.5,
+                 compact_threshold_ratio=0.75, compact_keep_recent=4)
+    ctx = ConversationContext(config=cfg)
+    _big_tool_rounds(ctx, 6, 8_000)
+    assert await ctx.compact_if_needed(StubSummarizer()) is True
+    assert ctx._next_clear_at is not None
+    await ctx.force_compact(StubSummarizer())
+    assert ctx._next_clear_at is None
+
+
+@pytest.mark.asyncio
+async def test_summary_orients_the_model_after_compaction():
+    """Regression: after L2 the only verbatim user text left was messages[0] (the
+    original, long-finished request). The model resumed on it and replaced an
+    8-step todo list with a fresh 'read the project docs' one. The summary message
+    must say the first message is historical, carry the latest request the summary
+    swallowed, and pin the todo list as plain text."""
+    cfg = Config(context_window=1_000, compact_threshold_ratio=0.5, compact_keep_recent=2)
+    ctx = ConversationContext(config=cfg)
+    ctx.add_user_message("look at this project and read its docs")          # stale original request
+    ctx.add_assistant_message([{"type": "text", "text": "done reading " + "x" * 400}])
+    ctx.add_user_message("approved -- implement the 8-step plan")
+    ctx.add_assistant_message([{"type": "text", "text": "step 1 " + "y" * 400}])
+    ctx.add_user_message("continue\n\n<turn_note>Routed as a question.</turn_note>")
+    for i in range(3):                                                       # tail = tool traffic only
+        ctx.add_assistant_message([{"type": "tool_use", "id": f"t{i}", "name": "bash", "input": {}}])
+        ctx.add_tool_results([{"type": "tool_result", "tool_use_id": f"t{i}", "content": "ok " + "z" * 300}])
+
+    pinned = "Todo list (from todo_write):\n1. [completed] baseline\n2. [in_progress] runner"
+    assert await ctx.compact_if_needed(StubSummarizer(summary="SUM"), pinned=pinned)
+    content = ctx.messages[1]["content"]
+    assert ctx.messages[0]["content"] == "look at this project and read its docs"
+    assert "<latest_user_request>\ncontinue\n</latest_user_request>" in content   # turn_note stripped
+    assert f"<current_state>\n{pinned}\n</current_state>" in content
+    assert "ORIGINAL request" in content and "do not restart it" in content
+    assert content.index("<latest_user_request>") < content.index("<current_state>") < content.index("<compaction_note>")
+
+
+@pytest.mark.asyncio
+async def test_latest_request_not_duplicated_when_it_is_still_in_the_tail():
+    cfg = Config(context_window=1_000, compact_threshold_ratio=0.5, compact_keep_recent=2)
+    ctx = ConversationContext(config=cfg)
+    _populate(ctx, 10)
+    ctx.add_user_message("the newest instruction")
+    ctx.add_assistant_message([{"type": "text", "text": "ack"}])
+    await ctx.compact_if_needed(StubSummarizer())
+    assert "<latest_user_request>" not in ctx.messages[1]["content"]
+    assert "<compaction_note>" in ctx.messages[1]["content"]
+
+
+def test_rolling_summary_merge_ignores_note_and_pinned_blocks():
+    from codelet.context import _compose_summary_message, _summary_body
+
+    msg = {"role": "user", "content": _compose_summary_message("BODY", "1. [pending] x", [], [])}
+    assert _summary_body(msg) == "BODY"

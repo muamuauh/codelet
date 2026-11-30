@@ -36,6 +36,10 @@ class Config:
 
     # Loop
     max_turns: int = 60
+    # AUTO mode: when the model ends a turn while its todo list still has open
+    # items, continue automatically (up to `auto_continue_max` times per user turn).
+    auto_continue: bool = True
+    auto_continue_max: int = 5
     max_tokens: int = 8192
     reasoning_effort: str = "auto"   # auto | off | low | medium | high
 

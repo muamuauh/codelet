@@ -1149,6 +1149,10 @@ class Connection:
                     "mode": run_agent.config.permission_mode.value,
                     "max_turns_hit": bool(getattr(run_agent, "last_max_turns_hit", False)),
                     "max_turns": int(run_agent.config.max_turns),
+                    "stop_reason": str(getattr(run_agent, "last_stop_reason", "done")),
+                    "open_todos": int(getattr(run_agent, "last_open_todos", 0)),
+                    "auto_continues": int(getattr(run_agent, "last_auto_continues", 0)),
+                    "auto_continue_max": int(getattr(run_agent.config, "auto_continue_max", 5)),
                 })
                 # Plugin-requested turns that arrived while this one ran.
                 asyncio.get_running_loop().call_soon(self._drain_plugin_prompts)
@@ -1789,6 +1793,11 @@ class Connection:
         if new_settings.get("max_turns") is not None:
             with contextlib.suppress(TypeError, ValueError):
                 cfg.max_turns = max(1, int(new_settings["max_turns"]))
+        if isinstance(new_settings.get("auto_continue"), bool):
+            cfg.auto_continue = new_settings["auto_continue"]
+        if new_settings.get("auto_continue_max") is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                cfg.auto_continue_max = max(0, min(50, int(new_settings["auto_continue_max"])))
         if new_settings.get("max_tokens") is not None:
             with contextlib.suppress(TypeError, ValueError):
                 cfg.max_tokens = max(256, int(new_settings["max_tokens"]))
@@ -2066,7 +2075,7 @@ def _strip_internal_notes(text: str) -> str:
 
 def _summary_display_text(content: str) -> str:
     """Summary body for the UI marker (without tags / the pinned `<current_state>` block)."""
-    body = content.split("<current_state>", 1)[0]
+    body = re.split(r"<(?:current_state|latest_user_request|compaction_note)>", content, maxsplit=1)[0]
     return _SUMMARY_TAG_RE.sub("", body).strip()
 
 
@@ -2109,6 +2118,11 @@ def _transcript(
                     # Compaction summary: a context-management artifact, not something the
                     # user typed -- render it as a collapsible marker, not a "You" bubble.
                     out.append({"role": "compaction", "text": _summary_display_text(content),
+                                "tools": [], "steps": [], "ts": msg_ts})
+                    continue
+                if content.startswith("<auto_continue>"):
+                    m_n = re.search(r"Automatic continuation (\d+)/(\d+)", content)
+                    out.append({"role": "auto_continue", "text": f"{m_n.group(1)}/{m_n.group(2)}" if m_n else "",
                                 "tools": [], "steps": [], "ts": msg_ts})
                     continue
                 out.append({"role": "user", "text": _strip_internal_notes(content), "tools": [], "steps": [], "ts": msg_ts})
@@ -2415,6 +2429,13 @@ def create_app(
             "language": language,
             "close_behavior": close_behavior,
             "max_turns": int(settings.get("max_turns") or c.max_turns),
+            "auto_continue": bool(settings.get("auto_continue"))
+            if isinstance(settings.get("auto_continue"), bool) else bool(c.auto_continue),
+            "auto_continue_max": int(
+                settings.get("auto_continue_max")
+                if settings.get("auto_continue_max") is not None
+                else c.auto_continue_max
+            ),
             "max_tokens": int(settings.get("max_tokens") or c.max_tokens),
             "context_window": int(settings.get("context_window") or c.context_window),
             "compact_threshold_ratio": float(
@@ -2467,6 +2488,7 @@ def create_app(
         user_raw = _read_user_settings_raw()
         int_bounds = {
             "max_turns": (1, 200),
+            "auto_continue_max": (0, 50),
             "max_tokens": (256, 131072),
             "context_window": (4096, 2_000_000),
             "compact_keep_recent": (1, 50),
@@ -2497,6 +2519,8 @@ def create_app(
             except (TypeError, ValueError):
                 return JSONResponse({"ok": False, "error": "Invalid compact_threshold_ratio"}, status_code=400)
             user_raw["compact_threshold_ratio"] = round(max(0.3, min(0.95, ratio)), 2)
+        if "auto_continue" in body:
+            user_raw["auto_continue"] = bool(body.get("auto_continue"))
         if "models_auto_refresh" in body:
             user_raw["models_auto_refresh"] = bool(body["models_auto_refresh"])
         if "close_behavior" in body and body["close_behavior"] not in (None, ""):

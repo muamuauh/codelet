@@ -36,6 +36,15 @@ class TodoStore:
     def replace(self, items: list[Todo]) -> None:
         self.todos = list(items)
 
+    def render_plain(self) -> str:
+        """Compact plain-text list for the model (no box-drawing table)."""
+        if not self.todos:
+            return "(no todos)"
+        lines = ["Todo list (from todo_write):"]
+        for i, t in enumerate(self.todos, 1):
+            lines.append(f"{i}. [{t.status}] {t.content}")
+        return "\n".join(lines)
+
     def render(self) -> str:
         if not self.todos:
             return "(no todos)"
@@ -77,7 +86,9 @@ class TodoWriteTool(Tool):
             "Each item has: content, status (pending|in_progress|completed), "
             "and an optional activeForm shown while in_progress. "
             "Always mark completed steps promptly and pass todos=[] to clear "
-            "an obsolete checklist."
+            "an obsolete checklist. While a checklist still has open items, keep it: "
+            "update statuses (or append items) instead of replacing it with an "
+            "unrelated list, unless the user has switched to a different task."
         )
 
     @property

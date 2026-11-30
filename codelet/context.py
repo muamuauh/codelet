@@ -97,6 +97,9 @@ class ConversationContext:
     cleared_results: int = 0    # L1 tool outputs replaced by a placeholder
     # (input_tokens the provider reported, len(messages) sent on that call)
     _anchor: tuple[int, int] | None = None
+    # L1 hysteresis: next estimate that may trigger another tool-output clear
+    # (None = use the configured threshold). Reset after an L2 summary.
+    _next_clear_at: int | None = None
     # Sidecar UI timestamps (never included in `get_api_messages()`):
     # `message_timestamps[i]` is the epoch seconds when `messages[i]` was added;
     # `tool_timestamps[tool_use_id]` stores `{"started_at": float, "duration_ms": float}`.
@@ -411,11 +414,10 @@ class ConversationContext:
                 events = [m for m in middle if not _is_summary(m)]
                 summary_text = await _summarize(client, events, self.config, previous=previous, focus=focus,
                                                 on_usage=self.usage_sink)
-                content = f"{SUMMARY_OPEN}\n{summary_text}\n{SUMMARY_CLOSE}"
-                if pinned:
-                    content += f"\n\n<current_state>\n{pinned}\n</current_state>"
+                content = _compose_summary_message(summary_text, pinned, middle, tail)
                 self._archive(1, tail_start)
                 self.messages = head + [{"role": "user", "content": content}] + tail
+                self._next_clear_at = None
                 ts_head = self.message_timestamps[:1] if self.message_timestamps else [0.0]
                 ts_tail = self.message_timestamps[tail_start:] if len(self.message_timestamps) >= tail_start else [0.0] * len(tail)
                 self.message_timestamps = ts_head + [time.time()] + ts_tail
@@ -463,10 +465,18 @@ class ConversationContext:
         clear_at = min(clear_by_ratio, max_cap) if max_cap > 0 else clear_by_ratio
 
         did = False
-        if not count_hit and self.estimate_tokens() > clear_at:
+        # Hysteresis: after an L1 pass, wait until the context has grown by `step`
+        # before clearing again. Without it, a context whose non-tool bulk already
+        # exceeds `clear_at` re-triggers on EVERY tool round and clears the single
+        # result that just left the tail -- the model then re-reads that file next
+        # turn (thrash), and each clear rewrites a recently cached message.
+        step = max(10_000, clear_at // 4)
+        trigger = max(clear_at, self._next_clear_at or 0)
+        if not count_hit and self.estimate_tokens() > trigger:
             n = self._clear_old_tool_results(self._tail_start())
             self.cleared_results += n
             did = n > 0
+            self._next_clear_at = self.estimate_tokens() + step
 
         if not self.should_compact():
             return did
@@ -488,12 +498,11 @@ class ConversationContext:
         events = [m for m in middle if not _is_summary(m)]
         summary_text = await _summarize(client, events, self.config, previous=previous,
                                         on_usage=self.usage_sink)
-        content = f"{SUMMARY_OPEN}\n{summary_text}\n{SUMMARY_CLOSE}"
-        if pinned:
-            content += f"\n\n<current_state>\n{pinned}\n</current_state>"
+        content = _compose_summary_message(summary_text, pinned, middle, tail)
 
         self._archive(1, tail_start)
         self.messages = head + [{"role": "user", "content": content}] + tail
+        self._next_clear_at = None
         ts_head = self.message_timestamps[:1] if self.message_timestamps else [0.0]
         ts_tail = self.message_timestamps[tail_start:] if len(self.message_timestamps) >= tail_start else [0.0] * len(tail)
         self.message_timestamps = ts_head + [time.time()] + ts_tail
@@ -554,6 +563,57 @@ def _is_tool_result_turn(msg: dict[str, Any]) -> bool:
 def _is_summary(msg: dict[str, Any]) -> bool:
     content = msg.get("content")
     return msg.get("role") == "user" and isinstance(content, str) and content.startswith(SUMMARY_OPEN)
+
+
+_LATEST_REQUEST_MAX_CHARS = 2_000
+
+# Appended after every L2 summary. After compaction the only verbatim user text the
+# model sees is `messages[0]` -- the conversation's ORIGINAL request, often long
+# done. Without this note a model resumed on it as if it were the current task and
+# replaced a half-finished 8-step todo list with a fresh "read the project docs" one.
+_COMPACTION_NOTE = (
+    "<compaction_note>\n"
+    "Earlier turns were compacted into the summary above. The first message of this "
+    "conversation is the user's ORIGINAL request, kept for reference only -- it has already "
+    "been handled; do not restart it. Continue from the summary's Progress section, the "
+    "latest user request and the todo list in <current_state>. Keep that todo list: update "
+    "item statuses rather than replacing it, unless the user asks for a different task.\n"
+    "</compaction_note>"
+)
+
+
+def _latest_user_request(messages: list[dict[str, Any]]) -> str:
+    """Most recent message the user actually typed (not a tool result or summary)."""
+    for m in reversed(messages):
+        content = m.get("content")
+        if m.get("role") != "user" or _is_summary(m):
+            continue
+        if isinstance(m.get("content"), str) and m["content"].startswith("<auto_continue>"):
+            continue                                     # synthetic, not typed by the user
+        if isinstance(content, list):
+            content = "".join(b.get("text", "") for b in content
+                              if isinstance(b, dict) and b.get("type") == "text")
+        text = re.sub(r"\s*<(turn_note|todo_reminder)>.*?</\1>\s*", "", str(content or ""), flags=re.S).strip()
+        if text:
+            if len(text) > _LATEST_REQUEST_MAX_CHARS:
+                text = text[:_LATEST_REQUEST_MAX_CHARS] + " [...truncated]"
+            return text
+    return ""
+
+
+def _compose_summary_message(summary_text: str, pinned: str,
+                             middle: list[dict[str, Any]], tail: list[dict[str, Any]]) -> str:
+    """The user message that replaces the compacted middle: summary, the latest user
+    request (only if the summary swallowed it), pinned state, and an orientation note."""
+    parts = [f"{SUMMARY_OPEN}\n{summary_text}\n{SUMMARY_CLOSE}"]
+    if not _latest_user_request(tail):
+        latest = _latest_user_request(middle)
+        if latest:
+            parts.append(f"<latest_user_request>\n{latest}\n</latest_user_request>")
+    if pinned:
+        parts.append(f"<current_state>\n{pinned}\n</current_state>")
+    parts.append(_COMPACTION_NOTE)
+    return "\n\n".join(parts)
 
 
 def _summary_body(msg: dict[str, Any]) -> str:

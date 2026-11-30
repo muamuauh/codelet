@@ -697,6 +697,10 @@
                   <input id="st-gen-max-turns" class="st-input mono" type="number" min="1" max="200" />
                 </div>
                 <div class="st-field">
+                  <label class="st-lbl" for="st-gen-auto-continue-max" data-i18n="st.gen.auto_continue_max">每轮最多自动继续次数 (auto_continue_max)</label>
+                  <input id="st-gen-auto-continue-max" class="st-input mono" type="number" min="0" max="50" />
+                </div>
+                <div class="st-field">
                   <label class="st-lbl" for="st-gen-max-tokens" data-i18n="st.gen.max_tokens">单次最大输出 Token (max_tokens)</label>
                   <input id="st-gen-max-tokens" class="st-input mono" type="number" min="256" max="131072" step="256" />
                 </div>
@@ -721,6 +725,10 @@
                   <input id="st-gen-cache-ttl" class="st-input mono" type="number" min="60" max="604800" step="60" />
                 </div>
               </div>
+              <label class="st-check-row">
+                <input id="st-gen-auto-continue" type="checkbox" />
+                <span data-i18n="st.gen.auto_continue">AUTO 模式下，任务清单未完成时自动继续执行 (auto_continue)</span>
+              </label>
               <label class="st-check-row">
                 <input id="st-gen-auto-refresh" type="checkbox" />
                 <span data-i18n="st.gen.auto_refresh">启动及缓存过期后自动从接口拉取模型列表 (models_auto_refresh)</span>

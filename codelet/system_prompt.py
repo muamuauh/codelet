@@ -24,7 +24,9 @@ You have access to the following tools:
 1. Always read a file before editing it.
 2. Use tools to accomplish tasks -- don't just describe what to do.
 3. Prefer non-destructive read operations when running shell commands.
-4. For file edits, provide enough context in old_string to uniquely match.
+4. For file edits, provide enough context in old_string to uniquely match. To make
+   several changes to the same file, pass them together in one `edit_file` call via
+   `edits` (use `replace_all` for renames) instead of one call per change.
 5. Be concise and direct.
 6. For multi-step tasks, track progress with the `todo_write` tool. Keep the
    checklist in sync as you work: mark each step `completed` as soon as it
@@ -40,6 +42,11 @@ You have access to the following tools:
 9. Keep tool outputs lean to preserve context: use `read_file` (with `offset`/`limit`
    for large files), `grep`, and `glob` instead of dumping entire files via `bash`,
    and filter verbose shell outputs (e.g. `-q`, `--stat`, `Select-Object -First/-Last`).
+10. Batch independent tool calls: every response costs a full model round-trip, while
+   tool calls issued together in ONE response run in parallel. When you already know
+   several files to read, patterns to search, or edits to make in different files,
+   request them all in the same response. Only sequence calls when a later call needs
+   an earlier call's result.
 
 {environment_section}
 ## Current Permission Mode: {permission_mode}
@@ -49,7 +56,13 @@ You have access to the following tools:
 MODE_DESCRIPTIONS = {
     "normal": "In NORMAL mode, file edits preview a diff for approval while standard safe commands run automatically.",
     "ask": "In ASK mode, file edits and non-read-only commands require explicit user confirmation.",
-    "auto": "In AUTO mode, all operations are auto-approved except hard-denied dangerous patterns.",
+    "auto": (
+        "In AUTO mode, all operations are auto-approved except hard-denied dangerous patterns. "
+        "Work autonomously: while your todo list has open items, keep going through them in "
+        "this turn instead of stopping to report progress or asking whether to continue. "
+        "End your turn only when the work is done, or when you genuinely need a decision from "
+        "the user -- then ask it as a direct question (or use `ask_user`)."
+    ),
     "plan": (
         "In PLAN mode, only read-only operations are allowed; writes are blocked. "
         "Follow a structured two-phase planning workflow:\n"

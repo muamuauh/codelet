@@ -274,3 +274,11 @@ def test_cockpit_buckets_report_cost_basis(tmp_path):
     assert by["relay/a"]["cost_basis"] == "provider"   # a $0 billed call is still "billed"
     assert by["free/b"]["cost_basis"] == "none"
     assert by["old/c"]["cost_basis"] == "estimate"
+
+
+def test_summary_marker_hides_orientation_blocks():
+    from codelet.web.server import _summary_display_text
+
+    content = ("<conversation_summary>\n## Goal\n- g\n</conversation_summary>\n\n"
+               "<latest_user_request>\ncontinue\n</latest_user_request>\n\n<compaction_note>\nx\n</compaction_note>")
+    assert _summary_display_text(content) == "## Goal\n- g"
