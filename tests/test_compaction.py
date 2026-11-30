@@ -341,9 +341,11 @@ async def test_l1_hysteresis_resets_after_l2_summary():
     ctx = ConversationContext(config=cfg)
     _big_tool_rounds(ctx, 6, 8_000)
     assert await ctx.compact_if_needed(StubSummarizer()) is True
-    assert ctx._next_clear_at is not None
+    assert ctx._l1_growth == 0
+    ctx.add_user_message("more " + "x" * 400)
+    assert ctx._l1_growth > 0
     await ctx.force_compact(StubSummarizer())
-    assert ctx._next_clear_at is None
+    assert ctx._l1_growth is None
 
 
 @pytest.mark.asyncio
@@ -391,3 +393,31 @@ def test_rolling_summary_merge_ignores_note_and_pinned_blocks():
 
     msg = {"role": "user", "content": _compose_summary_message("BODY", "1. [pending] x", [], [])}
     assert _summary_body(msg) == "BODY"
+
+
+
+@pytest.mark.asyncio
+async def test_l1_hysteresis_holds_with_provider_anchored_totals():
+    """Regression (v0.1.11): after a clear the estimate fell back to the heuristic
+    (no tool schemas, code undercounted), the next provider-anchored total was ~2x
+    that, and the "estimate + step" line was crossed again on every call. Mirror the
+    real loop order: anchor on the reported usage, append the round, then compact."""
+    from codelet.context import _render_message, approx_tokens
+
+    cfg = Config(context_window=1_048_576, compact_clear_ratio=0.5, compact_clear_max_tokens=80_000,
+                 compact_threshold_ratio=0.75, compact_keep_recent=4)
+    ctx = ConversationContext(config=cfg)
+    client = StubSummarizer()
+    ctx.add_user_message("seed " + "x" * 160_000)                      # ~40k heuristic tokens
+    fired = []
+    for i in range(30):
+        heuristic = sum(approx_tokens(_render_message(m)) for m in ctx.messages)
+        ctx.note_usage({"input_tokens": 2 * heuristic + 15_000})         # provider: ~2x + tool schemas
+        ctx.add_assistant_message([{"type": "tool_use", "id": f"r{i}", "name": "bash", "input": {}}])
+        ctx.add_tool_results([{"type": "tool_result", "tool_use_id": f"r{i}", "content": "y" * 5_000}])
+        if await ctx.compact_if_needed(client):
+            fired.append(i)
+
+    assert client.calls == []
+    assert 1 <= len(fired) <= 4, fired                                 # was every round after the 1st
+    assert all(b - a >= 5 for a, b in zip(fired, fired[1:])), fired

@@ -97,9 +97,9 @@ class ConversationContext:
     cleared_results: int = 0    # L1 tool outputs replaced by a placeholder
     # (input_tokens the provider reported, len(messages) sent on that call)
     _anchor: tuple[int, int] | None = None
-    # L1 hysteresis: next estimate that may trigger another tool-output clear
-    # (None = use the configured threshold). Reset after an L2 summary.
-    _next_clear_at: int | None = None
+    # L1 hysteresis: heuristic tokens appended since the last L1 pass
+    # (None = no pass yet / reset by an L2 summary).
+    _l1_growth: int | None = None
     # Sidecar UI timestamps (never included in `get_api_messages()`):
     # `message_timestamps[i]` is the epoch seconds when `messages[i]` was added;
     # `tool_timestamps[tool_use_id]` stores `{"started_at": float, "duration_ms": float}`.
@@ -160,16 +160,22 @@ class ConversationContext:
     def system_prompt(self) -> str:
         return self._system_prompt
 
+    def _note_growth(self, msg: dict[str, Any]) -> None:
+        if self._l1_growth is not None:
+            self._l1_growth += approx_tokens(_render_message(msg))
+
     def add_user_message(self, content: str) -> None:
         self._sync_msg_ts_len()
         self.messages.append({"role": "user", "content": content})
         self.message_timestamps.append(time.time())
+        self._note_growth(self.messages[-1])
         self._truncate_if_needed()
 
     def add_assistant_message(self, content: Any) -> None:
         self._sync_msg_ts_len()
         self.messages.append({"role": "assistant", "content": content})
         self.message_timestamps.append(time.time())
+        self._note_growth(self.messages[-1])
         self._truncate_if_needed()
 
     def add_tool_results(self, results: list[dict[str, Any]]) -> None:
@@ -179,6 +185,7 @@ class ConversationContext:
         self._sync_msg_ts_len()
         self.messages.append({"role": "user", "content": results})
         self.message_timestamps.append(time.time())
+        self._note_growth(self.messages[-1])
         self._truncate_if_needed()
 
     def get_api_messages(self) -> list[dict[str, Any]]:
@@ -417,7 +424,7 @@ class ConversationContext:
                 content = _compose_summary_message(summary_text, pinned, middle, tail)
                 self._archive(1, tail_start)
                 self.messages = head + [{"role": "user", "content": content}] + tail
-                self._next_clear_at = None
+                self._l1_growth = None
                 ts_head = self.message_timestamps[:1] if self.message_timestamps else [0.0]
                 ts_tail = self.message_timestamps[tail_start:] if len(self.message_timestamps) >= tail_start else [0.0] * len(tail)
                 self.message_timestamps = ts_head + [time.time()] + ts_tail
@@ -470,13 +477,19 @@ class ConversationContext:
         # exceeds `clear_at` re-triggers on EVERY tool round and clears the single
         # result that just left the tail -- the model then re-reads that file next
         # turn (thrash), and each clear rewrites a recently cached message.
+        #
+        # Growth is measured as heuristic tokens APPENDED since the last pass, never
+        # by comparing two totals: right after a clear the provider anchor is gone
+        # and the total falls back to the heuristic, which omits tool schemas and
+        # undercounts code (~2x below the provider count in practice), so a
+        # "total + step" line was crossed again on the very next anchored call.
         step = max(10_000, clear_at // 4)
-        trigger = max(clear_at, self._next_clear_at or 0)
-        if not count_hit and self.estimate_tokens() > trigger:
+        waiting = self._l1_growth is not None and self._l1_growth < step
+        if not count_hit and not waiting and self.estimate_tokens() > clear_at:
             n = self._clear_old_tool_results(self._tail_start())
             self.cleared_results += n
             did = n > 0
-            self._next_clear_at = self.estimate_tokens() + step
+            self._l1_growth = 0
 
         if not self.should_compact():
             return did
@@ -502,7 +515,7 @@ class ConversationContext:
 
         self._archive(1, tail_start)
         self.messages = head + [{"role": "user", "content": content}] + tail
-        self._next_clear_at = None
+        self._l1_growth = None
         ts_head = self.message_timestamps[:1] if self.message_timestamps else [0.0]
         ts_tail = self.message_timestamps[tail_start:] if len(self.message_timestamps) >= tail_start else [0.0] * len(tail)
         self.message_timestamps = ts_head + [time.time()] + ts_tail
