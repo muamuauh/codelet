@@ -40,11 +40,12 @@ class MyPlugin:
     description = "One-line summary shown in the sidebar."
     requires: tuple[str, ...] = ()     # other plugins that must be enabled first (e.g. ("memory",))
     conflicts: tuple[str, ...] = ()    # plugins that cannot be active at the same time
-    min_api_version = 2                # optional: refuse to load on older codelet builds
+    min_api_version = 3                # optional: refuse to load on older codelet builds (3 = secrets)
     settings_schema = [                # optional: auto-rendered form in Settings → Plugins
         {"key": "interval", "label": "Refresh (s)", "type": "number", "default": 60, "min": 5},
         {"key": "symbols", "label": "Symbols", "type": "string", "default": "AAPL,MSFT"},
-        # type: boolean | string | number (+ min/max/step) | json
+        {"key": "smtp_password", "label": "SMTP password", "type": "secret"},
+        # type: boolean | string | number (+ min/max/step) | json | secret
         #       select (+ "options": ["a", "b"] or [{"value": "a", "label": "A"}])
         # optional per field: "description", "placeholder"
     ]
@@ -93,6 +94,27 @@ ctx.refresh_panel("my-panel")    # push a fresh render() to the open Inspector (
 ```
 `render()` must be fast and must not raise (errors are shown in the panel). Read cached
 state that a background task keeps up to date; don't do network I/O inside `render()`.
+
+### Secrets (v3) — passwords, API keys, tokens
+Declare them as `"type": "secret"` in `settings_schema`. The Settings page shows a masked
+password field; the value is stored **encrypted** (Windows DPAPI for the current user /
+system keychain elsewhere) and is **never** written to `settings.json`, never sent back to
+the page, and **not** present in `ctx.config`.
+```python
+pw = ctx.secret("smtp_password")                    # str | None, decrypted on demand
+env = {**os.environ,
+       "SMTP_HOST": str(ctx.config.get("smtp_host", "")),          # plain settings
+       **ctx.secret_env({"SMTP_PASSWORD": "smtp_password",          # secrets -> env vars
+                         "OPENAI_API_KEY": "llm_api_key"})}
+subprocess.run([python, "run_daily.py"], env=env, ...)              # replaces a .env file
+```
+Every declared secret is registered for redaction: if it ever appears in a tool output
+(e.g. a subprocess log printed by `bash`) or a `ctx.notify` message, it is replaced with
+`[REDACTED]` before it reaches the model, the UI or the session file. Never put secrets in
+`string` fields, `ctx.config`, notices, panels or files under the workspace. Migrating
+from `.env`: move non-secret values into normal fields and tell the user to enter the
+secret ones in Settings → Plugins (or call the plugin's own import command), then delete
+the `.env`.
 
 ### Runtime (v2)
 | Call | Effect |

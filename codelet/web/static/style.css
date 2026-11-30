@@ -1516,3 +1516,10 @@ sup.plan-hl-tag.submitted {
 .cost-chip.provider { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, transparent); }
 .cost-chip.estimate, .cost-chip.mixed { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, transparent); }
 .cost-chip.partial, .cost-chip.none { color: var(--err); border-color: color-mix(in srgb, var(--err) 40%, transparent); }
+
+/* Plugin settings: secret fields (stored encrypted, value never sent back to the page) */
+.st-pl-secret-row { display: flex; align-items: center; gap: 8px; }
+.st-pl-secret-row .st-input { flex: 1; min-width: 0; }
+.st-pl-secret-status { font-size: 12px; white-space: nowrap; }
+.st-pl-secret-status.set { color: var(--ok); }
+.st-pl-secret-status.unset { color: var(--faint); }

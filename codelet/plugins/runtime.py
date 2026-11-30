@@ -25,7 +25,7 @@ from typing import Any, Callable
 
 # Bumped whenever the PluginContext surface grows. Plugins can feature-detect
 # with `ctx.api_version >= 2` or, more precisely, `ctx.has("background")`.
-PLUGIN_API_VERSION = 2
+PLUGIN_API_VERSION = 3
 
 CAPABILITIES: frozenset[str] = frozenset({
     # v1
@@ -40,6 +40,8 @@ CAPABILITIES: frozenset[str] = frozenset({
     "theme",           # ctx.set_theme({"accent": "#..."}, mode="both|light|dark")
     "css",             # ctx.add_css("...")
     "data_dir",        # ctx.data_dir                      -> per-plugin persistent folder
+    # v3
+    "secrets",         # settings_schema type "secret" + ctx.secret(key) / ctx.secret_env({...})
 })
 
 

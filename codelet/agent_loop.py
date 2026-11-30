@@ -43,6 +43,7 @@ from .hooks.runner import HookRunner
 from .llm.base import LLMClient, LLMResponse, ToolCall
 from .llm.factory import build_client
 from .permissions import PermissionGate
+from .secret_store import redact
 from .plugins.base import TurnPolicy
 from .plugins.loader import AppliedPlugins, apply_plugins, list_available_plugins
 from .skills.loader import SkillIndex, load_skills
@@ -621,7 +622,7 @@ class AgentLoop:
     def plugin_notify(self, plugin: str, message: str, *, level: str = "info") -> None:
         if level not in ("info", "warn", "error", "dim"):
             level = "info"
-        text = f"[{plugin}] {message}" if plugin else message
+        text = redact(f"[{plugin}] {message}" if plugin else message)
         self._call_in_loop(lambda: self._sink.notice(text, level=level))
 
     def submit_plugin_prompt(self, plugin: str, text: str) -> bool:
@@ -1362,6 +1363,11 @@ class AgentLoop:
             result: ToolResult = await self._exec_with_middleware(call.name, tool, tool_input)
         except Exception as exc:
             result = ToolResult(output=f"Tool raised: {exc}", is_error=True)
+        # Mask plugin secrets (e.g. a bash `env` dump) before the output reaches the UI,
+        # hooks, the model context or an L0 spill file.
+        masked = redact(result.output) if isinstance(result.output, str) else result.output
+        if masked is not result.output:
+            result = ToolResult(output=masked, is_error=result.is_error)
         duration_ms = round((_time.perf_counter() - started_mono) * 1000.0, 1)
         self.context.record_tool_timing(call.id, started_wall, duration_ms)
 

@@ -191,7 +191,7 @@ def _normalize_settings_schema(raw: Any) -> list[dict[str, Any]]:
         if not key:
             continue
         ftype = str(item.get("type") or "string").strip().lower()
-        if ftype not in ("boolean", "string", "number", "select", "json"):
+        if ftype not in ("boolean", "string", "number", "select", "json", "secret"):
             ftype = "string"
         entry: dict[str, Any] = {
             "key": key,
@@ -205,6 +205,40 @@ def _normalize_settings_schema(raw: Any) -> list[dict[str, Any]]:
                 entry[opt_k] = item[opt_k]
         out.append(entry)
     return out
+
+
+def _schema_for(name: str, plugin: Any) -> list[dict[str, Any]]:
+    raw = BUILTIN_SETTINGS_SCHEMAS.get(name) if name in BUILTIN_SETTINGS_SCHEMAS else getattr(plugin, "settings_schema", None)
+    return _normalize_settings_schema(raw)
+
+
+def secret_fields(schema: list[dict[str, Any]]) -> list[str]:
+    return [f["key"] for f in schema if f.get("type") == "secret"]
+
+
+def _secrets_view(name: str, schema: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Per secret field: whether it is set and a masked preview -- never the value."""
+    keys = secret_fields(schema)
+    if not keys:
+        return {}
+    from ..secret_store import default_store, mask, secret_key
+    store = default_store()
+    out: dict[str, dict[str, Any]] = {}
+    for k in keys:
+        try:
+            val = store.get(secret_key(name, k))
+        except Exception:
+            val = None
+        out[k] = {"set": val is not None, "preview": mask(val)}
+    return out
+
+
+def _public_config(cfg: Any, schema: list[dict[str, Any]]) -> dict[str, Any]:
+    """Plugin config for the UI with any secret-typed keys dropped."""
+    if not isinstance(cfg, dict):
+        return {}
+    hidden = set(secret_fields(schema))
+    return {k: v for k, v in cfg.items() if k not in hidden}
 
 
 @dataclass
@@ -313,6 +347,13 @@ class AppliedPlugins:
             plugin_name=name,
             services=self.services,
         )
+        # Mask this plugin's stored secrets in tool output even if it never reads
+        # them itself (e.g. it hands them to a subprocess whose logs a tool prints).
+        for key in secret_fields(_schema_for(name, plugin)):
+            try:
+                ctx.secret(key)
+            except Exception:
+                pass
         try:
             plugin.setup(ctx)
         except Exception as exc:
@@ -642,6 +683,7 @@ def list_available_plugins(
         det = applied_details.get(name) or {}
         schema = _normalize_settings_schema(BUILTIN_SETTINGS_SCHEMAS.get(name, []))
         rows.append({
+            "secrets": _secrets_view(name, schema),
             "name": name,
             "description": BUILTIN_DESCRIPTIONS.get(name, ""),
             "builtin": True,
@@ -657,7 +699,7 @@ def list_available_plugins(
             "contributes_ui": bool(det.get("contributes_ui", False)),
             "background_tasks": int(det.get("background_tasks", 0) or 0),
             "settings_schema": schema,
-            "config": dict(per_cfg.get(name) or {}) if isinstance(per_cfg.get(name), dict) else {},
+            "config": _public_config(per_cfg.get(name), schema),
         })
 
     for p in discover_plugins(plugin_dirs=plugin_dirs):
@@ -670,6 +712,7 @@ def list_available_plugins(
         reqs = list(det.get("requires") or list(getattr(p, "requires", ()) or ()))
         schema = _normalize_settings_schema(getattr(p, "settings_schema", None))
         rows.append({
+            "secrets": _secrets_view(name, schema),
             "name": name,
             "description": doc[0] if doc else "",
             "builtin": False,
@@ -685,7 +728,7 @@ def list_available_plugins(
             "contributes_ui": bool(det.get("contributes_ui", False)),
             "background_tasks": int(det.get("background_tasks", 0) or 0),
             "settings_schema": schema,
-            "config": dict(per_cfg.get(name) or {}) if isinstance(per_cfg.get(name), dict) else {},
+            "config": _public_config(per_cfg.get(name), schema),
         })
     return rows
 

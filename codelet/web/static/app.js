@@ -3499,6 +3499,36 @@ function openPluginSettingsDetail(name) {
           if (field.placeholder) inp.placeholder = field.placeholder;
           inp.value = val != null ? String(val) : "";
           wrap.appendChild(inp);
+        } else if (ftype === "secret") {
+          const st = (p.secrets && p.secrets[key]) || { set: false, preview: "" };
+          const row = el("div", "st-pl-secret-row");
+          const inp = document.createElement("input");
+          inp.type = "password";
+          inp.className = "st-input mono";
+          inp.autocomplete = "new-password";
+          inp.dataset.plKey = key;
+          inp.dataset.plType = "secret";
+          inp.placeholder = st.set
+            ? `已设置 ${st.preview || "••••"} — 留空则保持不变`
+            : (field.placeholder || "未设置");
+          row.appendChild(inp);
+          const status = el("span", "st-pl-secret-status " + (st.set ? "set" : "unset"), st.set ? "🔒 已加密保存" : "未设置");
+          if (st.set) {
+            const clr = el("button", "btn ghost sm", "清除");
+            clr.type = "button";
+            clr.onclick = () => {
+              const on = inp.dataset.clear !== "1";
+              inp.dataset.clear = on ? "1" : "";
+              inp.disabled = on;
+              if (on) inp.value = "";
+              clr.textContent = on ? "撤销清除" : "清除";
+              status.textContent = on ? "保存后将删除" : "🔒 已加密保存";
+              status.className = "st-pl-secret-status " + (on ? "unset" : "set");
+            };
+            row.appendChild(clr);
+          }
+          row.appendChild(status);
+          wrap.appendChild(row);
         } else if (ftype === "json") {
           const ta = document.createElement("textarea");
           ta.className = "st-pl-json";
@@ -3565,9 +3595,15 @@ function collectPluginSettingsForm(plugin) {
     });
   }
   const controls = [...(form ? form.querySelectorAll("[data-pl-key]") : [])];
+  const secrets = {};
   for (const ctl of controls) {
     const key = ctl.dataset.plKey;
     const ftype = ctl.dataset.plType;
+    if (ftype === "secret") {
+      if (ctl.dataset.clear === "1") secrets[key] = null;          // delete
+      else if (ctl.value !== "") secrets[key] = ctl.value;         // replace; empty = keep
+      continue;
+    }
     if (ftype === "boolean") {
       out[key] = Boolean(ctl.checked);
     } else if (ftype === "number") {
@@ -3590,7 +3626,7 @@ function collectPluginSettingsForm(plugin) {
       if (raw !== "") out[key] = raw;
     }
   }
-  return { config: out };
+  return { config: out, secrets };
 }
 
 function setAboutFeedback(msg, kind = "") { setBoxFeedback("st-about-feedback", msg, kind); }
@@ -4233,7 +4269,7 @@ $("st-pl-denable")?.addEventListener("change", () => {
   send({ type: "set_plugin_enabled", name: activeSettingsPlugin, enabled: on });
 });
 
-async function submitPluginConfig(name, config, okMessage) {
+async function submitPluginConfig(name, config, okMessage, secrets = null) {
   const saveBtn = $("st-pl-save");
   const resetBtn = $("st-pl-reset");
   if (saveBtn) saveBtn.disabled = true;
@@ -4243,7 +4279,7 @@ async function submitPluginConfig(name, config, okMessage) {
     const r = await (await fetch("/api/settings/plugin", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, config }),
+      body: JSON.stringify(secrets && Object.keys(secrets).length ? { name, config, secrets } : { name, config }),
     })).json();
     if (!r.ok) {
       setPluginFeedback("✕ " + (r.error || "保存失败"), "err");
@@ -4274,7 +4310,7 @@ $("st-pl-save")?.addEventListener("click", async () => {
     setPluginFeedback("✕ " + collected.error, "err");
     return;
   }
-  await submitPluginConfig(plugin.name, collected.config);
+  await submitPluginConfig(plugin.name, collected.config, undefined, collected.secrets);
 });
 
 $("st-pl-reset")?.addEventListener("click", async () => {

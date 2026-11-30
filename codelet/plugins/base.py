@@ -29,6 +29,12 @@ Plugin API v2 (feature-detect with `ctx.has("<capability>")`):
   - `set_theme(tokens, mode=..)`   -- override CSS design tokens (colors, fonts)
   - `add_css(css)`                 -- inject a stylesheet into the Web UI
   - `data_dir` / `file_data_uri()` -- per-plugin storage folder, inline logo files
+
+Plugin API v3:
+
+  - settings_schema `{"type": "secret"}` -- stored encrypted (DPAPI / keychain), never
+                                      in settings.json, masked in the Settings UI
+  - `secret(key)` / `secret_env(map)` -- read a secret, or build env vars for a subprocess
 """
 from __future__ import annotations
 
@@ -207,6 +213,35 @@ class PluginContext:
         text = _rt.validate_css(css)
         if text.strip():
             self.ui["css"].append(text)
+
+    # ------------------------------------------------------------------ v3: secrets
+
+    def _secret_store(self) -> Any:
+        store = getattr(self.host, "secret_store", None)
+        if store is None:
+            from ..secret_store import default_store
+            store = default_store()
+        return store
+
+    def secret(self, key: str) -> str | None:
+        """Value of this plugin's `"type": "secret"` setting `key` (None if unset).
+        Decrypted on demand; also registered for redaction so it never shows up
+        in tool outputs / notices that reach the model or the transcript."""
+        from ..secret_store import register_redaction, secret_key
+        value = self._secret_store().get(secret_key(self.plugin_name, key))
+        register_redaction(value)
+        return value
+
+    def secret_env(self, mapping: dict[str, str]) -> dict[str, str]:
+        """Build env vars for a subprocess from secrets: `{"SMTP_PASSWORD": "smtp_password"}`
+        -> `{"SMTP_PASSWORD": "<decrypted>"}` (unset secrets are omitted). Merge with
+        `os.environ` yourself: `subprocess.run(..., env={**os.environ, **ctx.secret_env(...)})`."""
+        env: dict[str, str] = {}
+        for var, key in (mapping or {}).items():
+            value = self.secret(key)
+            if value is not None:
+                env[str(var)] = value
+        return env
 
     @staticmethod
     def file_data_uri(path: str | Path) -> str:

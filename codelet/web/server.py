@@ -2564,6 +2564,30 @@ def create_app(
         if not isinstance(raw_cfg, dict):
             return JSONResponse({"ok": False, "error": "Plugin config must be a JSON object"}, status_code=400)
 
+        # Secret-typed fields go to the encrypted store, never into settings.json.
+        from ..plugins.loader import secret_fields
+        from ..secret_store import default_store, register_redaction, secret_key
+        row = next((p for p in _plugins_settings_view() if p.get("name") == name), None)
+        secret_keys = set(secret_fields((row or {}).get("settings_schema") or []))
+        raw_secrets = body.get("secrets") or {}
+        if not isinstance(raw_secrets, dict):
+            return JSONResponse({"ok": False, "error": "secrets must be an object"}, status_code=400)
+        unknown = [k for k in raw_secrets if k not in secret_keys]
+        if unknown:
+            return JSONResponse({"ok": False, "error": f"Not secret fields of {name}: {', '.join(unknown)}"},
+                                status_code=400)
+        store = default_store()
+        try:
+            for k, v in raw_secrets.items():
+                if v is None or (isinstance(v, str) and v == ""):
+                    store.delete(secret_key(name, k))          # explicit clear
+                else:
+                    store.set(secret_key(name, k), str(v))
+                    register_redaction(str(v))
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": f"Could not save secret: {exc}"}, status_code=500)
+        raw_cfg = {k: v for k, v in raw_cfg.items() if k not in secret_keys}
+
         user_raw = _read_user_settings_raw()
         u_plugins = dict(user_raw.get("plugins") or {}) if isinstance(user_raw.get("plugins"), dict) else {}
         u_cfg_map = dict(u_plugins.get("config") or {}) if isinstance(u_plugins.get("config"), dict) else {}
