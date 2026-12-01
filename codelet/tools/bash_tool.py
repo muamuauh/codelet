@@ -14,6 +14,8 @@ the system prompt's Environment section says which shell is really behind it.
 """
 from __future__ import annotations
 
+from .. import workspace as _ws
+
 import base64
 import locale
 import os
@@ -197,6 +199,7 @@ class BashTool(Tool):
                 if kind == "pwsh":
                     proc = subprocess.Popen(
                         _pwsh_argv(exe, command),
+                        cwd=str(_ws.current()),
                         stdout=out_f,
                         stderr=err_f,
                         stdin=subprocess.DEVNULL,
@@ -205,6 +208,7 @@ class BashTool(Tool):
                     proc = subprocess.Popen(
                         command,
                         shell=True,
+                        cwd=str(_ws.current()),
                         stdout=out_f,
                         stderr=err_f,
                         stdin=subprocess.DEVNULL,

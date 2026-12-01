@@ -19,6 +19,8 @@ inspect, edit, or delete under the evolved directory.
 """
 from __future__ import annotations
 
+from ... import workspace as _ws
+
 import keyword
 import re
 import textwrap
@@ -419,7 +421,7 @@ class CreatePluginPackTool(Tool):
         }
 
     def _base_dir(self) -> Path:
-        return self._plugins_dir if self._plugins_dir is not None else (Path.cwd() / ".codelet" / "plugins")
+        return self._plugins_dir if self._plugins_dir is not None else (_ws.current() / ".codelet" / "plugins")
 
     def _mount_report(self, pack: str) -> str:
         """What the mount actually registered -- so no extra round-trip is needed to check."""

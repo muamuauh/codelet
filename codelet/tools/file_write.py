@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .. import workspace as _ws
+
 import difflib
 from pathlib import Path
 from typing import Any
@@ -31,7 +33,7 @@ class FileWriteTool(Tool):
         }
 
     def preview_diff(self, params: dict[str, Any]) -> str | None:
-        path = Path(params.get("path", "")).expanduser()
+        path = _ws.resolve(params.get("path", ""))
         proposed = params.get("content", "") or ""
         try:
             existing = path.read_text(encoding="utf-8") if path.is_file() else ""
@@ -48,7 +50,7 @@ class FileWriteTool(Tool):
         return diff or f"(no diff -- writing identical content to {path})"
 
     def execute(self, params: dict[str, Any]) -> ToolResult:
-        filepath = Path(params["path"]).expanduser()
+        filepath = _ws.resolve(params["path"])
         content = params.get("content", "")
         try:
             filepath.parent.mkdir(parents=True, exist_ok=True)

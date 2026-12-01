@@ -23,6 +23,8 @@ Example file `commands/audit.md`:
 """
 from __future__ import annotations
 
+from .. import workspace as _ws
+
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -95,7 +97,7 @@ def load_commands(
         user_dir = Path(user_dir)
 
     if project_dir is None:
-        project_dir = Path.cwd()
+        project_dir = _ws.current()
     else:
         project_dir = Path(project_dir)
     project_commands = project_dir / ".codelet" / "commands"

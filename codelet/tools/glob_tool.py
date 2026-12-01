@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .. import workspace as _ws
+
 from pathlib import Path
 from typing import Any
 
@@ -38,7 +40,7 @@ class GlobTool(Tool):
 
     def execute(self, params: dict[str, Any]) -> ToolResult:
         pattern = params["pattern"]
-        directory = Path(params.get("directory", ".")).expanduser().resolve()
+        directory = _ws.resolve(params.get("directory", ".")).resolve()
 
         if not directory.is_dir():
             return ToolResult(output=f"Error: directory not found: {directory}", is_error=True)

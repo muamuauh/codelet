@@ -12,6 +12,8 @@ retrieval (no embedding API); the index rebuilds when the workspace changes.
 """
 from __future__ import annotations
 
+from ... import workspace as _ws
+
 import math
 import os
 import re
@@ -195,7 +197,7 @@ class RagPlugin:
             ctx.on_user_prompt(self._inject)
 
     def get_index(self) -> RagIndex:
-        cwd = os.getcwd()
+        cwd = str(_ws.current())
         if self._index is None or self._index_cwd != cwd:
             self._index = RagIndex(
                 cwd,

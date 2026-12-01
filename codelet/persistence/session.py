@@ -33,6 +33,8 @@ touched from this working directory" separately from the global list.
 """
 from __future__ import annotations
 
+from .. import workspace as _ws
+
 import json
 import os
 import secrets
@@ -76,6 +78,9 @@ class SessionStore:
         self.project_dir = project_dir
         self.created_at = created_at if (isinstance(created_at, str) and created_at.strip()) else _utcnow_iso()
         self.title: str | None = title.strip() if isinstance(title, str) and title.strip() else None
+        # Extra top-level snapshot fields owned by the caller, e.g. a plugin-owned
+        # session's `owner` and display-only `plugin_notes`.
+        self.extra: dict[str, Any] = {}
 
     @property
     def path(self) -> Path:
@@ -83,13 +88,14 @@ class SessionStore:
 
     def record(self, agent: "AgentLoop", *, initial_prompt: str | None = None) -> Path:
         """Atomically write a snapshot of `agent` to disk."""
-        workspace = str(self.project_dir.parent.resolve()) if self.project_dir is not None else os.getcwd()
+        workspace = str(self.project_dir.parent.resolve()) if self.project_dir is not None else str(_ws.current())
         summary = self.title
         if not summary:
             summary = _summarize(agent.context.messages)
         if not summary and initial_prompt:
             summary = _summarize([{"role": "user", "content": initial_prompt}])
         snapshot = _serialize(agent, self.id, self.created_at, workspace=workspace, summary=summary)
+        snapshot.update(self.extra)
         path = _write_atomic(self.path, snapshot)
         if self.project_dir is not None:
             # Best-effort: a broken registry must never sink the real save.
@@ -147,6 +153,7 @@ def list_sessions(base_dir: Path | None = None) -> list[dict[str, Any]]:
             "created_at": data.get("created_at"),
             "updated_at": data.get("updated_at"),
             "message_count": len(data.get("messages") or []),
+            "owner": data.get("owner") or None,
         })
     out.sort(key=lambda d: d.get("updated_at") or "", reverse=True)
     return out
@@ -296,7 +303,7 @@ def _candidate_project_dirs(project_dir: Path | None, snap_workspace: str | None
 # ---------- project-local session registry ----------
 
 def _project_dir_or_cwd(project_dir: Path | None) -> Path:
-    return Path(project_dir) if project_dir is not None else (Path.cwd() / ".codelet")
+    return Path(project_dir) if project_dir is not None else (_ws.current() / ".codelet")
 
 
 def _registry_path(project_dir: Path | None) -> Path:
@@ -368,7 +375,7 @@ def _serialize(
         "id": session_id,
         "created_at": created_at,
         "updated_at": _utcnow_iso(),
-        "workspace": workspace if workspace is not None else os.getcwd(),
+        "workspace": workspace if workspace is not None else str(_ws.current()),
         "model": cfg.model,
         "provider": cfg.provider.value,
         "profile": cfg.profile_name,

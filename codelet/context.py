@@ -43,6 +43,8 @@ a list of content blocks (text / tool_use / tool_result).
 """
 from __future__ import annotations
 
+from . import workspace as _ws
+
 import copy
 import re
 import tempfile
@@ -745,7 +747,7 @@ async def _summarize(client: "LLMClient", middle: list[dict[str, Any]], config: 
 def load_project_instructions(project_dir: str | Path | None = None) -> str:
     """Load CLAUDE.md from the project root (if present)."""
     if project_dir is None:
-        project_dir = Path.cwd()
+        project_dir = _ws.current()
     else:
         project_dir = Path(project_dir)
 

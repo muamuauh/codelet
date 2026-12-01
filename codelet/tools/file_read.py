@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .. import workspace as _ws
+
 from pathlib import Path
 from typing import Any
 
@@ -50,7 +52,7 @@ class FileReadTool(Tool):
         }
 
     def execute(self, params: dict[str, Any]) -> ToolResult:
-        filepath = Path(params["path"]).expanduser()
+        filepath = _ws.resolve(params["path"])
         if not filepath.exists():
             return ToolResult(output=f"Error: file not found: {filepath}", is_error=True)
         if not filepath.is_file():

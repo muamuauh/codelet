@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .. import workspace as _ws
+
 import re
 import shutil
 import subprocess
@@ -41,7 +43,7 @@ class GrepTool(Tool):
 
     def execute(self, params: dict[str, Any]) -> ToolResult:
         pattern = params["pattern"]
-        search_path = Path(params.get("path", ".")).expanduser().resolve()
+        search_path = _ws.resolve(params.get("path", ".")).resolve()
         include = params.get("include")
 
         if shutil.which("rg"):

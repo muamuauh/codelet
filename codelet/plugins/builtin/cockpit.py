@@ -12,6 +12,8 @@ Ported from Agy Cockpit and tailored natively to codelet:
 """
 from __future__ import annotations
 
+from ... import workspace as _ws
+
 import json
 import os
 import time
@@ -474,7 +476,7 @@ class CockpitPlugin:
 
         def _on_record(row: Any) -> None:
             store.record({
-                "project": os.path.basename(os.getcwd()) or os.getcwd(),
+                "project": _ws.current().name or str(_ws.current()),
                 "model": row.model or ctx.host.config.model,
                 "input_tokens": row.input_tokens,          # total prompt: uncached + cache read + cache write
                 "cache_read_tokens": row.cache_read_tokens,

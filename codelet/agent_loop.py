@@ -44,6 +44,7 @@ from .llm.base import LLMClient, LLMResponse, ToolCall
 from .llm.factory import build_client
 from .permissions import PermissionGate
 from .secret_store import redact
+from . import workspace as _ws
 from .plugins.base import TurnPolicy
 from .plugins.loader import AppliedPlugins, apply_plugins, list_available_plugins
 from .skills.loader import SkillIndex, load_skills
@@ -133,6 +134,30 @@ class PromptBlocked(RuntimeError):
     """Raised when a UserPromptSubmit hook rejects the input."""
 
 
+def _in_workspace(fn):
+    """Run an AgentLoop method with the agent's own workspace active (sync or async)."""
+    import functools
+
+    if inspect.iscoroutinefunction(fn):
+        @functools.wraps(fn)
+        async def _aw(self, *a, **kw):
+            token = _ws.set(self.workspace)
+            try:
+                return await fn(self, *a, **kw)
+            finally:
+                _ws.reset(token)
+        return _aw
+
+    @functools.wraps(fn)
+    def _w(self, *a, **kw):
+        token = _ws.set(self.workspace)
+        try:
+            return fn(self, *a, **kw)
+        finally:
+            _ws.reset(token)
+    return _w
+
+
 class AgentLoop:
     def __init__(
         self,
@@ -149,8 +174,23 @@ class AgentLoop:
         confirm_callback: "ConfirmCallback | None" = None,
         ask_user_callback: "Callable[[list[dict[str, Any]]], Any] | None" = None,
         trajectory: Trajectory | None = None,
+        workspace: "str | Path | None" = None,
         _is_subagent: bool = False,
     ) -> None:
+        # The directory this agent works in. Set as the active workspace for every
+        # turn (see codelet.workspace), so file tools, shell commands and project
+        # lookups never depend on the process cwd -- sessions in different
+        # workspaces can run concurrently.
+        self.workspace: Path = Path(workspace).resolve() if workspace else _ws.current()
+        _ws_token = _ws.set(self.workspace)
+        try:
+            self._init(config, registry, client, console, sink, skill_index, todo_store, allowed_tools,
+                       hook_runner, telemetry, confirm_callback, ask_user_callback, trajectory, _is_subagent)
+        finally:
+            _ws.reset(_ws_token)
+
+    def _init(self, config, registry, client, console, sink, skill_index, todo_store, allowed_tools,  # noqa: PLR0913
+              hook_runner, telemetry, confirm_callback, ask_user_callback, trajectory, _is_subagent) -> None:
         self.config = config or Config()
         # Per-step record (evals, `--trace`). None = off; every call site is a
         # no-op then. Subagents get a child view from the SubAgent runner.
@@ -266,6 +306,14 @@ class AgentLoop:
         return asyncio.run(self.run_async(user_message))
 
     async def run_async(self, user_message: str, images: list[dict[str, Any]] | None = None) -> str:
+        """Run one user turn inside this agent's workspace (see `_run_turn`)."""
+        token = _ws.set(self.workspace)
+        try:
+            return await self._run_turn(user_message, images)
+        finally:
+            _ws.reset(token)
+
+    async def _run_turn(self, user_message: str, images: list[dict[str, Any]] | None = None) -> str:
         """Run one user turn. `images` are Anthropic-shaped image content blocks
         (`{"type":"image","source":{...}}`) attached to the user message for
         vision-capable models."""
@@ -557,6 +605,7 @@ class AgentLoop:
         self._plugin_commands = dict(applied.commands)
         self._turn_policies = list(applied.turn_policies)
 
+    @_in_workspace
     def mount_plugin(
         self,
         name: str,
@@ -686,6 +735,7 @@ class AgentLoop:
                 "error": f"{type(exc).__name__}: {exc}",
             }
 
+    @_in_workspace
     def reload_skills(self) -> list[str]:
         """Hot-reload disk skills + active plugin skills and refresh system prompt.
 
@@ -722,6 +772,7 @@ class AgentLoop:
         except Exception as exc:
             return f"/{name} failed: {exc}"
 
+    @_in_workspace
     def activate_plugin_file(self, path: "Path") -> list[str]:
         """Load a single plugin file and apply it to this LIVE loop, then rebuild
         the system prompt so the model sees any new tools on its next turn.
@@ -760,6 +811,7 @@ class AgentLoop:
         self._tool_middleware = list(parent._tool_middleware)
         self._plugin_commands = dict(parent._plugin_commands)
 
+    @_in_workspace
     def rebuild_system_prompt(self) -> None:
         """(Re)build the system prompt from the current registry/mode/model, plus
         any plugin-contributed sections. Callers use this after a runtime switch."""
@@ -801,12 +853,14 @@ class AgentLoop:
             for t in self.todo_store.todos
         ]
 
+    @_in_workspace
     async def compact_now(self, focus: str = "") -> dict[str, Any]:
         """Manually compact conversation context (used by /compact & Cockpit)."""
         return await self.context.force_compact(
             self.client, pinned=self._pinned_state(), focus=focus
         )
 
+    @_in_workspace
     async def ask_btw(
         self,
         question: str,

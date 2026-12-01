@@ -912,6 +912,8 @@ function render(ev) {
     case "todos": return renderTodos(ev.todos || []);
     case "cockpit": return onCockpit(ev);
     case "panels": return syncPluginPanels(ev.panels || []);
+    case "managed_sessions": return onManagedSessions(ev);
+    case "plugin_note": return addPluginNote(ev);
     case "external_prompt": return onExternalPrompt(ev);
     case "panel_data": return renderPluginPanelData(ev);
     case "ui_action": return onUiAction(ev);
@@ -2442,6 +2444,7 @@ function onResumed(ev) {
   let lastPlanCandidate = null;
   (ev.messages || []).forEach((m) => {
     if (m.role === "compaction") { addCompactionMarker(m.text || "", m.ts || 0); return; }
+    if (m.role === "plugin_note") { addPluginNote(m); return; }
     if (m.role === "auto_continue") {
       transcript.appendChild(el("div", "note dim", "↻ " + t("turn.auto_continue_marker").replace("{x}", m.text || "")));
       return;
@@ -2942,10 +2945,52 @@ function startInlineRename(li, r) {
   };
   inp.onblur = () => finish(true);
 }
+// ---------- managed (plugin-owned) sessions ----------
+let managedSessions = new Map();          // id -> {owner, busy, attention, unread, title, ...}
+function syncManagedSessions(list) {
+  managedSessions = new Map((Array.isArray(list) ? list : []).map((m) => [m.id, m]));
+  (Array.isArray(list) ? list : []).forEach((m) => { if (m.busy) runningSessions.add(m.id); });
+  highlight();
+}
+function showToast(message, { onClick = null, level = "info" } = {}) {
+  let box = $("app-toasts");
+  if (!box) { box = el("div", "app-toasts"); box.id = "app-toasts"; document.body.appendChild(box); }
+  const t = el("div", "app-toast " + level, message);
+  if (onClick) { t.classList.add("clickable"); t.onclick = () => { onClick(); t.remove(); }; }
+  box.appendChild(t);
+  setTimeout(() => t.remove(), 12000);
+}
+function onManagedSessions(ev) {
+  syncManagedSessions(ev.sessions || []);
+  const a = ev.attention;
+  if (a && a.id !== activeSession) {
+    const msg = currentLang === "en"
+      ? `⚠ ${a.title} (${a.owner}) needs your approval — click to open`
+      : `⚠「${a.title}」（${a.owner}）需要你审批 —— 点击打开`;
+    showToast(msg, { level: "warn", onClick: () => { activeSession = a.id; send({ type: "resume", id: a.id }); highlight(); } });
+    try {
+      if (window.Notification && Notification.permission === "granted") new Notification("codelet", { body: msg });
+    } catch (_) {}
+  }
+}
+function addPluginNote(n) {
+  const box = el("div", "plugin-note " + (n.level || "info"));
+  const head = el("span", "pn-src", "⚙ " + (n.source || "plugin"));
+  box.appendChild(head);
+  if (n.ts) box.appendChild(el("span", "pn-time mono", fmtClockTime(n.ts)));
+  const body = el("div", "pn-body md");
+  body.innerHTML = renderMarkdown(n.text || "");
+  box.appendChild(body);
+  transcript.appendChild(box);
+  toggleEmpty();
+  if (atBottom()) scroll();
+}
+
 function buildSessionRow(r) {
   const li = el("li", "session");
   const main = el("div", "s-main");
-  main.appendChild(el("span", "title", r.title || r.summary || "(untitled)"));
+  const titleEl = el("span", "title", r.title || r.summary || "(untitled)");
+  main.appendChild(titleEl);
   const startRaw = r.created_at || r.updated_at;
   const when = fmtSessionTime(startRaw);
   const metaEl = el("span", "meta", `${when}${when ? " · " : ""}${r.message_count ?? "?"} msgs`);
@@ -2953,6 +2998,11 @@ function buildSessionRow(r) {
   if (r.created_at) tips.push(`开始: ${fmtFullDateTime(r.created_at)}`);
   if (r.updated_at && r.updated_at !== r.created_at) tips.push(`更新: ${fmtFullDateTime(r.updated_at)}`);
   if (tips.length) metaEl.title = tips.join("\n");
+  if (r.owner) {
+    const badge = el("span", "s-owner", "⚙ " + r.owner);
+    badge.title = currentLang === "en" ? "Plugin-owned session: keeps running in the background" : "插件专属会话：在后台持续运行";
+    metaEl.prepend(badge);
+  }
   main.appendChild(metaEl);
   main.onclick = () => { activeSession = r.id; send({ type: "resume", id: r.id }); highlight(); };
   const acts = el("div", "s-acts");
@@ -2971,6 +3021,7 @@ function buildSessionRow(r) {
 }
 async function loadSessions() {
   const s = await safe("/api/sessions");
+  if (s && Array.isArray(s.managed)) syncManagedSessions(s.managed);
   const ul = $("sessions"); ul.innerHTML = "";
   const groups = (s && Array.isArray(s.groups) && s.groups.length) ? s.groups : null;
   cockpitSessionGroups = groups || [];
@@ -3047,6 +3098,9 @@ function highlight() {
   $("sessions").querySelectorAll("li.session").forEach((li) => {
     li.classList.toggle("active", li._id === activeSession);
     li.classList.toggle("running", runningSessions.has(li._id));
+    const m = managedSessions.get(li._id);
+    li.classList.toggle("attention", Boolean(m && m.attention));
+    li.classList.toggle("unread", Boolean(m && m.unread && li._id !== activeSession));
   });
 }
 

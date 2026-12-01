@@ -16,6 +16,8 @@ container or WSL/rootless backend, this is the seam to extend.
 """
 from __future__ import annotations
 
+from ... import workspace as _ws
+
 import os
 import shutil
 import subprocess
@@ -63,7 +65,7 @@ class SandboxTool(Tool):
         if shutil.which("docker") is None:
             return ToolResult(output="Sandbox unavailable: docker not found on PATH.", is_error=True)
 
-        workspace = os.getcwd()
+        workspace = str(_ws.current())
         argv = ["docker", "run", "--rm", "-i"]
         if not self._network:
             argv += ["--network", "none"]

@@ -15,6 +15,8 @@ plugins and tracks a reversible `PluginHandle` per plugin so `unmount()` /
 """
 from __future__ import annotations
 
+from .. import workspace as _ws
+
 import importlib
 import importlib.util
 import sys
@@ -397,6 +399,16 @@ class AppliedPlugins:
         self.skipped.pop(name, None)
         self.handles[name] = handle
         self.rebuild_aggregates()
+        # App scope (API v4): a plugin defining setup_app gets ONE instance per backend.
+        inner = getattr(plugin, "_inner", None) or plugin
+        if host is not None and hasattr(inner, "setup_app"):
+            from .app import get_host
+            app_host = get_host()
+            if app_host is not None:
+                try:
+                    app_host.ensure(name, plugin, workspace=_ws.current(), config=effective)
+                except Exception as exc:
+                    _warn(f"plugin '{name}' app scope failed to start: {exc}")
         return handle
 
     def unmount(self, name: str, registry: ToolRegistry) -> list[str]:
@@ -535,7 +547,7 @@ def discover_plugins(
 
     # 2. local files & directory bundle plugins (`*.py` and `<name>/`)
     dirs = plugin_dirs if plugin_dirs is not None else [
-        Path.cwd() / ".codelet" / "plugins",
+        _ws.current() / ".codelet" / "plugins",
         Path.home() / ".codelet" / "plugins",
     ]
     for base in dirs:

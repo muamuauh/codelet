@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .. import workspace as _ws
+
 import difflib
 from pathlib import Path
 from typing import Any
@@ -99,7 +101,7 @@ class FileEditTool(Tool):
         }
 
     def preview_diff(self, params: dict[str, Any]) -> str | None:
-        path = Path(params.get("path", "")).expanduser()
+        path = _ws.resolve(params.get("path", ""))
         if not path.is_file():
             return f"(cannot preview: {path} not found)"
         try:
@@ -124,7 +126,7 @@ class FileEditTool(Tool):
         return diff or f"(no diff -- the edits do not change {path})"
 
     def execute(self, params: dict[str, Any]) -> ToolResult:
-        filepath = Path(params["path"]).expanduser()
+        filepath = _ws.resolve(params["path"])
         if not filepath.exists():
             return ToolResult(output=f"Error: file not found: {filepath}", is_error=True)
         edits, err = _normalize_edits(params)

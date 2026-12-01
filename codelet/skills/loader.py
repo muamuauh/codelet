@@ -20,6 +20,8 @@ and is fetched on demand. This keeps cold context small.
 """
 from __future__ import annotations
 
+from .. import workspace as _ws
+
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -199,7 +201,7 @@ def load_skills(
         user_dir = Path(user_dir)
 
     if project_dir is None:
-        project_dir = Path.cwd()
+        project_dir = _ws.current()
     else:
         project_dir = Path(project_dir)
     project_skills = project_dir / ".codelet" / "skills"

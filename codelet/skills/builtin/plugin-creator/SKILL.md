@@ -43,7 +43,7 @@ class MyPlugin:
     description = "One-line summary shown in the sidebar."
     requires: tuple[str, ...] = ()     # other plugins that must be enabled first (e.g. ("memory",))
     conflicts: tuple[str, ...] = ()    # plugins that cannot be active at the same time
-    min_api_version = 3                # optional: refuse to load on older codelet builds (3 = secrets)
+    min_api_version = 4                # optional: refuse older codelet builds (3 = secrets, 4 = setup_app / sessions)
     settings_schema = [                # optional: auto-rendered form in Settings → Plugins
         {"key": "interval", "label": "Refresh (s)", "type": "number", "default": 60, "min": 5},
         {"key": "symbols", "label": "Symbols", "type": "string", "default": "AAPL,MSFT"},
@@ -123,6 +123,42 @@ Every declared secret is registered for redaction: if it ever appears in a tool 
 from `.env`: move non-secret values into normal fields and tell the user to enter the
 secret ones in Settings → Plugins (or call the plugin's own import command), then delete
 the `.env`.
+
+### App scope & plugin-owned sessions (v4) — schedulers, duty officers
+`setup(ctx)` runs once **per conversation** (and per browser tab). Anything long-lived —
+schedulers, watchers, a "duty" loop — belongs in **`setup_app(app)`**, which runs **once
+per backend**: started when the plugin is first mounted, restarted when its source file
+or settings change, stopped when the user disables it, and restored automatically when
+codelet starts again (even before any window is open). Not called in the CLI.
+```python
+class QuantOps:
+    name = "quant-ops"
+    min_api_version = 4
+
+    def setup(self, ctx):                       # per conversation: tools / panels / commands
+        ctx.register_command("ops", lambda a: "...")
+
+    def setup_app(self, app):                   # once per backend
+        s = app.session("duty", title="Quant Ops 值守", mode="auto")   # created once, then reused
+        def tick(task):
+            s.note("✅ preflight ok")           # progress line: shown to the user, NOT sent to the model
+            if failed:
+                s.submit_prompt("Preflight failed: ... investigate and fix")   # wakes the agent there
+        app.background(tick, interval=300)
+```
+- `app.session(key="main", *, workspace=None, title=None, mode="auto")` → a **managed
+  conversation** in `workspace` (default: the workspace the plugin was enabled in). It runs
+  whether or not anyone is viewing it, appears in the sidebar with a `⚙ <plugin>` badge and
+  an unread dot, and the user can open it and chat there. `mode` only applies when the
+  session is first created; the user can change it later.
+- `SessionHandle`: `.note(text, level="info")`, `.submit_prompt(text)` (queued while busy),
+  `.id`, `.busy` — all thread-safe (call them from `app.background` threads).
+- In `ask`/`normal` mode a woken turn that needs approval **waits** (no timeout); the
+  session is flagged in every sidebar and a toast asks the user to open it.
+- `app` also has `config` (same loading rules as `ctx.config`), `secret()`, `secret_env()`,
+  `notify(msg)` (a notice in every open window), `background()`, `on_dispose()`,
+  `data_dir`, `workspace`, `has()`.
+- Keep `setup_app` fast and side-effect free besides starting work; never block it.
 
 ### Runtime (v2)
 | Call | Effect |

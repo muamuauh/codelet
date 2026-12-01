@@ -6,6 +6,8 @@ bodies stay behind the `skill` tool.
 """
 from __future__ import annotations
 
+from . import workspace as _ws
+
 import os
 from pathlib import Path
 
@@ -91,7 +93,7 @@ def environment_section(cwd: str | Path | None = None, shell: str | None = None)
     """
     from .tools.bash_tool import resolve_shell
 
-    here = Path(cwd or os.getcwd())
+    here = Path(cwd) if cwd else _ws.current()
     kind = shell or resolve_shell()[0]
     in_git = any((d / ".git").exists() for d in (here, *here.parents))
     shell = {

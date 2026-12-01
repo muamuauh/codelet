@@ -1523,3 +1523,21 @@ sup.plan-hl-tag.submitted {
 .st-pl-secret-status { font-size: 12px; white-space: nowrap; }
 .st-pl-secret-status.set { color: var(--ok); }
 .st-pl-secret-status.unset { color: var(--faint); }
+
+/* Managed (plugin-owned) sessions: sidebar badge + attention/unread, notes, toasts */
+.session .s-owner { font-size: 10.5px; font-weight: 600; color: var(--info); margin-right: 5px; padding: 0 4px;
+  border: 1px solid color-mix(in srgb, var(--info) 35%, transparent); border-radius: 4px; vertical-align: 1px; }
+.session.unread .title { font-weight: 700; }
+.session.unread .title::after { content: " •"; color: var(--accent); }
+.session.attention { box-shadow: inset 3px 0 0 var(--warn); }
+.session.attention .title::after { content: " ⚠"; color: var(--warn); }
+.plugin-note { margin: 8px 0; padding: 8px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--panel-2); font-size: 13.5px; }
+.plugin-note.warn { border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
+.plugin-note.error { border-color: color-mix(in srgb, var(--err) 45%, transparent); }
+.plugin-note .pn-src { font-weight: 600; color: var(--info); margin-right: 8px; }
+.plugin-note .pn-time { color: var(--faint); font-size: 11.5px; }
+.plugin-note .pn-body { margin-top: 4px; }
+.app-toasts { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 1000; max-width: min(420px, calc(100vw - 32px)); }
+.app-toast { background: var(--panel); border: 1px solid var(--border-strong); border-radius: 10px; padding: 10px 12px; box-shadow: var(--shadow); font-size: 13.5px; }
+.app-toast.warn { border-left: 3px solid var(--warn); }
+.app-toast.clickable { cursor: pointer; }

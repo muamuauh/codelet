@@ -68,6 +68,8 @@ from ..settings import (
     resolve_profile,
 )
 from ..skills.loader import load_skills
+from ..plugins.app import AppPluginHost, get_host as get_app_host, set_host as set_app_host
+from .managed import ManagedSession, ManagedSessionManager
 from ..slash.loader import expand_command, load_commands
 from ..system_prompt import build_system_prompt
 
@@ -492,8 +494,13 @@ class Connection:
         ws: WebSocket,
         settings: dict[str, Any],
         catalog: ModelCatalog | None = None,
+        managed: "ManagedSessionManager | None" = None,
     ) -> None:
         self.ws = ws
+        # App-level managed sessions (plugin-owned, run without a viewer) and the one
+        # this connection is currently looking at, if any.
+        self.managed_mgr = managed
+        self.managed: "ManagedSession | None" = None
         self.settings = dict(settings)
         raw_plugins = settings.get("plugins") or {}
         self._base_plugins_enabled: list[str] | None = (
@@ -530,9 +537,23 @@ class Connection:
 
     def _running_session_ids(self) -> list[str]:
         ids = list(self._bg_sessions.keys())
+        if self.managed_mgr is not None:
+            ids.extend(i for i in self.managed_mgr.running_ids() if i not in ids)
         if self.busy and self.store is not None and self.store.id not in ids:
             ids.append(self.store.id)
         return ids
+
+    def _leave_managed(self) -> bool:
+        """Stop viewing a managed session. It keeps running; never dispose its agent."""
+        ms = self.managed
+        if ms is None:
+            return False
+        ms.detach(self.outbound)
+        self.managed = None
+        self.sink = WebSocketSink(self.outbound)
+        self.busy = False
+        self._active_turn_task = None
+        return True
 
     def _detach_foreground_if_busy(self) -> bool:
         """Move an actively running foreground turn into `_bg_sessions` so switching
@@ -818,14 +839,21 @@ class Connection:
             fut = self.pending.get(str(frame.get("id")))
             if fut is not None and not fut.done():
                 fut.set_result(kind == "approve")
+            elif self.managed_mgr is not None:
+                for ms in list(self.managed_mgr.sessions.values()):
+                    if ms.resolve(str(frame.get("id")), kind == "approve"):
+                        break
         elif kind == "answer_question":
             fut = self.pending_questions.get(str(frame.get("id")))
+            raw_ans = frame.get("answers")
+            answer = {"skipped": bool(frame.get("skipped", False)),
+                      "answers": raw_ans if isinstance(raw_ans, dict) else {}}
             if fut is not None and not fut.done():
-                raw_ans = frame.get("answers")
-                fut.set_result({
-                    "skipped": bool(frame.get("skipped", False)),
-                    "answers": raw_ans if isinstance(raw_ans, dict) else {},
-                })
+                fut.set_result(answer)
+            elif self.managed_mgr is not None:
+                for ms in list(self.managed_mgr.sessions.values()):
+                    if ms.resolve(str(frame.get("id")), answer):
+                        break
         elif kind == "set_mode":
             self._set_mode(str(frame.get("mode", "")))
         elif kind == "set_effort":
@@ -957,6 +985,12 @@ class Connection:
             self.send({"type": "sessions_changed", "active_session_id": self.store.id if self.store is not None else None})
 
     def _delete_session(self, sid: str) -> None:
+        ms = self.managed_mgr.get(sid) if (sid and self.managed_mgr is not None) else None
+        if ms is not None:
+            self.send({"type": "notice", "level": "warn",
+                       "message": f"「{ms.title}」is managed by the {ms.owner} plugin; disable the plugin "
+                                  "first to delete this conversation."})
+            return
         if sid:
             with contextlib.suppress(Exception):
                 delete_session(sid, project_dir=Path.cwd() / ".codelet")
@@ -1044,6 +1078,10 @@ class Connection:
                 "\n".join("- " + p for p in file_notes) + "\n]"
 
         if not prompt.strip() and not images:
+            return
+        if self.managed is not None:
+            self.managed.submit(prompt, source="user",
+                                attachments=[a for a in attachments if a.get("is_image") and a.get("path")])
             return
         if self.busy:
             self.send({"type": "notice", "message": "still working on the previous turn",
@@ -1170,17 +1208,59 @@ class Connection:
                 elif not bg_cancelled:
                     self.send({"type": "notice", "message": f"后台对话「{label}」已完成", "level": "info"})
 
-    def _history_transcript(self) -> list[dict[str, Any]]:
-        """UI transcript of the full conversation, including compacted-away turns."""
+    def _history_transcript(self, notes: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+        """UI transcript of the full conversation, including compacted-away turns
+        and (for plugin-owned sessions) display-only plugin notes."""
         msgs, ts = self.agent.context.display_history()
-        return _transcript(
+        return _merge_notes(_transcript(
             msgs,
             message_timestamps=ts,
             tool_timestamps=getattr(self.agent.context, "tool_timestamps", None),
-        )
+        ), notes)
+
+    def _view_managed(self, ms: "ManagedSession") -> None:
+        """Show a managed (plugin-owned) session in this connection. Its turns keep
+        running in the app-level runner; this connection only subscribes to them."""
+        detached = self._leave_managed() or self._detach_foreground_if_busy()
+        if not detached:
+            with contextlib.suppress(Exception):
+                self.agent._applied_plugins.dispose_all(self.agent.registry)
+        if os.path.normcase(str(ms.workspace)) != os.path.normcase(self.workspace) and ms.workspace.is_dir():
+            with contextlib.suppress(OSError):
+                os.chdir(str(ms.workspace))
+                self.workspace = os.getcwd()
+        self.agent = ms.agent
+        self.store = ms.store
+        self.sink = WebSocketSink(self.outbound)      # placeholder; managed frames come via the fan-out
+        self.managed = ms
+        self.busy = False
+        self._title_finalized = True
+        self.send({
+            "type": "resumed",
+            "id": ms.id,
+            "messages": self._history_transcript(notes=ms.notes),
+            "busy": ms.busy,
+            "live_events": ms.live_events(),
+            "running_sessions": self._running_session_ids(),
+            "managed": ms.info(),
+        })
+        ms.attach(self.outbound)                      # re-sends any approval waiting for an answer
+        self.send({"type": "workspace", **self._workspace_data()})
+        self.send({"type": "profile", **self._profile_data()})
+        self.send({"type": "tools", "tools": self.agent.tools_state()})
+        self.send({"type": "skills", "skills": self.agent.skills_state()})
+        self.send(self._plugins_frame(self.agent))
+        self.send({"type": "commands", "commands": self._commands_data()})
+        self.send({"type": "todos", "todos": self.agent.todos_state()})
+        self.send({"type": "telemetry", **self.agent.telemetry.snapshot()})
+        self.send({"type": "cockpit", **self._cockpit_snapshot()})
+        self._send_panels()
 
     def _cancel_turn(self) -> None:
         """Stop an in-flight main turn and reject any pending approval/question prompt."""
+        if self.managed is not None:
+            self.managed.cancel()
+            return
         for fut in list(self.pending.values()):
             if not fut.done():
                 fut.set_result(False)
@@ -1552,6 +1632,11 @@ class Connection:
             for u in unmounted:
                 if u in cur:
                     cur.remove(u)
+            app_host = get_app_host()
+            if app_host is not None:
+                for u in unmounted or [name]:
+                    with contextlib.suppress(Exception):
+                        app_host.stop(u)
             if len(unmounted) > 1:
                 self.send({
                     "type": "notice",
@@ -1573,7 +1658,7 @@ class Connection:
     def _new_conversation(self) -> None:
         """Fresh agent + new session id in the same workspace, keeping model/mode.
         If the current session is running, detach it cleanly into `_bg_sessions`."""
-        detached = self._detach_foreground_if_busy()
+        detached = self._leave_managed() or self._detach_foreground_if_busy()
         if not detached:
             with contextlib.suppress(Exception):
                 self.agent._applied_plugins.dispose_all(self.agent.registry)
@@ -1600,7 +1685,7 @@ class Connection:
         if not p.is_dir():
             self.send({"type": "error", "message": f"not a directory: {path}"})
             return
-        detached = self._detach_foreground_if_busy()
+        detached = self._leave_managed() or self._detach_foreground_if_busy()
         if not detached:
             with contextlib.suppress(Exception):
                 self.agent._applied_plugins.dispose_all(self.agent.registry)
@@ -1651,10 +1736,17 @@ class Connection:
         # overwrite its in-flight live context from a stale disk snapshot!).
         if self.busy and self.store is not None and self.store.id == session_id:
             return
+        if self.managed is not None and self.managed.id == session_id:
+            return                                         # already viewing it
+
+        ms = self.managed_mgr.get(session_id) if self.managed_mgr is not None else None
+        if ms is not None:
+            self._view_managed(ms)
+            return
 
         # Re-attaching to a session that is still actively running in the background.
         if session_id in self._bg_sessions:
-            detached = self._detach_foreground_if_busy()
+            detached = self._leave_managed() or self._detach_foreground_if_busy()
             if not detached:
                 with contextlib.suppress(Exception):
                     self.agent._applied_plugins.dispose_all(self.agent.registry)
@@ -1711,7 +1803,8 @@ class Connection:
 
         # If the current foreground turn is still running, detach it cleanly and
         # build a fresh foreground agent so `restore_into` never mutates it!
-        detached = self._detach_foreground_if_busy()
+        # (A managed session's agent must never be restored into either.)
+        detached = self._leave_managed() or self._detach_foreground_if_busy()
         snap_ws = (snapshot.get("workspace") or "").strip()
         ws_changed = False
         if snap_ws and os.path.normcase(snap_ws) != os.path.normcase(self.workspace):
@@ -1743,7 +1836,7 @@ class Connection:
         self.send({
             "type": "resumed",
             "id": session_id,
-            "messages": self._history_transcript(),
+            "messages": self._history_transcript(notes=snapshot.get("plugin_notes")),
             "busy": False,
             "live_events": [],
             "running_sessions": self._running_session_ids(),
@@ -2068,6 +2161,22 @@ _TURN_NOTE_RE = re.compile(r"\s*<turn_note>.*?</turn_note>\s*", re.S)
 _SUMMARY_TAG_RE = re.compile(r"</?conversation_summary>")
 
 
+def _merge_notes(entries: list[dict[str, Any]], notes: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Interleave display-only plugin notes into a transcript by timestamp."""
+    if not notes:
+        return entries
+    rows = [{"role": "plugin_note", "text": str(n.get("text") or ""), "level": n.get("level") or "info",
+             "source": n.get("source") or "", "tools": [], "steps": [], "ts": float(n.get("ts") or 0)}
+            for n in notes if isinstance(n, dict)]
+    merged = list(entries)
+    for row in rows:
+        idx = len(merged)
+        while idx > 0 and float(merged[idx - 1].get("ts") or 0) > row["ts"]:
+            idx -= 1
+        merged.insert(idx, row)
+    return merged
+
+
 def _strip_internal_notes(text: str) -> str:
     """Drop loop-internal annotations (router `<turn_note>`) from user text shown in the UI."""
     return _TURN_NOTE_RE.sub("", text).rstrip()
@@ -2240,6 +2349,75 @@ def create_app(
 
     connections: set[Connection] = set()
 
+    def _broadcast(frame: dict[str, Any]) -> None:
+        for c in list(connections):
+            with contextlib.suppress(Exception):
+                c.send(frame)
+
+    def _managed_agent(*, workspace: Path, mode: str, sink: Any, session: Any) -> AgentLoop:
+        """Build the AgentLoop for a managed session in `workspace`, honouring that
+        workspace's model / effort / plugin choices like a normal session would."""
+        ws_state = _load_workspace_state(str(workspace))
+        defaults = _load_workspace_state("__defaults__")
+        cfg_settings = dict(settings)
+        raw_plugins = dict(settings.get("plugins") or {})
+        if isinstance(ws_state.get("plugins_enabled"), list):
+            raw_plugins["enabled"] = [str(x) for x in ws_state["plugins_enabled"] if x]
+        cfg_settings["plugins"] = raw_plugins
+        model = ws_state.get("model") or defaults.get("model") or None
+        effort = ws_state.get("reasoning_effort") or defaults.get("reasoning_effort") or "auto"
+        valid_mode = mode if mode in ("normal", "ask", "plan", "auto") else "auto"
+        ns = SimpleNamespace(profile=None, provider=None, model=model, base_url=None, api_key=None,
+                             mode=valid_mode, effort=effort, max_turns=None, no_stream=False)
+        config = _build_config(ns, cfg_settings)
+        quiet = Console(file=open(os.devnull, "w"))
+        agent = AgentLoop(config=config, console=quiet, sink=sink,
+                          confirm_callback=session.confirm, ask_user_callback=session.ask_user,
+                          skill_index=load_skills(), workspace=workspace)
+        snap = model_catalog.get_cached(config.base_url, provider=config.provider.value)
+        if snap.models:
+            merged = snap.pricing_map()
+            merged.update(settings.get("pricing") or {})
+            agent.telemetry.update_pricing(merged)
+            info = snap.get(config.model)
+            if info and info.context_length:
+                config.context_window = info.context_length
+        with contextlib.suppress(RuntimeError):
+            agent.bind_event_loop(asyncio.get_running_loop())
+        agent.prompt_submitter = lambda text, source: session.submit(text, source=source)
+        agent.plugin_event_sink = lambda frame: sink.emit(frame, record=False)
+        return agent
+
+    def _images_for(atts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        blocks = []
+        for a in atts:
+            b = _image_block(str(a.get("path") or ""))
+            if b is not None:
+                blocks.append(b)
+        return blocks
+
+    managed = ManagedSessionManager(_managed_agent, broadcast=_broadcast, images_for=_images_for)
+
+    def _plugin_enabled_in(name: str, ws_path: Path) -> bool:
+        lst = _load_workspace_state(str(ws_path)).get("plugins_enabled")
+        if isinstance(lst, list):
+            return name in lst
+        base = (settings.get("plugins") or {}).get("enabled")
+        return base is None or name in base
+
+    def _app_config_for(name: str, plugin: Any) -> dict[str, Any]:
+        from ..plugins.loader import _schema_for, secret_fields
+        schema = _schema_for(name, plugin)
+        hidden = set(secret_fields(schema))
+        cfg = {f["key"]: f["default"] for f in schema if f.get("type") != "secret" and f.get("default") is not None}
+        saved = ((settings.get("plugins") or {}).get("config") or {}).get(name) or {}
+        cfg.update({k: v for k, v in saved.items() if k not in hidden})
+        return cfg
+
+    app_plugins = AppPluginHost(managed, broadcast=_broadcast, is_enabled=_plugin_enabled_in,
+                                config_for=_app_config_for)
+    set_app_host(app_plugins)
+
     def _default_config():
         ns = SimpleNamespace(profile=None, provider=None, model=None, base_url=None,
                              api_key=None, mode="ask", max_turns=None, no_stream=False)
@@ -2281,12 +2459,26 @@ def create_app(
 
     @contextlib.asynccontextmanager
     async def _lifespan(_app: FastAPI):
+        managed.bind(asyncio.get_running_loop())
+        set_app_host(app_plugins)
+        try:
+            restored = app_plugins.restore()
+            if restored:
+                print(f"[plugin] app scope restored: {', '.join(restored)}", file=sys.stderr)
+        except Exception as exc:
+            print(f"[plugin] app scope restore failed: {exc}", file=sys.stderr)
         task: asyncio.Task[None] | None = None
         if auto_refresh_enabled:
             task = asyncio.create_task(_periodic_refresh_loop())
         try:
             yield
         finally:
+            with contextlib.suppress(Exception):
+                app_plugins.shutdown()
+            with contextlib.suppress(Exception):
+                managed.shutdown()
+            if get_app_host() is app_plugins:
+                set_app_host(None)
             if task is not None:
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -2300,6 +2492,8 @@ def create_app(
         return hmac.compare_digest(candidate, token)
 
     app = FastAPI(title="codelet", lifespan=_lifespan)
+    app.state.managed = managed
+    app.state.app_plugins = app_plugins
     app.state.settings = settings
     app.state.catalog = model_catalog
     app.state.desktop_token = token
@@ -3075,8 +3269,12 @@ def create_app(
     def api_shutdown() -> dict[str, str]:
         """Stop the server (the GUI's Quit button). Cleans up active plugins first."""
         for conn in list(connections):
+            if conn.managed is not None:
+                continue                               # disposed by managed.shutdown()
             with contextlib.suppress(Exception):
                 conn.agent._applied_plugins.dispose_all(conn.agent.registry)
+        with contextlib.suppress(Exception):
+            managed.shutdown()
 
         def _bye() -> None:
             import time
@@ -3094,6 +3292,7 @@ def create_app(
             "global": list_sessions()[:20],
             "current_workspace": cur,
             "groups": list_sessions_by_workspace(current_workspace=cur),
+            "managed": managed.state(),          # plugin-owned sessions: busy / attention / unread
         }
 
     @app.get("/api/tools")
@@ -3291,7 +3490,7 @@ def create_app(
                 await websocket.close(code=1008)
                 return
         await websocket.accept()
-        conn = Connection(websocket, settings, catalog=model_catalog)
+        conn = Connection(websocket, settings, catalog=model_catalog, managed=managed)
         connections.add(conn)
         conn.send({"type": "profile", **conn._profile_data()})
         conn.send({"type": "workspace", **conn._workspace_data()})
@@ -3343,7 +3542,10 @@ def create_app(
                 with contextlib.suppress(Exception):
                     bg.agent._applied_plugins.dispose_all(bg.agent.registry)
             conn._bg_sessions.clear()
-            with contextlib.suppress(Exception):
-                conn.agent._applied_plugins.dispose_all(conn.agent.registry)
+            if conn._leave_managed():
+                pass                                   # a managed session outlives its viewers
+            else:
+                with contextlib.suppress(Exception):
+                    conn.agent._applied_plugins.dispose_all(conn.agent.registry)
 
     return app
