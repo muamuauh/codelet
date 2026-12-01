@@ -215,8 +215,10 @@ class ManagedSession:
             error = f"{type(exc).__name__}: {exc}"
         finally:
             self.sink.end_turn()
-            self.busy = False
+            # Save BEFORE flipping busy: anyone who sees "not busy" (sidebar, API,
+            # another tab) must find the finished turn on disk.
             self._persist()
+            self.busy = False
             if cancelled:
                 self.sink.emit({"type": "turn_cancelled"}, record=False)
             elif error:
