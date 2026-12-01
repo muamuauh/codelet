@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from ... import workspace as _ws
 
+import copy
 import json
 import os
 import time
@@ -64,6 +65,7 @@ class CockpitStore:
             row = {"ts": time.time(), **entry}
             with self.path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            self._summary_cache = None
             if self.path.stat().st_size > 1024 * 1024:
                 self._prune()
         except OSError:
@@ -110,6 +112,17 @@ class CockpitStore:
         now_ts = now if now is not None else time.time()
         now_dt = datetime.fromtimestamp(now_ts)
         today_str = now_dt.strftime("%Y-%m-%d")
+
+        cache_key: tuple[int, int, str] | None = None
+        if now is None:
+            try:
+                st = self.path.stat()
+                cache_key = (st.st_mtime_ns, st.st_size, today_str)
+            except OSError:
+                cache_key = (0, 0, today_str)
+            cached = getattr(self, "_summary_cache", None)
+            if cached is not None and cached[0] == cache_key:
+                return copy.deepcopy(cached[1])
 
         # Build the 7-day calendar buckets (oldest -> today).
         day_keys: list[str] = []
@@ -222,13 +235,16 @@ class CockpitStore:
                                else "provider" if m["provider_calls"] == m["calls"]
                                else "estimate" if m["provider_calls"] == 0 else "mixed")
 
-        return {
+        result = {
             "today": today_bucket,
             "last_7d": week_bucket,
             "all_time": all_bucket,
             "daily_7d": [daily_map[k] for k in day_keys],
             "models_7d": models_7d,
         }
+        if cache_key is not None:
+            self._summary_cache = (cache_key, copy.deepcopy(result))
+        return result
 
 
 def _bucket_basis(b: dict[str, Any]) -> str:

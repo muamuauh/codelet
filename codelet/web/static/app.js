@@ -2585,8 +2585,166 @@ function addCompactionMarker(summary, ts) {
   transcript.appendChild(box);
   toggleEmpty();
 }
+let historyLoadedStart = 0;
+let historyHasOlder = false;
+let historyLoadingOlder = false;
+
+function hydrateTraceSteps(b, steps) {
+  (steps || []).forEach((st) => {
+    if (st.type === "thinking" && st.text) appendTraceThinking(b, st.text, { streaming: false });
+    else if (st.type === "note" && st.text) appendTraceNote(b, st.text);
+    else if (st.type === "tool") {
+      appendToolCard(b, {
+        name: st.name,
+        input: st.input || {},
+        output: st.output || "",
+        is_error: Boolean(st.is_error),
+        status: "done",
+        startedAt: st.started_at || 0,
+        durationMs: st.duration_ms != null ? st.duration_ms : null,
+      });
+    }
+  });
+}
+
+function attachHistoryTrace(b, steps) {
+  ensureTrace(b, { open: false, running: false });
+  const shouldOpen = !b.text.trim();
+  if (shouldOpen) {
+    hydrateTraceSteps(b, steps);
+    updateTraceSummary(b, { done: true, showDuration: false });
+    b.traceEl.open = true;
+    return;
+  }
+  // Lazy DOM: compute summary from step metadata without building hidden tool cards
+  // until the user actually expands the <details> disclosure.
+  steps.forEach((st) => {
+    if (st.type === "thinking" && st.text) b.hasThinking = true;
+    else if (st.type === "tool") {
+      b.toolCount += 1;
+      b.toolNames.push(st.name || "?");
+      if (st.is_error) b.errCount += 1;
+    }
+  });
+  updateTraceSummary(b, { done: true, showDuration: false });
+  let hydrated = false;
+  b.traceEl.addEventListener("toggle", () => {
+    if (hydrated || !b.traceEl.open) return;
+    hydrated = true;
+    b.toolCount = 0;
+    b.toolNames = [];
+    b.errCount = 0;
+    b.hasThinking = false;
+    hydrateTraceSteps(b, steps);
+    updateTraceSummary(b, { done: true, showDuration: false });
+  });
+}
+
+function appendHistoryItem(m, { container = transcript } = {}) {
+  if (m.role === "compaction") {
+    const box = document.createElement("details");
+    box.className = "compaction-marker";
+    const sum = document.createElement("summary");
+    const when = m.ts ? ` · ${fmtClockTime(m.ts)}` : "";
+    sum.textContent = (currentLang === "en" ? "Context compacted — the model continues from this summary" : "上下文已压缩 — 模型此后基于这份摘要继续") + when;
+    box.appendChild(sum);
+    const body = el("div", "compaction-body md");
+    let rendered = false;
+    box.addEventListener("toggle", () => {
+      if (rendered || !box.open) return;
+      rendered = true;
+      body.innerHTML = renderMarkdown(m.text || "");
+    });
+    box.appendChild(body);
+    container.appendChild(box);
+    return null;
+  }
+  if (m.role === "plugin_note") {
+    if (container === transcript) {
+      addPluginNote(m);
+    } else {
+      const prevLen = transcript.children.length;
+      addPluginNote(m);
+      if (transcript.children.length > prevLen) container.appendChild(transcript.lastElementChild);
+    }
+    return null;
+  }
+  if (m.role === "auto_continue") {
+    container.appendChild(el("div", "note dim", "↻ " + t("turn.auto_continue_marker").replace("{x}", m.text || "")));
+    return null;
+  }
+  const b = addMessage(m.role, { ts: m.ts || 0 });
+  if (container !== transcript && b.msg.parentNode === transcript) {
+    container.appendChild(b.msg);
+  }
+  b.finalized = true;
+  b.text = m.text || "";
+  if (m.role === "assistant") {
+    const steps = Array.isArray(m.steps) && m.steps.length
+      ? m.steps
+      : (m.tools || []).map((name) => ({ type: "tool", name, input: {}, output: "", is_error: false }));
+    if (steps.length) {
+      attachHistoryTrace(b, steps);
+    }
+    if (b.text.trim()) {
+      b.bubble.classList.remove("empty-bubble");
+      setAssistantMarkdown(b);
+      if (Number(m.cost_usd || 0) > 0) appendMsgCostBadge(b, m.cost_usd);
+      return b;
+    }
+    b.bubble.classList.add("empty-bubble");
+    if (Number(m.cost_usd || 0) > 0) appendMsgCostBadge(b, m.cost_usd);
+    return null;
+  }
+  b.bubble.textContent = b.text;
+  return null;
+}
+
+function renderLoadOlderBar() {
+  const existing = transcript.querySelector(".load-older-bar");
+  if (existing) existing.remove();
+  if (!historyHasOlder || historyLoadedStart <= 0 || !activeSession) return;
+  const bar = el("div", "load-older-bar");
+  const btn = el("button", "load-older-btn",
+    currentLang === "en"
+      ? `Load older messages (${historyLoadedStart} more)`
+      : `加载更早的对话（还有 ${historyLoadedStart} 轮）`
+  );
+  btn.type = "button";
+  btn.onclick = async () => {
+    if (historyLoadingOlder || !activeSession || !historyHasOlder) return;
+    historyLoadingOlder = true;
+    btn.disabled = true;
+    btn.textContent = currentLang === "en" ? "Loading…" : "正在加载…";
+    const targetSid = activeSession;
+    try {
+      const data = await safe(`/api/sessions/${encodeURIComponent(targetSid)}/messages?before=${historyLoadedStart}&limit=25`);
+      if (!data || activeSession !== targetSid) return;
+      const scrollEl = $("chat-scroll") || transcript.parentElement;
+      const prevHeight = scrollEl ? scrollEl.scrollHeight : 0;
+      const frag = document.createDocumentFragment();
+      (data.messages || []).forEach((m) => appendHistoryItem(m, { container: frag }));
+      historyLoadedStart = Number(data.loaded_start || 0);
+      historyHasOlder = Boolean(data.has_older && historyLoadedStart > 0);
+      bar.after(frag);
+      renderLoadOlderBar();
+      if (scrollEl) {
+        const delta = scrollEl.scrollHeight - prevHeight;
+        if (delta > 0) scrollEl.scrollTop += delta;
+      }
+    } finally {
+      historyLoadingOlder = false;
+    }
+  };
+  bar.appendChild(btn);
+  transcript.prepend(bar);
+}
+
 function onResumed(ev) {
   transcript.innerHTML = ""; current = null;
+  historyLoadedStart = Number(ev.loaded_start || 0);
+  historyHasOlder = Boolean(ev.has_older && historyLoadedStart > 0);
+  historyLoadingOlder = false;
   if (typeof resetPlanReviewState === "function") resetPlanReviewState();
   if (ev.id) {
     activeSession = ev.id;
@@ -2596,52 +2754,10 @@ function onResumed(ev) {
   cockpitViewSession = "__live__";
   let lastPlanCandidate = null;
   (ev.messages || []).forEach((m) => {
-    if (m.role === "compaction") { addCompactionMarker(m.text || "", m.ts || 0); return; }
-    if (m.role === "plugin_note") { addPluginNote(m); return; }
-    if (m.role === "auto_continue") {
-      transcript.appendChild(el("div", "note dim", "↻ " + t("turn.auto_continue_marker").replace("{x}", m.text || "")));
-      return;
-    }
-    const b = addMessage(m.role, { ts: m.ts || 0 });
-    b.finalized = true;
-    b.text = m.text || "";
-    if (m.role === "assistant") {
-      const steps = Array.isArray(m.steps) && m.steps.length
-        ? m.steps
-        : (m.tools || []).map((name) => ({ type: "tool", name, input: {}, output: "", is_error: false }));
-      if (steps.length) {
-        ensureTrace(b, { open: false, running: false });
-        steps.forEach((st) => {
-          if (st.type === "thinking" && st.text) appendTraceThinking(b, st.text, { streaming: false });
-          else if (st.type === "note" && st.text) appendTraceNote(b, st.text);
-          else if (st.type === "tool") {
-            appendToolCard(b, {
-              name: st.name,
-              input: st.input || {},
-              output: st.output || "",
-              is_error: Boolean(st.is_error),
-              status: "done",
-              startedAt: st.started_at || 0,
-              durationMs: st.duration_ms != null ? st.duration_ms : null,
-            });
-          }
-        });
-        updateTraceSummary(b, { done: true, showDuration: false });
-        // Keep collapsed when there is a final answer; expand only if there is no final text
-        b.traceEl.open = !b.text.trim();
-      }
-      if (b.text.trim()) {
-        b.bubble.classList.remove("empty-bubble");
-        setAssistantMarkdown(b);
-        lastPlanCandidate = b;
-      } else {
-        b.bubble.classList.add("empty-bubble");
-      }
-      if (Number(m.cost_usd || 0) > 0) appendMsgCostBadge(b, m.cost_usd);
-    } else {
-      b.bubble.textContent = b.text;
-    }
+    const cand = appendHistoryItem(m);
+    if (cand) lastPlanCandidate = cand;
   });
+  renderLoadOlderBar();
   const isLiveBusy = Boolean(ev.busy);
   current = null;
   setBusy(isLiveBusy);

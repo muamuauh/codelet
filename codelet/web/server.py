@@ -538,6 +538,9 @@ class Connection:
         self.workspace = os.getcwd()
         self.store: SessionStore | None = None
         self.agent: AgentLoop = None  # type: ignore[assignment]
+        # Idle foreground (workspace, agent, sink) stashed while viewing a
+        # plugin-owned managed session, so switching back avoids a full _build().
+        self._saved_fg: tuple[str, AgentLoop, WebSocketSink] | None = None
         self._last_catalog_error: str | None = None
         self._build()
 
@@ -549,16 +552,38 @@ class Connection:
             ids.append(self.store.id)
         return ids
 
-    def _leave_managed(self) -> bool:
-        """Stop viewing a managed session. It keeps running; never dispose its agent."""
+    def _dispose_saved_fg(self) -> None:
+        saved = self._saved_fg
+        self._saved_fg = None
+        if saved is not None:
+            with contextlib.suppress(Exception):
+                saved[1]._applied_plugins.dispose_all(saved[1].registry)
+
+    def _leave_managed(self, *, target_workspace: str | None = None) -> bool:
+        """Stop viewing a managed session. It keeps running; never dispose its agent.
+
+        Returns True only when the caller must run `self._build()` to get a fresh
+        foreground agent; when an idle foreground agent for the same workspace was
+        stashed in `_saved_fg`, restores it directly in O(1) and returns False.
+        """
         ms = self.managed
         if ms is None:
             return False
         ms.detach(self.outbound)
         self.managed = None
-        self.sink = WebSocketSink(self.outbound)
         self.busy = False
         self._active_turn_task = None
+        saved = self._saved_fg
+        self._saved_fg = None
+        want_ws = (target_workspace or self.workspace or "").strip()
+        if saved is not None and want_ws and os.path.normcase(saved[0]) == os.path.normcase(want_ws):
+            self.agent = saved[1]
+            self.sink = saved[2]
+            return False
+        if saved is not None:
+            with contextlib.suppress(Exception):
+                saved[1]._applied_plugins.dispose_all(saved[1].registry)
+        self.sink = WebSocketSink(self.outbound)
         return True
 
     def _detach_foreground_if_busy(self) -> bool:
@@ -1320,10 +1345,13 @@ class Connection:
     def _view_managed(self, ms: "ManagedSession") -> None:
         """Show a managed (plugin-owned) session in this connection. Its turns keep
         running in the app-level runner; this connection only subscribes to them."""
-        detached = self._leave_managed() or self._detach_foreground_if_busy()
-        if not detached:
-            with contextlib.suppress(Exception):
-                self.agent._applied_plugins.dispose_all(self.agent.registry)
+        if self.managed is not None:
+            self.managed.detach(self.outbound)
+            self.managed = None
+        elif not self._detach_foreground_if_busy() and self.agent is not None:
+            # Stash idle foreground agent so returning to the same workspace is instant.
+            self._dispose_saved_fg()
+            self._saved_fg = (self.workspace, self.agent, self.sink)
         if os.path.normcase(str(ms.workspace)) != os.path.normcase(self.workspace) and ms.workspace.is_dir():
             with contextlib.suppress(OSError):
                 os.chdir(str(ms.workspace))
@@ -1335,10 +1363,11 @@ class Connection:
         self.busy = False
         self._title_finalized = True
         _save_last_session_id(ms.id)
+        page = _paginate_messages(self._history_transcript(notes=ms.notes))
         self.send({
             "type": "resumed",
             "id": ms.id,
-            "messages": self._history_transcript(notes=ms.notes),
+            **page,
             "busy": ms.busy,
             "live_events": ms.live_events(),
             "running_sessions": self._running_session_ids(),
@@ -1886,10 +1915,11 @@ class Connection:
             bg.sink.attached = True
             _save_last_session_id(session_id)
 
+            page = _paginate_messages(base_msgs)
             self.send({
                 "type": "resumed",
                 "id": session_id,
-                "messages": base_msgs,
+                **page,
                 "busy": self.busy,
                 "live_events": live_events,
                 "running_sessions": self._running_session_ids(),
@@ -1912,8 +1942,9 @@ class Connection:
         # If the current foreground turn is still running, detach it cleanly and
         # build a fresh foreground agent so `restore_into` never mutates it!
         # (A managed session's agent must never be restored into either.)
-        detached = self._leave_managed() or self._detach_foreground_if_busy()
         snap_ws = (snapshot.get("workspace") or "").strip()
+        target_ws = snap_ws if (snap_ws and Path(snap_ws).is_dir()) else self.workspace
+        detached = self._leave_managed(target_workspace=target_ws) or self._detach_foreground_if_busy()
         ws_changed = False
         if snap_ws and os.path.normcase(snap_ws) != os.path.normcase(self.workspace):
             wp = Path(snap_ws)
@@ -1942,10 +1973,11 @@ class Connection:
         )
         self._title_finalized = True
         _save_last_session_id(session_id)
+        page = _paginate_messages(self._history_transcript(notes=snapshot.get("plugin_notes")))
         self.send({
             "type": "resumed",
             "id": session_id,
-            "messages": self._history_transcript(notes=snapshot.get("plugin_notes")),
+            **page,
             "busy": False,
             "live_events": [],
             "running_sessions": self._running_session_ids(),
@@ -2344,6 +2376,28 @@ def _summary_display_text(content: str) -> str:
     """Summary body for the UI marker (without tags / the pinned `<current_state>` block)."""
     body = re.split(r"<(?:current_state|latest_user_request|compaction_note)>", content, maxsplit=1)[0]
     return _SUMMARY_TAG_RE.sub("", body).strip()
+
+
+RESUME_PAGE_SIZE = 25
+
+
+def _paginate_messages(
+    messages: list[dict[str, Any]],
+    *,
+    before: int | None = None,
+    limit: int = RESUME_PAGE_SIZE,
+) -> dict[str, Any]:
+    """Slice a UI transcript into a bounded tail window for fast resume & pagination."""
+    total = len(messages)
+    end = total if before is None else max(0, min(total, int(before)))
+    size = max(1, min(200, int(limit)))
+    start = max(0, end - size)
+    return {
+        "messages": messages[start:end],
+        "total_messages": total,
+        "loaded_start": start,
+        "has_older": start > 0,
+    }
 
 
 def _transcript(
@@ -3494,15 +3548,79 @@ def create_app(
     def api_sessions() -> dict[str, Any]:
         cur = os.getcwd()
         last_sid, last_explicit = _load_last_session_id()
+        all_rows = list_sessions()
         return {
             "project": list_project_sessions()[:20],
-            "global": list_sessions()[:20],
+            "global": all_rows[:20],
             "current_workspace": cur,
-            "groups": list_sessions_by_workspace(current_workspace=cur),
+            "groups": list_sessions_by_workspace(current_workspace=cur, all_rows=all_rows),
             "managed": managed.state(),          # plugin-owned sessions: busy / attention / unread
             "last_session_id": last_sid,
             "last_session_explicit": last_explicit,
         }
+
+    @app.get("/api/sessions/{session_id}/messages")
+    def api_session_messages(
+        session_id: str,
+        before: int | None = None,
+        limit: int = RESUME_PAGE_SIZE,
+    ) -> Any:
+        # Check live managed / connected sessions first, then disk snapshot.
+        ms = managed.get(session_id)
+        if ms is not None:
+            msgs, ts = ms.agent.context.display_history()
+            costs = ms.agent.context.display_costs() if hasattr(ms.agent.context, "display_costs") else None
+            all_ui = _merge_notes(_transcript(
+                msgs,
+                message_timestamps=ts,
+                message_costs=costs,
+                tool_timestamps=getattr(ms.agent.context, "tool_timestamps", None),
+            ), ms.notes)
+            return _paginate_messages(all_ui, before=before, limit=limit)
+
+        for conn in list(connections):
+            if conn.store is not None and conn.store.id == session_id and conn.agent is not None:
+                all_ui = conn._history_transcript()
+                return _paginate_messages(all_ui, before=before, limit=limit)
+            bg = conn._bg_sessions.get(session_id)
+            if bg is not None:
+                msgs, ts = bg.agent.context.display_history()
+                costs = bg.agent.context.display_costs() if hasattr(bg.agent.context, "display_costs") else None
+                all_ui = _transcript(
+                    msgs,
+                    message_timestamps=ts,
+                    message_costs=costs,
+                    tool_timestamps=getattr(bg.agent.context, "tool_timestamps", None),
+                )
+                return _paginate_messages(all_ui, before=before, limit=limit)
+
+        try:
+            snap = load_session(session_id)
+        except FileNotFoundError:
+            return JSONResponse({"detail": f"no session: {session_id}"}, status_code=404)
+        except Exception as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=500)
+
+        live_msgs = list(snap.get("messages") or [])
+        arch_msgs = list(snap.get("archived_messages") or [])
+        live_ts = list(snap.get("message_timestamps") or [])
+        arch_ts = list(snap.get("archived_timestamps") or [])
+        live_costs = list(snap.get("message_costs") or [])
+        arch_costs = list(snap.get("archived_costs") or [])
+        if arch_msgs and live_msgs:
+            full_msgs = live_msgs[:1] + arch_msgs + live_msgs[1:]
+            n_arch = len(arch_msgs)
+            full_ts = (live_ts[:1] + [0.0])[:1] + (arch_ts + [0.0] * n_arch)[:n_arch] + live_ts[1:]
+            full_costs = (live_costs[:1] + [0.0])[:1] + (arch_costs + [0.0] * n_arch)[:n_arch] + live_costs[1:]
+        else:
+            full_msgs, full_ts, full_costs = live_msgs, live_ts, live_costs
+        all_ui = _merge_notes(_transcript(
+            full_msgs,
+            message_timestamps=full_ts,
+            message_costs=full_costs,
+            tool_timestamps=snap.get("tool_timestamps"),
+        ), snap.get("plugin_notes"))
+        return _paginate_messages(all_ui, before=before, limit=limit)
 
     @app.get("/api/tools")
     def api_tools() -> list[dict[str, str]]:

@@ -51,6 +51,49 @@ if TYPE_CHECKING:  # pragma: no cover
 
 SESSION_DIR = Path.home() / ".codelet" / "sessions"
 PROJECT_REGISTRY_NAME = "sessions.json"
+# In-memory metadata cache for `list_sessions()`: path_str -> (mtime_ns, size, summary_dict).
+_SESSION_META_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
+
+
+def archive_path(session_id: str, base_dir: Path | None = None) -> Path:
+    """Append-only JSONL sidecar storing compacted-away display history."""
+    return (base_dir or SESSION_DIR) / f"{session_id}.archive.jsonl"
+
+
+def _load_archive_sidecar(path: Path) -> tuple[list[dict[str, Any]], list[float], list[float]]:
+    msgs: list[dict[str, Any]] = []
+    ts: list[float] = []
+    costs: list[float] = []
+    if not path.is_file():
+        return msgs, ts, costs
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(row, dict) or not isinstance(row.get("msg"), dict):
+                    continue
+                msgs.append(row["msg"])
+                ts.append(float(row.get("ts") or 0.0))
+                costs.append(float(row.get("cost") or 0.0))
+    except OSError:
+        pass
+    return msgs, ts, costs
+
+
+def _count_archive_lines(path: Path) -> int:
+    if not path.is_file():
+        return 0
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            return sum(1 for ln in fh if ln.strip())
+    except OSError:
+        return 0
 
 
 class SessionStore:
@@ -82,20 +125,88 @@ class SessionStore:
         # Extra top-level snapshot fields owned by the caller, e.g. a plugin-owned
         # session's `owner` and display-only `plugin_notes`.
         self.extra: dict[str, Any] = {}
+        self._flushed_archive_count: int = _count_archive_lines(self.archive_file)
 
     @property
     def path(self) -> Path:
         return self.base_dir / f"{self.id}.json"
 
+    @property
+    def archive_file(self) -> Path:
+        return archive_path(self.id, self.base_dir)
+
+    def _sync_archive_sidecar(self, agent: "AgentLoop") -> int:
+        """Append only newly archived display-history entries to `{id}.archive.jsonl`."""
+        arch = list(getattr(agent.context, "archived_messages", []) or [])
+        n = len(arch)
+        if n == 0 and not self.archive_file.is_file():
+            self._flushed_archive_count = 0
+            return 0
+        arch_ts = list(getattr(agent.context, "archived_timestamps", []) or [])
+        arch_costs = list(getattr(agent.context, "archived_costs", []) or [])
+
+        if n > self._flushed_archive_count:
+            self.archive_file.parent.mkdir(parents=True, exist_ok=True)
+            start = self._flushed_archive_count
+            with self.archive_file.open("a", encoding="utf-8") as fh:
+                for i in range(start, n):
+                    row = {
+                        "msg": arch[i],
+                        "ts": float(arch_ts[i]) if i < len(arch_ts) else 0.0,
+                        "cost": float(arch_costs[i]) if i < len(arch_costs) else 0.0,
+                    }
+                    fh.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+            self._flushed_archive_count = n
+        elif n < self._flushed_archive_count:
+            # Rare reset/truncation: rewrite sidecar atomically.
+            if n == 0:
+                try:
+                    self.archive_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            else:
+                self.archive_file.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=f"{self.id}-arch-", suffix=".tmp", dir=str(self.archive_file.parent)
+                )
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        for i in range(n):
+                            row = {
+                                "msg": arch[i],
+                                "ts": float(arch_ts[i]) if i < len(arch_ts) else 0.0,
+                                "cost": float(arch_costs[i]) if i < len(arch_costs) else 0.0,
+                            }
+                            fh.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+                    _replace_with_retry(tmp_name, self.archive_file)
+                except Exception:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+                    raise
+            self._flushed_archive_count = n
+        return n
+
     def record(self, agent: "AgentLoop", *, initial_prompt: str | None = None) -> Path:
-        """Atomically write a snapshot of `agent` to disk."""
+        """Atomically write a snapshot of `agent` to disk (live context only;
+        compacted archive is appended incrementally to `{id}.archive.jsonl`)."""
         workspace = str(self.project_dir.parent.resolve()) if self.project_dir is not None else str(_ws.current())
         summary = self.title
         if not summary:
             summary = _summarize(agent.context.messages)
         if not summary and initial_prompt:
             summary = _summarize([{"role": "user", "content": initial_prompt}])
-        snapshot = _serialize(agent, self.id, self.created_at, workspace=workspace, summary=summary)
+        archived_count = self._sync_archive_sidecar(agent)
+        snapshot = _serialize(
+            agent,
+            self.id,
+            self.created_at,
+            workspace=workspace,
+            summary=summary,
+            include_archived=False,
+            archived_count=archived_count,
+        )
         snapshot.update(self.extra)
         path = _write_atomic(self.path, snapshot)
         if self.project_dir is not None:
@@ -124,27 +235,49 @@ def save_session(agent: "AgentLoop", store: SessionStore | None = None) -> Sessi
 
 
 def load_session(session_id: str, base_dir: Path | None = None) -> dict[str, Any]:
-    """Read a snapshot dict from disk. Raises FileNotFoundError if absent."""
+    """Read a snapshot dict from disk, hydrating archived display history from
+    `{id}.archive.jsonl` when present (falling back to legacy inline arrays)."""
     base_dir = base_dir or SESSION_DIR
     path = base_dir / f"{session_id}.json"
-    return json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(path.read_text(encoding="utf-8"))
+    arch_file = archive_path(session_id, base_dir)
+    if arch_file.is_file():
+        msgs, ts, costs = _load_archive_sidecar(arch_file)
+        data["archived_messages"] = msgs
+        data["archived_timestamps"] = ts
+        data["archived_costs"] = costs
+    return data
 
 
 def list_sessions(base_dir: Path | None = None) -> list[dict[str, Any]]:
     """Return summaries (id, model, created_at, updated_at, message_count)
     for every snapshot, sorted newest-first by updated_at.
+
+    Cached in memory by `(path, mtime_ns, size)` so unchanged multi-megabyte
+    session snapshots are never re-read or re-parsed on sidebar/API polls.
     """
     base_dir = base_dir or SESSION_DIR
     if not base_dir.is_dir():
         return []
 
     out: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
     for path in base_dir.glob("*.json"):
+        key = str(path)
+        seen_keys.add(key)
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        cached = _SESSION_META_CACHE.get(key)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            out.append(dict(cached[2]))
+            continue
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
             continue
-        out.append({
+        meta = {
             "id": data.get("id", path.stem),
             "model": data.get("model"),
             "provider": data.get("provider"),
@@ -155,7 +288,9 @@ def list_sessions(base_dir: Path | None = None) -> list[dict[str, Any]]:
             "updated_at": data.get("updated_at"),
             "message_count": len(data.get("messages") or []),
             "owner": data.get("owner") or None,
-        })
+        }
+        _SESSION_META_CACHE[key] = (st.st_mtime_ns, st.st_size, meta)
+        out.append(dict(meta))
     out.sort(key=lambda d: d.get("updated_at") or "", reverse=True)
     return out
 
@@ -165,6 +300,7 @@ def list_sessions_by_workspace(
     base_dir: Path | None = None,
     current_workspace: str | Path | None = None,
     limit_per_group: int = 30,
+    all_rows: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Group all saved sessions by workspace folder, current workspace first."""
     cur_ws = str(Path(current_workspace).resolve()) if current_workspace else os.getcwd()
@@ -178,7 +314,7 @@ def list_sessions_by_workspace(
         if sid:
             cur_proj_ids[sid] = row
 
-    all_rows = list_sessions(base_dir)
+    all_rows = list(all_rows) if all_rows is not None else list_sessions(base_dir)
     seen_ids: set[str] = set()
     groups_map: dict[str, dict[str, Any]] = {}
 
@@ -284,6 +420,11 @@ def delete_session(session_id: str, *, base_dir: Path | None = None,
         path.unlink()
     except OSError:
         pass
+    _SESSION_META_CACHE.pop(str(path), None)
+    try:
+        archive_path(session_id, base_dir).unlink(missing_ok=True)
+    except OSError:
+        pass
     for pdir in _candidate_project_dirs(project_dir, snap_ws):
         reg = _read_registry(pdir)
         if session_id in reg:
@@ -362,6 +503,8 @@ def _serialize(
     *,
     workspace: str | None = None,
     summary: str | None = None,
+    include_archived: bool = True,
+    archived_count: int | None = None,
 ) -> dict[str, Any]:
     cfg = agent.config
     todos: list[dict[str, Any]] = []
@@ -371,8 +514,10 @@ def _serialize(
 
     tool_counts_raw = getattr(agent, "_tool_call_counts", None) or {}
     tool_counts = {str(k): int(v) for k, v in tool_counts_raw.items() if k and int(v or 0) > 0}
+    arch_msgs = list(getattr(agent.context, "archived_messages", []) or [])
+    n_arch = len(arch_msgs) if archived_count is None else int(archived_count)
 
-    return {
+    snap: dict[str, Any] = {
         "id": session_id,
         "created_at": created_at,
         "updated_at": _utcnow_iso(),
@@ -391,13 +536,15 @@ def _serialize(
         "message_timestamps": list(getattr(agent.context, "message_timestamps", []) or []),
         "message_costs": list(getattr(agent.context, "message_costs", []) or []),
         "tool_timestamps": dict(getattr(agent.context, "tool_timestamps", {}) or {}),
-        # Display-only history removed from the model context by compaction.
-        "archived_messages": list(getattr(agent.context, "archived_messages", []) or []),
-        "archived_timestamps": list(getattr(agent.context, "archived_timestamps", []) or []),
-        "archived_costs": list(getattr(agent.context, "archived_costs", []) or []),
+        "archived_count": n_arch,
         "plan": getattr(agent, "plan_state", None),
         "telemetry": _telemetry_dump(agent),
     }
+    if include_archived:
+        snap["archived_messages"] = arch_msgs
+        snap["archived_timestamps"] = list(getattr(agent.context, "archived_timestamps", []) or [])
+        snap["archived_costs"] = list(getattr(agent.context, "archived_costs", []) or [])
+    return snap
 
 
 def _telemetry_dump(agent: "AgentLoop") -> dict[str, Any]:
