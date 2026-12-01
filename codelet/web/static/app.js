@@ -1245,11 +1245,17 @@ function onTelemetry(ev) {
   $("ts-cost").title = costBasisLabel(s.cost_basis, true);
   if ($("ts-short-tok")) $("ts-short-tok").textContent = fmtCompact(totSessTok);
   if ($("ts-short-cost")) $("ts-short-cost").textContent = costText;
-  // Exact comma-formatted numbers in the expandable popover
-  if ($("tp-turn-in")) $("tp-turn-in").textContent = fmt(t.input_tokens);
-  if ($("tp-turn-out")) $("tp-turn-out").textContent = fmt(t.output_tokens);
-  if ($("tp-sess-in")) $("tp-sess-in").textContent = fmt(s.input_tokens);
-  if ($("tp-sess-out")) $("tp-sess-out").textContent = fmt(s.output_tokens);
+  // Compact K/M numbers in the expandable popover (exact comma-formatted value on hover)
+  const setTpNum = (id, val) => {
+    const node = $(id);
+    if (!node) return;
+    node.textContent = fmtCompact(val);
+    node.title = fmt(val);
+  };
+  setTpNum("tp-turn-in", t.input_tokens);
+  setTpNum("tp-turn-out", t.output_tokens);
+  setTpNum("tp-sess-in", s.input_tokens);
+  setTpNum("tp-sess-out", s.output_tokens);
   if ($("tp-cost")) $("tp-cost").textContent = costText;
 }
 function onUiAction(ev) {
