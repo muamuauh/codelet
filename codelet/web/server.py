@@ -50,6 +50,12 @@ from ..llm.models import (
     normalize_base_url,
     resolve_ttl_seconds,
 )
+from ..persistence.plans import (
+    delete_plan_file,
+    export_plan_to_workspace,
+    set_plan_status as apply_plan_status,
+    update_plan_state,
+)
 from ..persistence.session import (
     SessionStore,
     delete_session,
@@ -944,6 +950,18 @@ class Connection:
             await self._on_compact(str(frame.get("focus", "")))
         elif kind == "set_todos":
             self._set_todos(frame.get("todos"))
+        elif kind == "set_plan_status":
+            self._set_plan_status(str(frame.get("status", "")))
+        elif kind == "save_plan":
+            self._save_plan(
+                str(frame.get("content", "")),
+                status=str(frame.get("status", "draft") or "draft"),
+                title=frame.get("title"),
+            )
+        elif kind == "clear_plan":
+            self._clear_plan()
+        elif kind == "export_plan_workspace":
+            self._export_plan_workspace(frame.get("filename"))
 
     def _set_todos(self, raw_todos: Any) -> None:
         """Apply user-initiated checklist edits (toggle / complete all / clear)."""
@@ -973,6 +991,62 @@ class Connection:
             with contextlib.suppress(Exception):
                 self.store.record(self.agent)
         self.send({"type": "todos", "todos": self.agent.todos_state()})
+
+    def _set_plan_status(self, status: str) -> None:
+        updated = apply_plan_status(getattr(self.agent, "plan_state", None), status)
+        if updated is None:
+            return
+        self.agent.plan_state = updated
+        if self.store is not None and (self.agent.context.messages or updated):
+            with contextlib.suppress(Exception):
+                self.store.record(self.agent)
+        self.send({"type": "plan", "plan": self.agent.plan_state})
+
+    def _save_plan(self, content: str, *, status: str = "draft", title: Any = None) -> None:
+        if not content.strip():
+            return
+        sid = self.store.id if self.store is not None else "session"
+        try:
+            self.agent.plan_state = update_plan_state(
+                getattr(self.agent, "plan_state", None),
+                session_id=sid,
+                content=content,
+                status=status,
+                title=str(title) if isinstance(title, str) and title.strip() else None,
+            )
+        except Exception as exc:
+            self.send({"type": "error", "message": f"save plan failed: {exc}"})
+            return
+        if self.store is not None and self.agent.context.messages:
+            with contextlib.suppress(Exception):
+                self.store.record(self.agent)
+        self.send({"type": "plan", "plan": self.agent.plan_state})
+
+    def _clear_plan(self) -> None:
+        self.agent.plan_state = None
+        if self.store is not None:
+            with contextlib.suppress(Exception):
+                delete_plan_file(self.store.id)
+            if self.agent.context.messages:
+                with contextlib.suppress(Exception):
+                    self.store.record(self.agent)
+        self.send({"type": "plan", "plan": None})
+
+    def _export_plan_workspace(self, filename: Any = None) -> None:
+        plan = getattr(self.agent, "plan_state", None)
+        if not isinstance(plan, dict) or not (plan.get("content") or "").strip():
+            self.send({"type": "notice", "message": "No active plan to export.", "level": "warn"})
+            return
+        try:
+            dest = export_plan_to_workspace(
+                plan["content"],
+                self.workspace,
+                filename=str(filename) if isinstance(filename, str) and filename.strip() else None,
+            )
+        except Exception as exc:
+            self.send({"type": "error", "message": f"export plan failed: {exc}"})
+            return
+        self.send({"type": "notice", "message": f"Plan exported to {dest}", "level": "info"})
 
     def _rename_session(self, sid: str, title: str) -> None:
         clean = title.strip()
@@ -1015,11 +1089,12 @@ class Connection:
             "(max 16 Chinese characters or 6 English words, in the same language as the user). "
             "Output ONLY the plain title text — no quotes, no markdown, no prefixes, no trailing period."
         )
+        title_model = str(getattr(cfg, "aux_model", "") or "").strip() or cfg.model
         kwargs: dict[str, Any] = {
             "messages": [{"role": "user", "content": user_text.strip()[:800]}],
             "system": system,
             "tools": [],
-            "model": cfg.model,
+            "model": title_model,
             "max_tokens": 64,
         }
         try:
@@ -1035,7 +1110,7 @@ class Connection:
             return
         if tele is not None and getattr(resp, "usage", None):
             with contextlib.suppress(Exception):
-                tele.record_aux(cfg.model, resp.usage, "title")
+                tele.record_aux(title_model, resp.usage, "title")
 
         raw = " ".join(getattr(resp, "text_blocks", None) or []).strip()
         title = _clean_generated_title(raw)
@@ -1125,11 +1200,27 @@ class Connection:
         bg_error: str | None = None
         bg_cancelled = False
         try:
-            await run_agent.run_async(prompt, images=images or None)
+            final_text = await run_agent.run_async(prompt, images=images or None)
+            plan_updated = False
+            if (
+                run_agent.config.permission_mode == PermissionMode.PLAN
+                and isinstance(final_text, str)
+                and final_text.strip()
+            ):
+                with contextlib.suppress(Exception):
+                    run_agent.plan_state = update_plan_state(
+                        getattr(run_agent, "plan_state", None),
+                        session_id=run_sid or "session",
+                        content=final_text,
+                        status="draft",
+                    )
+                    plan_updated = True
             if run_store is not None:
                 with contextlib.suppress(Exception):
                     run_store.record(run_agent)
             if self.agent is run_agent:
+                if plan_updated:
+                    self.send({"type": "plan", "plan": run_agent.plan_state})
                 self.send({"type": "telemetry", **run_agent.telemetry.snapshot()})
                 if run_store is not None:
                     self.send({
@@ -1191,6 +1282,9 @@ class Connection:
                     "open_todos": int(getattr(run_agent, "last_open_todos", 0)),
                     "auto_continues": int(getattr(run_agent, "last_auto_continues", 0)),
                     "auto_continue_max": int(getattr(run_agent.config, "auto_continue_max", 5)),
+                    "turn_cost_usd": float(getattr(run_agent, "last_turn_cost_usd", 0.0) or 0.0),
+                    "cost_limit_hit": bool(getattr(run_agent, "last_cost_limit_hit", False)),
+                    "cost_limit_usd": float(getattr(run_agent.config, "turn_cost_limit_usd", 0.0) or 0.0),
                 })
                 # Plugin-requested turns that arrived while this one ran.
                 asyncio.get_running_loop().call_soon(self._drain_plugin_prompts)
@@ -1663,7 +1757,7 @@ class Connection:
             with contextlib.suppress(Exception):
                 self.agent._applied_plugins.dispose_all(self.agent.registry)
         self._build()
-        self.send({"type": "cleared", "running_sessions": self._running_session_ids()})
+        self.send({"type": "cleared", "running_sessions": self._running_session_ids(), "plan": None})
         self.send({"type": "profile", **self._profile_data()})
         self.send({"type": "workspace", **self._workspace_data()})
         self.send({"type": "tools", "tools": self.agent.tools_state()})
@@ -1696,7 +1790,7 @@ class Connection:
             return
         self.workspace = os.getcwd()
         self._build()
-        self.send({"type": "cleared", "running_sessions": self._running_session_ids()})
+        self.send({"type": "cleared", "running_sessions": self._running_session_ids(), "plan": None})
         self.send({"type": "workspace", **self._workspace_data()})
         self.send({"type": "profile", **self._profile_data()})
         self.send({"type": "tools", "tools": self.agent.tools_state()})
@@ -1786,6 +1880,7 @@ class Connection:
                 "busy": self.busy,
                 "live_events": live_events,
                 "running_sessions": self._running_session_ids(),
+                "plan": getattr(self.agent, "plan_state", None),
             })
             self.send({"type": "todos", "todos": self.agent.todos_state()})
             self.send({"type": "telemetry", **self.agent.telemetry.snapshot()})
@@ -1840,6 +1935,7 @@ class Connection:
             "busy": False,
             "live_events": [],
             "running_sessions": self._running_session_ids(),
+            "plan": getattr(self.agent, "plan_state", None),
         })
         self.send({"type": "todos", "todos": self.agent.todos_state()})
         self.send({"type": "telemetry", **self.agent.telemetry.snapshot()})
@@ -1915,6 +2011,20 @@ class Connection:
         if new_settings.get("subagent_max_summary_chars") is not None:
             with contextlib.suppress(TypeError, ValueError):
                 cfg.subagent_max_summary_chars = max(500, min(32000, int(new_settings["subagent_max_summary_chars"])))
+        if "compact_model" in new_settings:
+            cm = str(new_settings.get("compact_model") or "").strip()
+            cfg.compact_model = cm or (str(new_settings.get("aux_model") or "").strip() or cfg.model)
+        if "subagent_model" in new_settings:
+            cfg.subagent_model = str(new_settings.get("subagent_model") or "").strip()
+        if "subagent_reasoning_effort" in new_settings:
+            se = str(new_settings.get("subagent_reasoning_effort") or "").strip().lower()
+            if se in ("auto", "off", "low", "medium", "high"):
+                cfg.subagent_reasoning_effort = se
+        if "aux_model" in new_settings:
+            cfg.aux_model = str(new_settings.get("aux_model") or "").strip()
+        if new_settings.get("turn_cost_limit_usd") is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                cfg.turn_cost_limit_usd = max(0.0, min(1000.0, float(new_settings["turn_cost_limit_usd"])))
         with contextlib.suppress(Exception):
             self._refresh_system_prompt()
         self.send({"type": "cockpit", **self._cockpit_snapshot()})
@@ -2648,6 +2758,17 @@ def create_app(
             "subagent_max_summary_chars": int(
                 settings.get("subagent_max_summary_chars") or c.subagent_max_summary_chars
             ),
+            "compact_model": str(settings.get("compact_model") or ""),
+            "subagent_model": str(settings.get("subagent_model") or ""),
+            "subagent_reasoning_effort": str(
+                settings.get("subagent_reasoning_effort") or c.subagent_reasoning_effort or "low"
+            ),
+            "aux_model": str(settings.get("aux_model") or ""),
+            "turn_cost_limit_usd": float(
+                settings.get("turn_cost_limit_usd")
+                if settings.get("turn_cost_limit_usd") is not None
+                else c.turn_cost_limit_usd
+            ),
             "models_auto_refresh": bool(settings.get("models_auto_refresh", True)),
             "models_cache_ttl": int(resolve_ttl_seconds(settings)),
         }
@@ -2727,6 +2848,26 @@ def create_app(
             if lang_val not in ("zh", "en"):
                 return JSONResponse({"ok": False, "error": f"Invalid language: {lang_val}"}, status_code=400)
             user_raw["language"] = lang_val
+        for model_key in ("compact_model", "subagent_model", "aux_model"):
+            if model_key in body:
+                mv = str(body.get(model_key) or "").strip()
+                if mv:
+                    user_raw[model_key] = mv
+                else:
+                    user_raw.pop(model_key, None)
+        if "subagent_reasoning_effort" in body and body["subagent_reasoning_effort"] not in (None, ""):
+            se_val = str(body["subagent_reasoning_effort"]).strip().lower()
+            if se_val not in ("auto", "off", "low", "medium", "high"):
+                return JSONResponse(
+                    {"ok": False, "error": f"Invalid subagent_reasoning_effort: {se_val}"}, status_code=400
+                )
+            user_raw["subagent_reasoning_effort"] = se_val
+        if "turn_cost_limit_usd" in body and body["turn_cost_limit_usd"] not in (None, ""):
+            try:
+                lim = float(body["turn_cost_limit_usd"])
+            except (TypeError, ValueError):
+                return JSONResponse({"ok": False, "error": "Invalid turn_cost_limit_usd"}, status_code=400)
+            user_raw["turn_cost_limit_usd"] = round(max(0.0, min(1000.0, lim)), 4)
 
         _write_user_settings_raw(user_raw)
         fresh = load_settings(user_path=_user_settings_file())

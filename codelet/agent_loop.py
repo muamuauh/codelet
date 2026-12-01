@@ -220,6 +220,11 @@ class AgentLoop:
         # Todo store: parent owns its own; subagents get a fresh one (so their
         # bookkeeping doesn't pollute the parent's panel).
         self.todo_store = todo_store or TodoStore()
+        # Persisted plan document state (updated in PLAN mode / web Plan tab).
+        self.plan_state: dict[str, Any] | None = None
+        # Per-turn spend & optional budget guard flags.
+        self.last_turn_cost_usd: float = 0.0
+        self.last_cost_limit_hit: bool = False
 
         # Hooks: parent reads from Config.hooks; subagents inherit the same
         # runner instance (passed in by the SubAgent runner).
@@ -364,9 +369,13 @@ class AgentLoop:
         llm_calls = 0
         max_turns_hit = False
         self.last_max_turns_hit = False
+        self.last_cost_limit_hit = False
+        self.last_turn_cost_usd = 0.0
+        turn_cost_start = float(getattr(self.telemetry.cumulative, "cost_usd", 0.0) or 0.0)
+        cost_limit_usd = float(getattr(self.config, "turn_cost_limit_usd", 0.0) or 0.0)
         # Why this turn ended (surfaced to the UI so a pause is never silent):
         # done | needs_input | manual_mode | read_only | auto_continue_off |
-        # auto_continue_limit | stalled | max_turns
+        # auto_continue_limit | stalled | max_turns | cost_limit
         stop_reason = "done"
         auto_continues = 0
         tool_rounds_since_nudge = 0
@@ -406,6 +415,11 @@ class AgentLoop:
                 )
                 if stop_reason != "continue":
                     break
+                cur_turn_cost = max(0.0, float(getattr(self.telemetry.cumulative, "cost_usd", 0.0) or 0.0) - turn_cost_start)
+                if cost_limit_usd > 0 and cur_turn_cost >= cost_limit_usd:
+                    self.last_cost_limit_hit = True
+                    stop_reason = "cost_limit"
+                    break
                 auto_continues += 1
                 open_items = self._open_todos()
                 self._sink.notice(
@@ -444,6 +458,17 @@ class AgentLoop:
                 # A failing summarizer must NOT kill the agent. Log and move on.
                 self._sink.notice(f"compaction skipped: {exc}", level="dim")
                 self._trace("error", where="compaction", error=str(exc)[:2000])
+
+            cur_turn_cost = max(0.0, float(getattr(self.telemetry.cumulative, "cost_usd", 0.0) or 0.0) - turn_cost_start)
+            if cost_limit_usd > 0 and cur_turn_cost >= cost_limit_usd:
+                self.last_cost_limit_hit = True
+                stop_reason = "cost_limit"
+                if not final_text:
+                    final_text = (
+                        f"(paused: turn spend ${cur_turn_cost:.3f} reached budget guard "
+                        f"${cost_limit_usd:.2f})"
+                    )
+                break
         else:
             max_turns_hit = True
             self.last_max_turns_hit = True
@@ -460,9 +485,14 @@ class AgentLoop:
         self.last_stop_reason = stop_reason
         self.last_open_todos = len(self._open_todos())
         self.last_auto_continues = auto_continues
+        self.last_turn_cost_usd = round(
+            max(0.0, float(getattr(self.telemetry.cumulative, "cost_usd", 0.0) or 0.0) - turn_cost_start),
+            6,
+        )
         self._trace("turn_end", final_chars=len(final_text), llm_calls=llm_calls,
                     max_turns_hit=max_turns_hit, stop_reason=stop_reason,
-                    auto_continues=auto_continues)
+                    auto_continues=auto_continues, turn_cost_usd=self.last_turn_cost_usd,
+                    cost_limit_hit=self.last_cost_limit_hit)
         return final_text
 
     # ---------- auto-continue (AUTO mode) ----------
@@ -1211,9 +1241,23 @@ class AgentLoop:
             self._last_cost = row.cost_usd
 
     def _pinned_state(self) -> str:
-        """State re-attached verbatim after an L2 summary: the plan must not be
-        paraphrased away along with the conversation that produced it."""
-        return self.todo_store.render_plain() if self.todo_store.todos else ""
+        """State re-attached verbatim after an L2 summary: the plan and checklist
+        must not be paraphrased away along with the conversation that produced them."""
+        parts: list[str] = []
+        plan = getattr(self, "plan_state", None)
+        if isinstance(plan, dict) and (plan.get("content") or "").strip():
+            status = str(plan.get("status") or "draft")
+            ver = int(plan.get("version") or 1)
+            title = str(plan.get("title") or "Plan").strip()
+            path = str(plan.get("path") or "").strip()
+            where = f" ({path})" if path else ""
+            parts.append(
+                f"Active plan [{status}, v{ver}]: {title}{where}. "
+                "Use read_file on the plan path if you need exact steps."
+            )
+        if self.todo_store.todos:
+            parts.append(self.todo_store.render_plain())
+        return "\n\n".join(parts)
 
     def _cap_output(self, tool_use_id: str, output: str, *, tool_name: str = "") -> str:
         """L0: cap one tool output at `max_output_chars`, keeping head and tail

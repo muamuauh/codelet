@@ -187,7 +187,19 @@ class SubAgentSession:
         cfg_turns = getattr(self._parent_config, "subagent_max_turns", PER_SUBAGENT_TURN_CAP)
         default_turns = max(1, int(cfg_turns if cfg_turns is not None else PER_SUBAGENT_TURN_CAP))
         max_turns = max(1, int(spec.max_turns)) if spec.max_turns else default_turns
-        child_config = replace(self._parent_config, max_turns=max_turns)
+        sub_model = str(getattr(self._parent_config, "subagent_model", "") or "").strip() or self._parent_config.model
+        sub_effort_raw = str(getattr(self._parent_config, "subagent_reasoning_effort", "") or "").strip().lower()
+        sub_effort = (
+            sub_effort_raw
+            if sub_effort_raw in ("auto", "off", "low", "medium", "high")
+            else self._parent_config.reasoning_effort
+        )
+        child_config = replace(
+            self._parent_config,
+            max_turns=max_turns,
+            model=sub_model,
+            reasoning_effort=sub_effort,
+        )
 
         # AgentLoop applies `allowed_tools` itself (strip + rebind). We pass it
         # through so dynamic tools (Task/TodoWrite/Skill) bind to the child and
@@ -232,6 +244,8 @@ class SubAgentSession:
             and (not summary_text.strip() or summary_text.strip() == "(max turns reached without a final response)")
         ):
             try:
+                import inspect
+
                 synth_msgs = list(child.context.get_api_messages()) + [{
                     "role": "user",
                     "content": (
@@ -240,16 +254,24 @@ class SubAgentSession:
                         "and note anything still incomplete."
                     ),
                 }]
-                resp = await asyncio.to_thread(
-                    self._client.chat,
-                    messages=synth_msgs,
-                    system=child.context.system_prompt,
-                    tools=[],
-                    model=child_config.model,
-                    max_tokens=min(child_config.max_tokens, 2048),
-                )
+                synth_model = str(getattr(self._parent_config, "aux_model", "") or "").strip() or child_config.model
+                synth_kwargs: dict[str, Any] = {
+                    "messages": synth_msgs,
+                    "system": child.context.system_prompt,
+                    "tools": [],
+                    "model": synth_model,
+                    "max_tokens": min(child_config.max_tokens, 2048),
+                }
+                try:
+                    sig = inspect.signature(self._client.chat)
+                    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                    if "reasoning_effort" in sig.parameters or has_varkw:
+                        synth_kwargs["reasoning_effort"] = "off"
+                except (TypeError, ValueError):
+                    pass
+                resp = await asyncio.to_thread(self._client.chat, **synth_kwargs)
                 if self._telemetry is not None and getattr(resp, "usage", None):
-                    self._telemetry.record_aux(child_config.model, resp.usage, "subagent_synthesis")
+                    self._telemetry.record_aux(synth_model, resp.usage, "subagent_synthesis")
                 synth_text ="\n".join(resp.text_blocks).strip()
                 if synth_text:
                     summary_text = synth_text + f"\n\n[note: reached subagent max_turns={max_turns}; synthesized from partial progress]"

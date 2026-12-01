@@ -290,6 +290,7 @@
         <div class="insp-tabs" role="tablist">
           <button class="insp-tab active" type="button" data-tab="cockpit" role="tab">Cockpit</button>
           <button class="insp-tab" type="button" data-tab="btw" role="tab">Side <span class="tab-sub">/btw</span></button>
+          <button class="insp-tab" type="button" data-tab="plan" role="tab">Plan <span id="tab-plan-dot" class="tab-dot hidden"></span></button>
           <button class="insp-tab" type="button" data-tab="tasks" role="tab">Tasks <span id="tab-tasks-cnt" class="tab-cnt">0</span></button>
           <button class="insp-tab" type="button" data-tab="changes" role="tab">Changes <span id="tab-changes-cnt" class="tab-cnt">0</span></button>
         </div>
@@ -527,7 +528,37 @@
         </form>
       </section>
 
-      <!-- Tab 3: Live Tasks -->
+      <!-- Tab 3: Persistent Plan Viewer -->
+      <section class="insp-pane plan-pane" data-pane="plan">
+        <div id="plan-empty" class="plan-pane-empty">
+          <div class="btw-empty-ic">📋</div>
+          <div class="btw-empty-t" data-i18n="plan.pane_empty_title">暂无已保存的计划</div>
+          <p class="muted" data-i18n="plan.pane_empty_desc">在 Plan 模式下生成的实施计划会自动保存为 Markdown 文件并固定在这里，随时可查阅、切换版本或导出。</p>
+          <button id="plan-enter-mode" class="plan-btn primary" type="button" data-i18n="plan.pane_enter_mode">切换到 Plan 模式</button>
+        </div>
+        <div id="plan-active" class="plan-pane-active hidden">
+          <div class="plan-pane-head">
+            <div class="plan-pane-meta">
+              <span id="plan-pane-status" class="plan-pane-status draft">草稿</span>
+              <select id="plan-ver-select" class="ck-tb-sel plan-ver-sel" title="版本历史"></select>
+            </div>
+            <div class="plan-pane-tools">
+              <button id="plan-copy-btn" class="ck-mini-btn" type="button" data-i18n="plan.pane_copy">复制</button>
+              <button id="plan-dl-btn" class="ck-mini-btn" type="button" data-i18n="plan.pane_download">下载 .md</button>
+              <button id="plan-export-ws-btn" class="ck-mini-btn" type="button" data-i18n="plan.pane_export_ws">存到工作区</button>
+              <button id="plan-clear-btn" class="ck-mini-btn" type="button" data-i18n="tasks.clear">清空</button>
+            </div>
+          </div>
+          <div id="plan-pane-path" class="plan-pane-path mono hidden"></div>
+          <div id="plan-pane-body" class="plan-pane-body md"></div>
+          <div id="plan-pane-foot" class="plan-pane-foot hidden">
+            <button id="plan-pane-approve" class="plan-btn primary" type="button" data-i18n="plan.approve_btn">批准并执行</button>
+            <button id="plan-pane-approve-auto" class="plan-btn" type="button" data-i18n="plan.approve_auto">Auto 执行</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 4: Live Tasks -->
       <section class="insp-pane" data-pane="tasks">
         <div class="tasks-head">
           <div class="tasks-head-row">
@@ -750,7 +781,41 @@
                   <label class="st-lbl" for="st-gen-sub-summary" data-i18n="st.gen.sub_summary">子代理返回摘要上限字符数 (subagent_max_summary_chars)</label>
                   <input id="st-gen-sub-summary" class="st-input mono" type="number" min="500" max="32000" step="500" />
                 </div>
+                <div class="st-field">
+                  <label class="st-lbl" for="st-gen-sub-effort" data-i18n="st.gen.sub_effort">子代理思考深度 (subagent_reasoning_effort)</label>
+                  <select id="st-gen-sub-effort" class="st-input">
+                    <option value="low" data-i18n="st.gen.effort_low">Low（推荐，省花费）</option>
+                    <option value="off" data-i18n="st.gen.effort_off">Off（关闭思考）</option>
+                    <option value="auto" data-i18n="st.gen.effort_auto">Auto（模型默认）</option>
+                    <option value="medium">Medium</option>
+                    <option value="high">High</option>
+                  </select>
+                </div>
               </div>
+            </div>
+
+            <div class="st-sec">
+              <div class="st-sec-title" data-i18n="st.gen.cost_sec">花费与模型路由 (Cost &amp; Model Routing)</div>
+              <datalist id="st-model-datalist"></datalist>
+              <div class="st-grid">
+                <div class="st-field">
+                  <label class="st-lbl" for="st-gen-compact-model" data-i18n="st.gen.compact_model">压缩摘要模型 (compact_model)</label>
+                  <input id="st-gen-compact-model" class="st-input mono" type="text" list="st-model-datalist" placeholder="留空则跟随辅助模型/主模型" autocomplete="off" />
+                </div>
+                <div class="st-field">
+                  <label class="st-lbl" for="st-gen-sub-model" data-i18n="st.gen.sub_model">子代理模型 (subagent_model)</label>
+                  <input id="st-gen-sub-model" class="st-input mono" type="text" list="st-model-datalist" placeholder="留空则继承主模型" autocomplete="off" />
+                </div>
+                <div class="st-field">
+                  <label class="st-lbl" for="st-gen-aux-model" data-i18n="st.gen.aux_model">辅助轻量模型 (aux_model)</label>
+                  <input id="st-gen-aux-model" class="st-input mono" type="text" list="st-model-datalist" placeholder="标题/合成等轻量任务，留空跟随主模型" autocomplete="off" />
+                </div>
+                <div class="st-field">
+                  <label class="st-lbl" for="st-gen-cost-limit" data-i18n="st.gen.cost_limit">单轮花费保护上限 USD (0 = 不限)</label>
+                  <input id="st-gen-cost-limit" class="st-input mono" type="number" min="0" max="1000" step="0.1" />
+                </div>
+              </div>
+              <div class="st-hint" data-i18n="st.gen.cost_hint">为压缩摘要、子代理、标题生成指定便宜快速的模型（如 Haiku / Sonnet / Mini / Flash），可显著降低复杂任务的单次花费。</div>
             </div>
 
             <div class="st-sec">

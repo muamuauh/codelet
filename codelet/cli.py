@@ -114,18 +114,27 @@ def _build_config(args: argparse.Namespace, settings: dict[str, Any]) -> Config:
         cfg.auto_continue = settings["auto_continue"]
     for key in ("max_turns", "auto_continue_max", "max_tokens", "context_window", "compact_keep_recent",
                 "compact_summary_target_tokens", "compact_clear_min_chars",
-                "compact_clear_max_tokens", "compact_clear_keep_tokens", "max_output_chars", "max_context_messages",
+                "compact_clear_max_tokens", "compact_clear_keep_tokens", "compact_cache_ttl_seconds",
+                "max_output_chars", "max_context_messages",
                 "subagent_max_turns", "subagent_max_depth", "subagent_max_summary_chars"):
         if key in settings and isinstance(settings[key], int):
             setattr(cfg, key, settings[key])
-    for key in ("compact_threshold_ratio", "compact_clear_ratio"):
+    for key in ("compact_threshold_ratio", "compact_clear_ratio", "compact_hot_clear_ratio", "turn_cost_limit_usd"):
         if key in settings:
             try:
                 setattr(cfg, key, float(settings[key]))
             except (TypeError, ValueError):
                 pass
     if "compact_model" in settings:
-        cfg.compact_model = str(settings["compact_model"])
+        cfg.compact_model = str(settings["compact_model"] or "").strip()
+    if "subagent_model" in settings:
+        cfg.subagent_model = str(settings["subagent_model"] or "").strip()
+    if "aux_model" in settings:
+        cfg.aux_model = str(settings["aux_model"] or "").strip()
+    if "subagent_reasoning_effort" in settings:
+        sub_eff = str(settings["subagent_reasoning_effort"] or "").strip().lower()
+        if sub_eff in ("auto", "off", "low", "medium", "high"):
+            cfg.subagent_reasoning_effort = sub_eff
     if "stream" in settings and isinstance(settings["stream"], bool):
         cfg.stream = settings["stream"]
     if "hooks" in settings and isinstance(settings["hooks"], dict):
@@ -181,11 +190,12 @@ def _build_config(args: argparse.Namespace, settings: dict[str, Any]) -> Config:
         cfg.context_window = profile["context_window"]
     if profile.get("compact_model"):
         cfg.compact_model = profile["compact_model"]
-    elif "compact_model" not in settings and cfg.provider != LLMProvider.ANTHROPIC:
+    elif not settings.get("compact_model") and cfg.provider != LLMProvider.ANTHROPIC:
         # The default summarizer is an Anthropic model id, which an OpenAI-
         # compatible endpoint (DeepSeek, Moonshot, ...) may not serve -- every
-        # compaction would then fail and be skipped. Its own model always exists.
-        cfg.compact_model = cfg.model
+        # compaction would then fail and be skipped. Prefer aux_model if set,
+        # otherwise fall back to the active model.
+        cfg.compact_model = cfg.aux_model or cfg.model
 
     # ---- merge cached model catalog metadata (disk-only, zero startup latency) ----
     cached = ModelCatalog(ttl_seconds=resolve_ttl_seconds(settings)).get_cached(

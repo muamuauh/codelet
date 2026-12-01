@@ -208,6 +208,17 @@ const I18N = {
     "plan.approve_auto": "Auto 执行",
     "plan.edit": "编辑",
     "plan.delete": "删除",
+    "plan.open_side": "在右侧查看",
+    "plan.pane_empty_title": "暂无已保存的计划",
+    "plan.pane_empty_desc": "在 Plan 模式下生成的实施计划会自动保存为 Markdown 文件并固定在这里，随时可查阅、切换版本或导出。",
+    "plan.pane_enter_mode": "切换到 Plan 模式",
+    "plan.pane_draft": "草稿",
+    "plan.pane_approved": "已批准",
+    "plan.pane_copy": "复制",
+    "plan.pane_copied": "已复制",
+    "plan.pane_download": "下载 .md",
+    "plan.pane_export_ws": "存到工作区",
+    "plan.pane_saved_ws": "已导出到工作区",
     "turn.max_turns_msg": "已达到单轮最大工具步数上限（{n} 步），任务已暂停。",
     "turn.continue_btn": "继续执行",
     "turn.pause.needs_input": "模型在等你回复（任务清单还有 {n} 项未完成）。回答它的问题，或直接继续。",
@@ -221,6 +232,17 @@ const I18N = {
     "turn.auto_continue_marker": "自动继续 {x}",
     "st.gen.auto_continue": "AUTO 模式下，任务清单未完成时自动继续执行 (auto_continue)",
     "st.gen.auto_continue_max": "每轮最多自动继续次数 (auto_continue_max)",
+    "st.gen.sub_effort": "子代理思考深度 (subagent_reasoning_effort)",
+    "st.gen.effort_low": "Low（推荐，省花费）",
+    "st.gen.effort_off": "Off（关闭思考）",
+    "st.gen.effort_auto": "Auto（模型默认）",
+    "st.gen.cost_sec": "花费与模型路由 (Cost & Model Routing)",
+    "st.gen.compact_model": "压缩摘要模型 (compact_model)",
+    "st.gen.sub_model": "子代理模型 (subagent_model)",
+    "st.gen.aux_model": "辅助轻量模型 (aux_model)",
+    "st.gen.cost_limit": "单轮花费保护上限 USD (0 = 不限)",
+    "st.gen.cost_hint": "为压缩摘要、子代理、标题生成指定便宜快速的模型（如 Haiku / Sonnet / Mini / Flash），可显著降低复杂任务的单次花费。",
+    "turn.cost_limit_msg": "本轮花费已达到保护上限（${cost} / 上限 ${limit}），已暂停自动执行。",
     "turn.continue_prompt": "继续",
     "turn.open_settings": "调整上限",
     "turn.resumed": "已继续执行",
@@ -368,6 +390,17 @@ const I18N = {
     "plan.approve_auto": "Approve (Auto)",
     "plan.edit": "Edit",
     "plan.delete": "Delete",
+    "plan.open_side": "View in sidebar",
+    "plan.pane_empty_title": "No saved plan yet",
+    "plan.pane_empty_desc": "Plans generated in Plan mode are automatically saved as Markdown files and pinned here for quick viewing, version switching, or export.",
+    "plan.pane_enter_mode": "Switch to Plan mode",
+    "plan.pane_draft": "Draft",
+    "plan.pane_approved": "Approved",
+    "plan.pane_copy": "Copy",
+    "plan.pane_copied": "Copied",
+    "plan.pane_download": "Download .md",
+    "plan.pane_export_ws": "Save to workspace",
+    "plan.pane_saved_ws": "Exported to workspace",
     "turn.max_turns_msg": "Reached the per-turn tool step limit ({n} steps); execution paused.",
     "turn.continue_btn": "Continue",
     "turn.pause.needs_input": "The model is waiting for your reply ({n} todo item(s) still open). Answer it, or just continue.",
@@ -381,6 +414,17 @@ const I18N = {
     "turn.auto_continue_marker": "Auto-continue {x}",
     "st.gen.auto_continue": "In AUTO mode, keep going automatically while the todo list has open items (auto_continue)",
     "st.gen.auto_continue_max": "Max auto-continues per turn (auto_continue_max)",
+    "st.gen.sub_effort": "SubAgent reasoning effort (subagent_reasoning_effort)",
+    "st.gen.effort_low": "Low (Recommended, lower cost)",
+    "st.gen.effort_off": "Off (Disable thinking)",
+    "st.gen.effort_auto": "Auto (Model default)",
+    "st.gen.cost_sec": "Cost & Model Routing",
+    "st.gen.compact_model": "Compaction summary model (compact_model)",
+    "st.gen.sub_model": "SubAgent model (subagent_model)",
+    "st.gen.aux_model": "Auxiliary lightweight model (aux_model)",
+    "st.gen.cost_limit": "Per-turn cost guard USD (0 = unlimited)",
+    "st.gen.cost_hint": "Route compaction, subagents, and title synthesis to a fast, low-cost model (e.g. Haiku / Sonnet / Mini / Flash) to cut per-task spend.",
+    "turn.cost_limit_msg": "Turn spend reached the budget guard (${cost} / limit ${limit}); autonomous execution paused.",
     "turn.continue_prompt": "Continue",
     "turn.open_settings": "Adjust limit",
     "turn.resumed": "Resumed",
@@ -868,7 +912,7 @@ function appendToolCard(a, { name, input, output = "", is_error = false, status 
   return card;
 }
 
-function finalizeAssistantTurn(a, { cancelled = false, mode = "" } = {}) {
+function finalizeAssistantTurn(a, { cancelled = false, mode = "", turnCost = 0 } = {}) {
   if (!a || a.finalized) return;
   a.finalized = true;
   a.activeThinkBody = null;
@@ -879,6 +923,14 @@ function finalizeAssistantTurn(a, { cancelled = false, mode = "" } = {}) {
     updateTraceSummary(a, { done: true, cancelled, showDuration: true });
     // Collapse thinking & tool calls automatically once the final answer is ready.
     a.traceEl.open = !hasFinalText || cancelled;
+  }
+  if (!cancelled && turnCost > 0 && a.head && !a.head.querySelector(".msg-cost")) {
+    const costLabel = turnCost >= 0.01 ? `$${turnCost.toFixed(3)}` : `$${turnCost.toFixed(4)}`;
+    const costEl = el("span", "msg-cost", costLabel);
+    costEl.title = currentLang === "en" ? "This turn spend" : "本轮花费";
+    const copyBtn = a.head.querySelector(".msg-copy");
+    if (copyBtn) a.head.insertBefore(costEl, copyBtn);
+    else a.head.appendChild(costEl);
   }
   const effectiveMode = mode || activeMode;
   if (!cancelled && hasFinalText && effectiveMode === "plan" && typeof attachPlanReview === "function") {
@@ -897,8 +949,10 @@ function render(ev) {
       setBusy(false);
       if (Array.isArray(ev.running_sessions)) syncRunningSessions(ev.running_sessions);
       if (typeof resetPlanReviewState === "function") resetPlanReviewState();
+      if (typeof renderPlanPane === "function") renderPlanPane(ev.plan || null);
       toggleEmpty(); highlight(); renderCockpitToolbar();
       return;
+    case "plan": return onPlanFrame(ev);
     case "sessions_changed":
       if (ev.active_session_id) activeSession = ev.active_session_id;
       if (Array.isArray(ev.running_sessions)) syncRunningSessions(ev.running_sessions);
@@ -1017,10 +1071,16 @@ function render(ev) {
     case "turn_done": {
       if (current) {
         flushAssistantMarkdown(current);
-        finalizeAssistantTurn(current, { cancelled: ev.type === "turn_cancelled", mode: ev.mode || "" });
+        finalizeAssistantTurn(current, {
+          cancelled: ev.type === "turn_cancelled",
+          mode: ev.mode || "",
+          turnCost: ev.type === "turn_done" ? Number(ev.turn_cost_usd || 0) : 0,
+        });
       }
       current = null; setBusy(false);
-      if (ev.type === "turn_done" && ev.max_turns_hit) {
+      if (ev.type === "turn_done" && ev.cost_limit_hit) {
+        appendCostLimitBanner(Number(ev.turn_cost_usd || 0), Number(ev.cost_limit_usd || 0));
+      } else if (ev.type === "turn_done" && ev.max_turns_hit) {
         appendMaxTurnsBanner(ev.max_turns || 60);
       } else if (ev.type === "turn_done" && (ev.open_todos || 0) > 0 && ev.stop_reason && ev.stop_reason !== "done") {
         appendPauseBanner(ev);
@@ -1072,6 +1132,33 @@ function appendPauseBanner(ev) {
 function appendMaxTurnsBanner(limit) {
   const card = el("div", "max-turns-banner");
   const msg = el("div", "mt-msg", t("turn.max_turns_msg").replace("{n}", String(limit)));
+  const acts = el("div", "mt-acts");
+  const contBtn = el("button", "plan-btn primary", t("turn.continue_btn"));
+  contBtn.type = "button";
+  contBtn.onclick = () => {
+    if (busy) return;
+    contBtn.disabled = true;
+    contBtn.textContent = t("turn.resumed");
+    card.classList.add("resumed");
+    dispatchPlanPrompt(t("turn.continue_prompt"));
+  };
+  const cfgBtn = el("button", "plan-btn ghost", t("turn.open_settings"));
+  cfgBtn.type = "button";
+  cfgBtn.onclick = () => openSettingsModal("general");
+  acts.appendChild(cfgBtn);
+  acts.appendChild(contBtn);
+  card.appendChild(msg);
+  card.appendChild(acts);
+  transcript.appendChild(card);
+  toggleEmpty();
+}
+
+function appendCostLimitBanner(turnCost, limitUsd) {
+  const card = el("div", "max-turns-banner");
+  const msgText = t("turn.cost_limit_msg")
+    .replace("${cost}", `$${Number(turnCost || 0).toFixed(3)}`)
+    .replace("${limit}", `$${Number(limitUsd || 0).toFixed(2)}`);
+  const msg = el("div", "mt-msg", "💰 " + msgText);
   const acts = el("div", "mt-acts");
   const contBtn = el("button", "plan-btn primary", t("turn.continue_btn"));
   contBtn.type = "button";
@@ -2502,6 +2589,7 @@ function onResumed(ev) {
   } else if (!isLiveBusy && activeMode === "plan" && lastPlanCandidate && typeof attachPlanReview === "function") {
     attachPlanReview(lastPlanCandidate);
   }
+  if (typeof renderPlanPane === "function") renderPlanPane(ev.plan || null);
   toggleEmpty(); highlight(); renderCockpitToolbar(); scroll(true);
 }
 
@@ -3704,6 +3792,21 @@ function populateGeneralSettings(gen) {
   if ($("st-gen-sub-turns")) $("st-gen-sub-turns").value = g.subagent_max_turns ?? 20;
   if ($("st-gen-sub-depth")) $("st-gen-sub-depth").value = g.subagent_max_depth ?? 2;
   if ($("st-gen-sub-summary")) $("st-gen-sub-summary").value = g.subagent_max_summary_chars ?? 8000;
+  if ($("st-gen-sub-effort")) $("st-gen-sub-effort").value = g.subagent_reasoning_effort || "low";
+  if ($("st-gen-compact-model")) $("st-gen-compact-model").value = g.compact_model || "";
+  if ($("st-gen-sub-model")) $("st-gen-sub-model").value = g.subagent_model || "";
+  if ($("st-gen-aux-model")) $("st-gen-aux-model").value = g.aux_model || "";
+  if ($("st-gen-cost-limit")) $("st-gen-cost-limit").value = g.turn_cost_limit_usd ?? 0;
+  const dl = $("st-model-datalist");
+  if (dl && Array.isArray(modelCatalog)) {
+    dl.innerHTML = "";
+    modelCatalog.forEach((m) => {
+      if (!m || !m.id) return;
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      dl.appendChild(opt);
+    });
+  }
   if ($("st-gen-cache-ttl")) $("st-gen-cache-ttl").value = g.models_cache_ttl ?? 86400;
   if ($("st-gen-auto-refresh")) $("st-gen-auto-refresh").checked = g.models_auto_refresh !== false;
   if ($("st-gen-auto-continue")) $("st-gen-auto-continue").checked = g.auto_continue !== false;
@@ -4291,6 +4394,11 @@ $("st-gen-save")?.addEventListener("click", async () => {
       subagent_max_turns: Number($("st-gen-sub-turns").value),
       subagent_max_depth: Number($("st-gen-sub-depth").value),
       subagent_max_summary_chars: Number($("st-gen-sub-summary").value),
+      subagent_reasoning_effort: $("st-gen-sub-effort")?.value || "low",
+      compact_model: ($("st-gen-compact-model")?.value || "").trim(),
+      subagent_model: ($("st-gen-sub-model")?.value || "").trim(),
+      aux_model: ($("st-gen-aux-model")?.value || "").trim(),
+      turn_cost_limit_usd: Number($("st-gen-cost-limit")?.value ?? 0),
       models_cache_ttl: Number($("st-gen-cache-ttl").value),
       models_auto_refresh: Boolean($("st-gen-auto-refresh").checked),
       auto_continue: Boolean($("st-gen-auto-continue")?.checked),
@@ -5020,11 +5128,19 @@ function attachPlanReview(entry) {
   entry.msg.classList.add("plan-card");
   allPlanEntries.push(entry);
 
-  // Add subtle Plan badge next to assistant name
+  // Add subtle Plan badge + "View in sidebar" shortcut next to assistant name
   const badge = el("span", "plan-badge");
+  const openSideBtn = el("button", "plan-open-side", t("plan.open_side"));
+  openSideBtn.type = "button";
+  openSideBtn.onclick = () => openInspector("plan");
   const copyBtn = entry.head.querySelector(".msg-copy");
-  if (copyBtn) entry.head.insertBefore(badge, copyBtn);
-  else entry.head.appendChild(badge);
+  if (copyBtn) {
+    entry.head.insertBefore(badge, copyBtn);
+    entry.head.insertBefore(openSideBtn, copyBtn);
+  } else {
+    entry.head.appendChild(badge);
+    entry.head.appendChild(openSideBtn);
+  }
 
   // Clicking any inline highlight jumps to the matching comment in the tray
   entry.bubble.addEventListener("click", (e) => {
@@ -5111,6 +5227,7 @@ function attachPlanReview(entry) {
       entry.planApproved = true;
       genCompose.classList.add("hidden");
       renderPlanReview(entry);
+      send({ type: "set_plan_status", status: "approved" });
     }
   };
 
@@ -5140,7 +5257,12 @@ function attachPlanReview(entry) {
 }
 
 function refreshAllPlanCardsI18n() {
-  allPlanEntries.forEach((e) => renderPlanReview(e));
+  allPlanEntries.forEach((e) => {
+    renderPlanReview(e);
+    const btn = e.head && e.head.querySelector(".plan-open-side");
+    if (btn) btn.textContent = t("plan.open_side");
+  });
+  if (typeof renderPlanPane === "function") renderPlanPane(activePlan);
 }
 
 function detectPlanTextSelection() {
@@ -5474,6 +5596,195 @@ function onUserQuestionResolved(ev) {
     entry.resolveUI();
     activeQuestionCards.delete(String(ev.id || ""));
   }
+}
+
+// ---------- Right Inspector: persistent Plan tab ----------
+let activePlan = null;
+let selectedPlanVer = null;
+
+function planVersionsList(plan) {
+  if (!plan || !plan.content) return [];
+  const hist = Array.isArray(plan.history) ? plan.history : [];
+  const all = [
+    ...hist.map((h) => ({
+      version: Number(h.version || 1),
+      status: h.status || "draft",
+      title: h.title || plan.title || "Plan",
+      content: h.content || "",
+      updated_at: h.updated_at || "",
+      isLatest: false,
+    })),
+    {
+      version: Number(plan.version || 1),
+      status: plan.status || "draft",
+      title: plan.title || "Plan",
+      content: plan.content || "",
+      updated_at: plan.updated_at || "",
+      isLatest: true,
+    },
+  ];
+  return all.sort((a, b) => b.version - a.version);
+}
+
+function getDisplayedPlanEntry() {
+  const vers = planVersionsList(activePlan);
+  if (!vers.length) return null;
+  if (selectedPlanVer != null) {
+    const found = vers.find((v) => v.version === Number(selectedPlanVer));
+    if (found) return found;
+  }
+  return vers[0];
+}
+
+function renderPlanPane(plan) {
+  activePlan = plan && typeof plan === "object" && plan.content ? plan : null;
+  const dot = $("tab-plan-dot");
+  const emptyEl = $("plan-empty");
+  const activeEl = $("plan-active");
+  if (!emptyEl || !activeEl) return;
+
+  if (!activePlan) {
+    selectedPlanVer = null;
+    if (dot) { dot.classList.add("hidden"); dot.classList.remove("approved"); }
+    emptyEl.classList.remove("hidden");
+    activeEl.classList.add("hidden");
+    return;
+  }
+
+  const vers = planVersionsList(activePlan);
+  if (selectedPlanVer == null || !vers.some((v) => v.version === Number(selectedPlanVer))) {
+    selectedPlanVer = vers[0].version;
+  }
+  const cur = getDisplayedPlanEntry() || vers[0];
+  const isApproved = (activePlan.status || "draft") === "approved";
+
+  if (dot) {
+    dot.classList.remove("hidden");
+    dot.classList.toggle("approved", isApproved);
+  }
+  emptyEl.classList.add("hidden");
+  activeEl.classList.remove("hidden");
+
+  const stEl = $("plan-pane-status");
+  if (stEl) {
+    stEl.className = "plan-pane-status " + (cur.status === "approved" ? "approved" : "draft");
+    stEl.textContent = (cur.status === "approved" ? t("plan.pane_approved") : t("plan.pane_draft")) + ` · v${cur.version}`;
+  }
+
+  const sel = $("plan-ver-select");
+  if (sel) {
+    sel.innerHTML = "";
+    vers.forEach((v) => {
+      const opt = document.createElement("option");
+      opt.value = String(v.version);
+      opt.textContent = v.isLatest ? `v${v.version} (latest)` : `v${v.version}`;
+      if (v.version === cur.version) opt.selected = true;
+      sel.appendChild(opt);
+    });
+    sel.classList.toggle("hidden", vers.length <= 1);
+  }
+
+  const pathEl = $("plan-pane-path");
+  if (pathEl) {
+    if (activePlan.path) {
+      pathEl.textContent = activePlan.path;
+      pathEl.title = activePlan.path;
+      pathEl.classList.remove("hidden");
+    } else {
+      pathEl.classList.add("hidden");
+    }
+  }
+
+  const bodyEl = $("plan-pane-body");
+  if (bodyEl) {
+    bodyEl.innerHTML = renderMarkdown(cur.content || "");
+    wireCodeCopies(bodyEl);
+  }
+
+  const footEl = $("plan-pane-foot");
+  if (footEl) {
+    const showApprove = !isApproved && cur.isLatest;
+    footEl.classList.toggle("hidden", !showApprove);
+    const appBtn = $("plan-pane-approve");
+    const autoBtn = $("plan-pane-approve-auto");
+    if (appBtn) appBtn.disabled = busy;
+    if (autoBtn) autoBtn.disabled = busy;
+  }
+}
+
+function onPlanFrame(ev) {
+  const prevVer = activePlan ? activePlan.version : 0;
+  const nextPlan = ev && ev.plan ? ev.plan : null;
+  selectedPlanVer = nextPlan ? Number(nextPlan.version || 1) : null;
+  renderPlanPane(nextPlan);
+  if (nextPlan && Number(nextPlan.version || 1) > prevVer && !$("app").classList.contains("insp-open")) {
+    // Open the Plan tab automatically when a brand-new plan is generated in Plan mode.
+    openInspector("plan");
+  }
+}
+
+if ($("plan-ver-select")) {
+  $("plan-ver-select").addEventListener("change", (e) => {
+    selectedPlanVer = Number(e.target.value) || null;
+    renderPlanPane(activePlan);
+  });
+}
+if ($("plan-enter-mode")) {
+  $("plan-enter-mode").addEventListener("click", () => {
+    send({ type: "set_mode", mode: "plan" });
+    updateModeUI("plan");
+    $("input")?.focus();
+  });
+}
+if ($("plan-copy-btn")) {
+  $("plan-copy-btn").addEventListener("click", async () => {
+    const cur = getDisplayedPlanEntry();
+    if (!cur || !cur.content) return;
+    try {
+      await navigator.clipboard.writeText(cur.content);
+      const btn = $("plan-copy-btn");
+      btn.textContent = t("plan.pane_copied");
+      setTimeout(() => { btn.textContent = t("plan.pane_copy"); }, 1400);
+    } catch (_) {}
+  });
+}
+if ($("plan-dl-btn")) {
+  $("plan-dl-btn").addEventListener("click", () => {
+    const cur = getDisplayedPlanEntry();
+    if (!cur || !cur.content) return;
+    const fname = activeSession ? `plan-${activeSession}-v${cur.version}.md` : `plan-v${cur.version}.md`;
+    downloadMarkdown(fname, cur.content);
+  });
+}
+if ($("plan-export-ws-btn")) {
+  $("plan-export-ws-btn").addEventListener("click", () => {
+    if (!activePlan) return;
+    send({ type: "export_plan_workspace", filename: "PLAN.md" });
+  });
+}
+if ($("plan-clear-btn")) {
+  $("plan-clear-btn").addEventListener("click", () => {
+    if (!activePlan) return;
+    send({ type: "clear_plan" });
+  });
+}
+if ($("plan-pane-approve")) {
+  $("plan-pane-approve").addEventListener("click", () => {
+    if (busy || !activePlan) return;
+    const prompt = formatPlanReviewPrompt([], { approve: true });
+    if (dispatchPlanPrompt(prompt, { switchMode: "ask" })) {
+      send({ type: "set_plan_status", status: "approved" });
+    }
+  });
+}
+if ($("plan-pane-approve-auto")) {
+  $("plan-pane-approve-auto").addEventListener("click", () => {
+    if (busy || !activePlan) return;
+    const prompt = formatPlanReviewPrompt([], { approve: true });
+    if (dispatchPlanPrompt(prompt, { switchMode: "auto" })) {
+      send({ type: "set_plan_status", status: "approved" });
+    }
+  });
 }
 
 // ---------- bootstrap ----------

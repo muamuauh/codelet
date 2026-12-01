@@ -50,16 +50,11 @@ class AnthropicClient(LLMClient):
             if kwargs["max_tokens"] <= budget:
                 kwargs["max_tokens"] = budget + 2048
 
+        cached_kwargs = self._with_cache_control(kwargs)
+
         started = time.perf_counter()
         if on_text is None:
-            try:
-                response = self._client.messages.create(**kwargs)
-            except Exception:
-                if "thinking" not in kwargs:
-                    raise
-                fb = {k: v for k, v in kwargs.items() if k != "thinking"}
-                fb["max_tokens"] = max_tokens
-                response = self._client.messages.create(**fb)
+            response = self._create_with_fallback(cached_kwargs, kwargs, max_tokens=max_tokens)
             out = self._assemble(response)
             out.usage["latency_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
             if on_reasoning is not None:
@@ -91,14 +86,87 @@ class AnthropicClient(LLMClient):
                     out_res.usage["ttft_ms"] = ttft_ms
                 return out_res
 
+        return self._stream_with_fallback(_run_stream, cached_kwargs, kwargs, max_tokens=max_tokens)
+
+    @staticmethod
+    def _with_cache_control(kwargs: dict[str, Any]) -> dict[str, Any]:
+        """Attach Anthropic prompt-caching breakpoints (`ephemeral`) to system,
+        the last tool definition, and the last message without mutating inputs."""
+        ephemeral = {"type": "ephemeral"}
+        out = dict(kwargs)
+
+        sys_val = out.get("system")
+        if isinstance(sys_val, str) and len(sys_val) >= 1024:
+            out["system"] = [{"type": "text", "text": sys_val, "cache_control": ephemeral}]
+
+        tools = out.get("tools")
+        if isinstance(tools, list) and tools and isinstance(tools[-1], dict):
+            tools_copy = list(tools)
+            tools_copy[-1] = {**tools_copy[-1], "cache_control": ephemeral}
+            out["tools"] = tools_copy
+
+        msgs = out.get("messages")
+        if isinstance(msgs, list) and msgs and isinstance(msgs[-1], dict):
+            msgs_copy = list(msgs)
+            last = dict(msgs_copy[-1])
+            content = last.get("content")
+            if isinstance(content, str) and content:
+                last["content"] = [{"type": "text", "text": content, "cache_control": ephemeral}]
+                msgs_copy[-1] = last
+                out["messages"] = msgs_copy
+            elif isinstance(content, list) and content and isinstance(content[-1], dict):
+                blocks = list(content)
+                blocks[-1] = {**blocks[-1], "cache_control": ephemeral}
+                last["content"] = blocks
+                msgs_copy[-1] = last
+                out["messages"] = msgs_copy
+
+        return out
+
+    def _create_with_fallback(
+        self,
+        cached_kwargs: dict[str, Any],
+        plain_kwargs: dict[str, Any],
+        *,
+        max_tokens: int,
+    ) -> Any:
         try:
-            return _run_stream(kwargs)
+            return self._client.messages.create(**cached_kwargs)
         except Exception:
-            if "thinking" not in kwargs:
+            if cached_kwargs is not plain_kwargs:
+                try:
+                    return self._client.messages.create(**plain_kwargs)
+                except Exception:
+                    if "thinking" not in plain_kwargs:
+                        raise
+            elif "thinking" not in plain_kwargs:
                 raise
-            fb = {k: v for k, v in kwargs.items() if k != "thinking"}
+            fb = {k: v for k, v in plain_kwargs.items() if k != "thinking"}
             fb["max_tokens"] = max_tokens
-            return _run_stream(fb)
+            return self._client.messages.create(**fb)
+
+    @staticmethod
+    def _stream_with_fallback(
+        run_stream: "Callable[[dict[str, Any]], LLMResponse]",
+        cached_kwargs: dict[str, Any],
+        plain_kwargs: dict[str, Any],
+        *,
+        max_tokens: int,
+    ) -> LLMResponse:
+        try:
+            return run_stream(cached_kwargs)
+        except Exception:
+            if cached_kwargs is not plain_kwargs:
+                try:
+                    return run_stream(plain_kwargs)
+                except Exception:
+                    if "thinking" not in plain_kwargs:
+                        raise
+            elif "thinking" not in plain_kwargs:
+                raise
+            fb = {k: v for k, v in plain_kwargs.items() if k != "thinking"}
+            fb["max_tokens"] = max_tokens
+            return run_stream(fb)
 
     @staticmethod
     def _assemble(response: Any) -> LLMResponse:

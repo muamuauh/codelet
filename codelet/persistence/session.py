@@ -393,6 +393,7 @@ def _serialize(
         # Display-only history removed from the model context by compaction.
         "archived_messages": list(getattr(agent.context, "archived_messages", []) or []),
         "archived_timestamps": list(getattr(agent.context, "archived_timestamps", []) or []),
+        "plan": getattr(agent, "plan_state", None),
         "telemetry": _telemetry_dump(agent),
     }
 
@@ -456,6 +457,9 @@ def restore_into(agent: "AgentLoop", snapshot: dict[str, Any]) -> None:
                 agent.context.note_usage({"total_input_tokens": ctx_tok, "input_tokens": ctx_tok})
                 if agent.context._anchor is not None:
                     break
+        # Restored disk sessions do not have a guaranteed hot provider cache.
+        if hasattr(agent.context, "_last_llm_call_ts"):
+            agent.context._last_llm_call_ts = 0.0
 
     # Restore per-session tool call counts (fallback to tallying `tool_use` blocks
     # in saved messages for older snapshots).
@@ -488,6 +492,10 @@ def restore_into(agent: "AgentLoop", snapshot: dict[str, Any]) -> None:
                 ))
             except (KeyError, TypeError):
                 continue
+
+    if hasattr(agent, "plan_state"):
+        from .plans import normalize_plan_state
+        agent.plan_state = normalize_plan_state(snapshot.get("plan"))
 
 
 # ---------- helpers ----------

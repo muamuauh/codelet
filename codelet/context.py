@@ -99,6 +99,9 @@ class ConversationContext:
     cleared_results: int = 0    # L1 tool outputs replaced by a placeholder
     # (input_tokens the provider reported, len(messages) sent on that call)
     _anchor: tuple[int, int] | None = None
+    # Epoch seconds of the most recent live LLM call (used by cache-aware L1
+    # compaction so we don't shatter a hot <5m prompt cache at 15% of window).
+    _last_llm_call_ts: float = 0.0
     # Sidecar UI timestamps (never included in `get_api_messages()`):
     # `message_timestamps[i]` is the epoch seconds when `messages[i]` was added;
     # `tool_timestamps[tool_use_id]` stores `{"started_at": float, "duration_ms": float}`.
@@ -216,7 +219,7 @@ class ConversationContext:
         messages that were sent."""
         from .telemetry import resolve_input_tokens
 
-        total_in, _, _, _ = resolve_input_tokens(usage)
+        total_in, _, cache_read, cache_write = resolve_input_tokens(usage)
         if total_in <= 0:
             return
         # Guard against relays/providers that report uncached-only delta tokens
@@ -228,6 +231,8 @@ class ConversationContext:
         if heuristic >= 500 and total_in < int(heuristic * 0.2):
             return
         self._anchor = (total_in, len(self.messages))
+        if cache_read > 0 or cache_write > 0:
+            self._last_llm_call_ts = time.time()
 
     def sanitize_tool_pairs(self) -> int:
         """Drop orphaned `tool_result` blocks (whose `tool_use_id` is absent in the
@@ -462,6 +467,20 @@ class ConversationContext:
         max_cap = int(getattr(self.config, "compact_clear_max_tokens", 0) or 0)
         clear_at = min(clear_by_ratio, max_cap) if max_cap > 0 else clear_by_ratio
 
+        # Cache-aware L1: mutating old tool_result blocks invalidates the entire
+        # downstream prompt cache prefix, triggering a 1.25x cache-write bill on
+        # the next call. While the provider's prompt cache is still hot (< TTL),
+        # defer L1 until the context reaches `compact_hot_clear_ratio * window`.
+        # Once the cache has gone cold (>= TTL), normal `clear_at` runs for free.
+        ttl = float(getattr(self.config, "compact_cache_ttl_seconds", 270) or 0)
+        hot_ratio = float(getattr(self.config, "compact_hot_clear_ratio", 0.60) or 0.60)
+        cache_hot = ttl > 0 and self._last_llm_call_ts > 0 and (time.time() - self._last_llm_call_ts) < ttl
+        if cache_hot:
+            hot_clear_at = int(self.config.context_window * min(max(hot_ratio, 0.30), ratio))
+            effective_clear_at = max(clear_at, hot_clear_at)
+        else:
+            effective_clear_at = clear_at
+
         did = False
         # Which outputs L1 may clear: everything before the always-kept tail AND
         # before the newest `keep` tokens of tool output (so a clear never wipes what
@@ -474,7 +493,7 @@ class ConversationContext:
         # that file (thrash), and each clear rewrote a recently cached message.
         # Measuring the clearable outputs themselves (not two totals, which mix the
         # provider count with the ~2x lower heuristic) keeps this stable.
-        if not count_hit and self.estimate_tokens() > clear_at:
+        if not count_hit and self.estimate_tokens() > effective_clear_at:
             keep = self.config.compact_clear_keep_tokens
             keep = clear_at // 4 if keep is None else max(0, int(keep))
             stop = self._recent_budget_start(self._tail_start(), keep)
@@ -722,22 +741,36 @@ async def _summarize(client: "LLMClient", middle: list[dict[str, Any]], config: 
     cli._build_config) so summarization stays inexpensive.
     """
     import asyncio
+    import inspect
 
     events = "\n\n".join(_render_message(m) for m in middle)
     focus_note = f"<user_focus>\nPay extra attention to preserving: {focus.strip()}\n</user_focus>\n\n" if focus and focus.strip() else ""
     prompt = focus_note + (f"{_MERGE}<previous_summary>\n{previous}\n</previous_summary>\n\n" if previous else "") \
         + f"<events>\n{events}\n</events>"
-    response = await asyncio.to_thread(
-        client.chat,
-        messages=[{"role": "user", "content": prompt}],
-        system=_SUMMARY_SYSTEM.format(target=config.compact_summary_target_tokens),
-        tools=[],
-        model=config.compact_model,
-        max_tokens=config.compact_summary_target_tokens * 4,  # rough cushion
+    summary_model = (
+        (getattr(config, "compact_model", "") or "").strip()
+        or (getattr(config, "aux_model", "") or "").strip()
+        or config.model
     )
+    summary_max_tokens = min(2048, max(1024, int(config.compact_summary_target_tokens) * 2))
+    chat_kwargs: dict[str, Any] = {
+        "messages": [{"role": "user", "content": prompt}],
+        "system": _SUMMARY_SYSTEM.format(target=config.compact_summary_target_tokens),
+        "tools": [],
+        "model": summary_model,
+        "max_tokens": summary_max_tokens,
+    }
+    try:
+        sig = inspect.signature(client.chat)
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if "reasoning_effort" in sig.parameters or has_varkw:
+            chat_kwargs["reasoning_effort"] = "off"
+    except (TypeError, ValueError):
+        pass
+    response = await asyncio.to_thread(client.chat, **chat_kwargs)
     if on_usage is not None and getattr(response, "usage", None):
         try:
-            on_usage(config.compact_model, response.usage)  # billed: keep spend accounting honest
+            on_usage(summary_model, response.usage)  # billed: keep spend accounting honest
         except Exception:
             pass
     text ="\n".join(response.text_blocks).strip()

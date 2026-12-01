@@ -56,12 +56,21 @@ class Config:
     subagent_max_turns: int = 20                # max tool-loop steps per subagent
     subagent_max_depth: int = 2                 # max nested subagent recursion depth
     subagent_max_summary_chars: int = 8_000     # max characters returned by a subagent
+    subagent_model: str = ""                    # optional cheaper model override for subagents (empty = inherit)
+    subagent_reasoning_effort: str = "low"      # auto | off | low | medium | high
+
+    # Auxiliary cheap model (session titles, subagent synthesis, compaction fallback)
+    aux_model: str = ""
+    # Optional per-turn cost guard in USD (0 = unlimited; pauses autonomous loops when exceeded)
+    turn_cost_limit_usd: float = 0.0
 
     # Compaction (P4; layers documented in context.py). Per profile, see
     # cli._build_config: `context_window` and `compact_model` follow the model.
     context_window: int = 200_000               # tokens; sonnet-4-5 default
     compact_clear_ratio: float = 0.5            # L1: clear old tool outputs past ratio * window
     compact_clear_max_tokens: int = 80_000      # L1: absolute ceiling so 1M-window models don't bloat to 500K
+    compact_cache_ttl_seconds: int = 270        # L1: defer prefix-breaking clears while prompt cache is hot (<5m)
+    compact_hot_clear_ratio: float = 0.60       # L1: hot-cache safety ceiling before forcing L1 clear
     compact_clear_min_chars: int = 1_500        # L1: only outputs longer than this are cleared
     # L1: also keep the newest tool outputs up to this many (heuristic) tokens beyond
     # the always-kept tail, so a batch clear doesn't wipe what the model is working
