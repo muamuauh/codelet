@@ -205,6 +205,13 @@ def _normalize_settings_schema(raw: Any) -> list[dict[str, Any]]:
         for opt_k in ("min", "max", "step", "placeholder", "options"):
             if opt_k in item and item[opt_k] is not None:
                 entry[opt_k] = item[opt_k]
+        grp = str(item.get("group") or item.get("section") or "").strip()
+        if grp:
+            entry["group"] = grp
+        if item.get("group_description"):
+            entry["group_description"] = str(item["group_description"])
+        if "collapsed" in item and item["collapsed"] is not None:
+            entry["collapsed"] = bool(item["collapsed"])
         out.append(entry)
     return out
 
@@ -503,6 +510,14 @@ class _DirectoryBundlePlugin:
             self._inner.setup(ctx)
         if self._skills_dir is not None and self._skills_dir.is_dir():
             ctx.register_skills_dir(self._skills_dir, plugin_name=self.name)
+
+    def __getattr__(self, item: str) -> Any:
+        # Forward Plugin API v4+ hooks/attributes (e.g. `setup_app`) to the
+        # wrapped plugin without falsely claiming them for pure skill packs.
+        inner = self.__dict__.get("_inner")
+        if inner is not None:
+            return getattr(inner, item)
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {item!r}")
 
 
 def _load_from_dir(directory: Path) -> Plugin | None:

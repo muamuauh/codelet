@@ -161,3 +161,46 @@ def test_web_resumed_paginates_large_session_and_loads_older_via_api(tmp_path: P
     assert older["has_older"] is False
     assert len(older["messages"]) == 40 - RESUME_PAGE_SIZE
     assert older["messages"][0]["text"] == "question 0"
+
+
+def test_directory_bundle_plugin_forwards_setup_app_and_grouped_schema(tmp_path: Path):
+    from codelet.plugins.loader import _load_from_dir, _normalize_settings_schema
+
+    # 1) Hybrid directory bundle (plugin.py with setup_app + skills/*.md)
+    hybrid = tmp_path / "hybrid-ops"
+    (hybrid / "skills").mkdir(parents=True)
+    (hybrid / "skills" / "demo.md").write_text("---\nname: demo\ndescription: d\n---\nbody\n", encoding="utf-8")
+    (hybrid / "plugin.py").write_text(
+        "class HybridOps:\n"
+        "    name = 'hybrid-ops'\n"
+        "    description = 'hybrid'\n"
+        "    settings_schema = [\n"
+        "        {'key': 'a', 'label': 'A', 'type': 'string', 'group': 'Basic'},\n"
+        "        {'key': 'b', 'label': 'B', 'type': 'boolean', 'section': 'Advanced', 'collapsed': True, 'group_description': 'Extra'},\n"
+        "    ]\n"
+        "    def __init__(self):\n"
+        "        self.app_called = False\n"
+        "    def setup(self, ctx): pass\n"
+        "    def setup_app(self, app): self.app_called = True\n"
+        "PLUGIN = HybridOps()\n",
+        encoding="utf-8",
+    )
+    loaded = _load_from_dir(hybrid)
+    assert loaded is not None
+    assert hasattr(loaded, "setup_app")
+    loaded.setup_app(None)
+    assert loaded._inner.app_called is True
+
+    norm = _normalize_settings_schema(loaded.settings_schema)
+    assert norm[0]["group"] == "Basic"
+    assert norm[1]["group"] == "Advanced"
+    assert norm[1]["collapsed"] is True
+    assert norm[1]["group_description"] == "Extra"
+
+    # 2) Pure skill pack must NOT falsely claim setup_app
+    pure = tmp_path / "pure-skills"
+    (pure / "skills").mkdir(parents=True)
+    (pure / "skills" / "only.md").write_text("---\nname: only\ndescription: d\n---\nbody\n", encoding="utf-8")
+    loaded_pure = _load_from_dir(pure)
+    assert loaded_pure is not None
+    assert not hasattr(loaded_pure, "setup_app")

@@ -1603,3 +1603,36 @@ sup.plan-hl-tag.submitted {
 }
 .load-older-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--text); background: var(--panel-2); }
 .load-older-btn:disabled { opacity: .6; cursor: default; }
+
+/* ---------- Collapsible plugin settings groups ---------- */
+.st-pl-group {
+  border: 1px solid var(--border); border-radius: 10px; background: var(--bg-soft);
+  margin-bottom: 10px; overflow: hidden;
+}
+.st-pl-group-sum {
+  display: flex; align-items: center; gap: 7px; padding: 9px 12px; cursor: pointer;
+  list-style: none; user-select: none; font-size: 13px; font-weight: 600; color: var(--text);
+}
+.st-pl-group-sum::-webkit-details-marker { display: none; }
+.st-pl-group-chev { width: 14px; height: 14px; color: var(--muted); transition: transform .15s; flex-shrink: 0; }
+.st-pl-group[open] > .st-pl-group-sum .st-pl-group-chev { transform: rotate(90deg); }
+.st-pl-group-title { flex: 1; min-width: 0; }
+.st-pl-group-cnt {
+  font-size: 11px; font-weight: 500; color: var(--muted); background: var(--panel);
+  border: 1px solid var(--border); border-radius: 999px; padding: 1px 7px;
+}
+.st-pl-group-body {
+  padding: 10px 12px 4px; border-top: 1px solid var(--border); background: var(--panel);
+}
+.st-pl-group-desc { font-size: 12px; color: var(--muted); margin: 0 0 10px; line-height: 1.45; }
+
+/* ---------- Collapsible General Settings sections ---------- */
+details.st-sec-collapsible { padding: 0; overflow: hidden; }
+.st-sec-sum {
+  display: flex; align-items: center; gap: 7px; padding: 12px 16px; margin: 0;
+  cursor: pointer; list-style: none; user-select: none;
+}
+.st-sec-sum::-webkit-details-marker { display: none; }
+.st-sec-chev { width: 14px; height: 14px; color: var(--muted); transition: transform .15s; flex-shrink: 0; }
+details.st-sec-collapsible[open] > .st-sec-sum .st-sec-chev { transform: rotate(90deg); }
+.st-sec-body { padding: 0 16px 14px; }

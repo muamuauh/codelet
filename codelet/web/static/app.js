@@ -3776,114 +3776,166 @@ function openPluginSettingsDetail(name) {
   const cfg = (p.config && typeof p.config === "object") ? p.config : {};
   const schema = Array.isArray(p.settings_schema) ? p.settings_schema : [];
 
-  if (schema.length > 0) {
-    schema.forEach((field) => {
-      const wrap = el("div", "st-pl-field");
-      const key = field.key;
-      const ftype = field.type || "string";
-      const val = Object.prototype.hasOwnProperty.call(cfg, key) ? cfg[key] : field.default;
+  const renderField = (field, target) => {
+    const wrap = el("div", "st-pl-field");
+    const key = field.key;
+    const ftype = field.type || "string";
+    const val = Object.prototype.hasOwnProperty.call(cfg, key) ? cfg[key] : field.default;
 
-      if (ftype === "boolean") {
-        const row = el("label", "st-pl-field-row");
-        row.style.cursor = "pointer";
-        row.appendChild(el("span", "st-pl-field-lbl", field.label || key));
-        const sw = el("span", "toggle-switch");
+    if (ftype === "boolean") {
+      const row = el("label", "st-pl-field-row");
+      row.style.cursor = "pointer";
+      row.appendChild(el("span", "st-pl-field-lbl", field.label || key));
+      const sw = el("span", "toggle-switch");
+      const inp = document.createElement("input");
+      inp.type = "checkbox";
+      inp.checked = Boolean(val);
+      inp.dataset.plKey = key;
+      inp.dataset.plType = "boolean";
+      sw.appendChild(inp);
+      sw.appendChild(el("span", "toggle-track"));
+      row.appendChild(sw);
+      wrap.appendChild(row);
+    } else {
+      const lbl = el("label", "st-pl-field-lbl", field.label || key);
+      wrap.appendChild(lbl);
+      if (ftype === "select" && Array.isArray(field.options)) {
+        const sel = document.createElement("select");
+        sel.className = "st-input";
+        sel.dataset.plKey = key;
+        sel.dataset.plType = "select";
+        field.options.forEach((opt) => {
+          const o = document.createElement("option");
+          const oVal = (opt && typeof opt === "object") ? String(opt.value ?? "") : String(opt);
+          const oLbl = (opt && typeof opt === "object") ? String(opt.label ?? oVal) : oVal;
+          o.value = oVal;
+          o.textContent = oLbl;
+          sel.appendChild(o);
+        });
+        if (val != null) sel.value = String(val);
+        wrap.appendChild(sel);
+      } else if (ftype === "number") {
         const inp = document.createElement("input");
-        inp.type = "checkbox";
-        inp.checked = Boolean(val);
+        inp.type = "number";
+        inp.className = "st-input mono";
         inp.dataset.plKey = key;
-        inp.dataset.plType = "boolean";
-        sw.appendChild(inp);
-        sw.appendChild(el("span", "toggle-track"));
-        row.appendChild(sw);
-        wrap.appendChild(row);
-      } else {
-        const lbl = el("label", "st-pl-field-lbl", field.label || key);
-        wrap.appendChild(lbl);
-        if (ftype === "select" && Array.isArray(field.options)) {
-          const sel = document.createElement("select");
-          sel.className = "st-input";
-          sel.dataset.plKey = key;
-          sel.dataset.plType = "select";
-          field.options.forEach((opt) => {
-            const o = document.createElement("option");
-            const oVal = (opt && typeof opt === "object") ? String(opt.value ?? "") : String(opt);
-            const oLbl = (opt && typeof opt === "object") ? String(opt.label ?? oVal) : oVal;
-            o.value = oVal;
-            o.textContent = oLbl;
-            sel.appendChild(o);
-          });
-          if (val != null) sel.value = String(val);
-          wrap.appendChild(sel);
-        } else if (ftype === "number") {
-          const inp = document.createElement("input");
-          inp.type = "number";
-          inp.className = "st-input mono";
-          inp.dataset.plKey = key;
-          inp.dataset.plType = "number";
-          if (field.min != null) inp.min = String(field.min);
-          if (field.max != null) inp.max = String(field.max);
-          if (field.step != null) inp.step = String(field.step);
-          if (field.placeholder) inp.placeholder = field.placeholder;
-          inp.value = val != null ? String(val) : "";
-          wrap.appendChild(inp);
-        } else if (ftype === "secret") {
-          const st = (p.secrets && p.secrets[key]) || { set: false, preview: "" };
-          const row = el("div", "st-pl-secret-row");
-          const inp = document.createElement("input");
-          inp.type = "password";
-          inp.className = "st-input mono";
-          inp.autocomplete = "new-password";
-          inp.dataset.plKey = key;
-          inp.dataset.plType = "secret";
-          inp.placeholder = st.set
-            ? `已设置 ${st.preview || "••••"} — 留空则保持不变`
-            : (field.placeholder || "未设置");
-          row.appendChild(inp);
-          const status = el("span", "st-pl-secret-status " + (st.set ? "set" : "unset"), st.set ? "🔒 已加密保存" : "未设置");
-          if (st.set) {
-            const clr = el("button", "btn ghost sm", "清除");
-            clr.type = "button";
-            clr.onclick = () => {
-              const on = inp.dataset.clear !== "1";
-              inp.dataset.clear = on ? "1" : "";
-              inp.disabled = on;
-              if (on) inp.value = "";
-              clr.textContent = on ? "撤销清除" : "清除";
-              status.textContent = on ? "保存后将删除" : "🔒 已加密保存";
-              status.className = "st-pl-secret-status " + (on ? "unset" : "set");
-            };
-            row.appendChild(clr);
-          }
-          row.appendChild(status);
-          wrap.appendChild(row);
-        } else if (ftype === "json") {
-          const ta = document.createElement("textarea");
-          ta.className = "st-pl-json";
-          ta.dataset.plKey = key;
-          ta.dataset.plType = "json";
-          ta.spellcheck = false;
-          if (field.placeholder) ta.placeholder = field.placeholder;
-          try {
-            ta.value = val !== undefined ? JSON.stringify(val, null, 2) : (field.default !== undefined ? JSON.stringify(field.default, null, 2) : "{}");
-          } catch (_) {
-            ta.value = "{}";
-          }
-          wrap.appendChild(ta);
-        } else {
-          const inp = document.createElement("input");
-          inp.type = "text";
-          inp.className = "st-input mono";
-          inp.dataset.plKey = key;
-          inp.dataset.plType = "string";
-          if (field.placeholder) inp.placeholder = field.placeholder;
-          inp.value = val != null ? String(val) : "";
-          wrap.appendChild(inp);
+        inp.dataset.plType = "number";
+        if (field.min != null) inp.min = String(field.min);
+        if (field.max != null) inp.max = String(field.max);
+        if (field.step != null) inp.step = String(field.step);
+        if (field.placeholder) inp.placeholder = field.placeholder;
+        inp.value = val != null ? String(val) : "";
+        wrap.appendChild(inp);
+      } else if (ftype === "secret") {
+        const st = (p.secrets && p.secrets[key]) || { set: false, preview: "" };
+        const row = el("div", "st-pl-secret-row");
+        const inp = document.createElement("input");
+        inp.type = "password";
+        inp.className = "st-input mono";
+        inp.autocomplete = "new-password";
+        inp.dataset.plKey = key;
+        inp.dataset.plType = "secret";
+        inp.placeholder = st.set
+          ? `已设置 ${st.preview || "••••"} — 留空则保持不变`
+          : (field.placeholder || "未设置");
+        row.appendChild(inp);
+        const status = el("span", "st-pl-secret-status " + (st.set ? "set" : "unset"), st.set ? "🔒 已加密保存" : "未设置");
+        if (st.set) {
+          const clr = el("button", "btn ghost sm", "清除");
+          clr.type = "button";
+          clr.onclick = () => {
+            const on = inp.dataset.clear !== "1";
+            inp.dataset.clear = on ? "1" : "";
+            inp.disabled = on;
+            if (on) inp.value = "";
+            clr.textContent = on ? "撤销清除" : "清除";
+            status.textContent = on ? "保存后将删除" : "🔒 已加密保存";
+            status.className = "st-pl-secret-status " + (on ? "unset" : "set");
+          };
+          row.appendChild(clr);
         }
+        row.appendChild(status);
+        wrap.appendChild(row);
+      } else if (ftype === "json") {
+        const ta = document.createElement("textarea");
+        ta.className = "st-pl-json";
+        ta.dataset.plKey = key;
+        ta.dataset.plType = "json";
+        ta.spellcheck = false;
+        if (field.placeholder) ta.placeholder = field.placeholder;
+        try {
+          ta.value = val !== undefined ? JSON.stringify(val, null, 2) : (field.default !== undefined ? JSON.stringify(field.default, null, 2) : "{}");
+        } catch (_) {
+          ta.value = "{}";
+        }
+        wrap.appendChild(ta);
+      } else {
+        const inp = document.createElement("input");
+        inp.type = "text";
+        inp.className = "st-input mono";
+        inp.dataset.plKey = key;
+        inp.dataset.plType = "string";
+        if (field.placeholder) inp.placeholder = field.placeholder;
+        inp.value = val != null ? String(val) : "";
+        wrap.appendChild(inp);
       }
-      if (field.description) wrap.appendChild(el("div", "st-pl-field-desc", field.description));
-      form.appendChild(wrap);
-    });
+    }
+    if (field.description) wrap.appendChild(el("div", "st-pl-field-desc", field.description));
+    target.appendChild(wrap);
+  };
+
+  if (schema.length > 0) {
+    const hasGroups = schema.some((f) => f && f.group);
+    if (!hasGroups) {
+      schema.forEach((field) => renderField(field, form));
+    } else {
+      const groupedOrder = [];
+      const groupBuckets = new Map();
+      const ungrouped = [];
+      schema.forEach((field) => {
+        const gName = String(field.group || "").trim();
+        if (!gName) {
+          ungrouped.push(field);
+          return;
+        }
+        if (!groupBuckets.has(gName)) {
+          const bucket = { name: gName, desc: "", collapsed: false, fields: [] };
+          groupBuckets.set(gName, bucket);
+          groupedOrder.push(bucket);
+        }
+        const b = groupBuckets.get(gName);
+        b.fields.push(field);
+        if (field.group_description && !b.desc) b.desc = field.group_description;
+        if (field.collapsed === true) b.collapsed = true;
+      });
+      ungrouped.forEach((field) => renderField(field, form));
+      groupedOrder.forEach((grp) => {
+        const det = document.createElement("details");
+        det.className = "st-pl-group";
+        const storeKey = `codelet_pl_grp_${p.name}_${grp.name}`;
+        let isOpen = !grp.collapsed;
+        try {
+          const saved = localStorage.getItem(storeKey);
+          if (saved === "1") isOpen = true;
+          else if (saved === "0") isOpen = false;
+        } catch (_) {}
+        det.open = isOpen;
+        det.addEventListener("toggle", () => {
+          try { localStorage.setItem(storeKey, det.open ? "1" : "0"); } catch (_) {}
+        });
+        const sum = document.createElement("summary");
+        sum.className = "st-pl-group-sum";
+        sum.innerHTML = '<svg class="ic st-pl-group-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>';
+        sum.appendChild(el("span", "st-pl-group-title", grp.name));
+        sum.appendChild(el("span", "st-pl-group-cnt", String(grp.fields.length)));
+        det.appendChild(sum);
+        const body = el("div", "st-pl-group-body");
+        if (grp.desc) body.appendChild(el("div", "st-pl-group-desc", grp.desc));
+        grp.fields.forEach((field) => renderField(field, body));
+        det.appendChild(body);
+        form.appendChild(det);
+      });
+    }
   } else {
     const wrap = el("div", "st-pl-field");
     wrap.appendChild(el("label", "st-pl-field-lbl", "自定义插件配置 (JSON)"));
@@ -5972,6 +6024,19 @@ if ($("plan-pane-approve-auto")) {
     }
   });
 }
+
+// Persist collapse state for General Settings sections
+document.querySelectorAll("details.st-sec-collapsible[data-st-sec]").forEach((det) => {
+  const secKey = "codelet_st_sec_" + det.dataset.stSec;
+  try {
+    const saved = localStorage.getItem(secKey);
+    if (saved === "0") det.open = false;
+    else if (saved === "1") det.open = true;
+  } catch (_) {}
+  det.addEventListener("toggle", () => {
+    try { localStorage.setItem(secKey, det.open ? "1" : "0"); } catch (_) {}
+  });
+});
 
 // ---------- bootstrap ----------
 try {
