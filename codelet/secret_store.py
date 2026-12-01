@@ -115,7 +115,8 @@ class SecretStore:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(payload)
-        os.replace(tmp, self.path)
+        from .persistence.session import _replace_with_retry
+        _replace_with_retry(str(tmp), self.path)
 
     def _encode(self, value: str) -> str:
         raw = value.encode("utf-8")

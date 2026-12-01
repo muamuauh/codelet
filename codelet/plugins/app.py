@@ -158,7 +158,8 @@ class AppPluginHost:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        from ..persistence.session import _replace_with_retry
+        _replace_with_retry(str(tmp), path)
 
     # ---- lifecycle ----
     def ensure(self, name: str, plugin: Any, *, workspace: Path, config: dict[str, Any]) -> None:

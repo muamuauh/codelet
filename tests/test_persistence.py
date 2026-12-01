@@ -181,3 +181,34 @@ def test_todos_round_trip(tmp_path: Path):
     restore_into(fresh, snapshot)
     assert [t.content for t in fresh.todo_store.todos] == ["design", "build"]
     assert fresh.todo_store.todos[1].active_form == "Building"
+
+
+def test_atomic_write_survives_a_concurrent_reader(tmp_path):
+    """Regression: on Windows, os.replace fails while another handle has the target
+    open (e.g. the sidebar listing reading every session file) -- ~70% of saves were
+    lost under a busy reader. Saves now retry briefly instead of failing."""
+    import threading
+
+    from codelet.persistence.session import _write_atomic
+
+    f = tmp_path / "s.json"
+    _write_atomic(f, {"x": 0})
+    stop = threading.Event()
+
+    def reader() -> None:
+        while not stop.is_set():
+            try:
+                f.read_text(encoding="utf-8")
+            except OSError:
+                pass
+
+    t = threading.Thread(target=reader)
+    t.start()
+    try:
+        for i in range(100):
+            _write_atomic(f, {"x": i, "pad": "y" * 20_000})      # must not raise
+    finally:
+        stop.set()
+        t.join()
+    import json
+    assert json.loads(f.read_text(encoding="utf-8"))["x"] == 99

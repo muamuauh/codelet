@@ -20,6 +20,7 @@ import asyncio
 import contextlib
 import json
 import os
+import sys
 import threading
 import time
 import uuid
@@ -27,7 +28,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .. import workspace as _ws
-from ..persistence.session import SessionStore, load_session, restore_into
+from ..persistence.session import SessionStore, _replace_with_retry, load_session, restore_into
 
 MAX_NOTES = 500
 
@@ -272,8 +273,10 @@ class ManagedSession:
     def _persist(self) -> None:
         self.store.extra["owner"] = self.owner
         self.store.extra["plugin_notes"] = self.notes
-        with contextlib.suppress(Exception):
+        try:
             self.store.record(self.agent)
+        except Exception as exc:                      # never kill the runner, but don't hide it
+            print(f"[session] could not save managed session {self.id}: {exc}", file=sys.stderr)
 
     def live_events(self) -> list[dict[str, Any]]:
         return list(self.sink.turn_events) if self.busy else []
@@ -325,7 +328,7 @@ class ManagedSessionManager:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        _replace_with_retry(str(tmp), path)
 
     # ---- lookup / creation ----
     def get(self, session_id: str) -> ManagedSession | None:
