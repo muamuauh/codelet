@@ -1044,8 +1044,9 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
 .st-preset-lbl { font-size: 12.5px; color: var(--muted); }
 .st-preset { border: 1px solid var(--border); background: var(--panel-2); color: var(--muted); border-radius: 999px; padding: 3px 10px; font-size: 12px; cursor: pointer; }
 .st-preset:hover { color: var(--text); border-color: var(--accent); background: var(--accent-weak); }
-.st-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.st-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-items: stretch; }
 .st-field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 12px; }
+.st-grid > .st-field > .st-input { margin-top: auto; }
 .st-lbl-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .st-lbl { font-size: 12.5px; font-weight: 600; color: var(--muted); }
 .st-input { width: 100%; background: var(--panel-2); border: 1px solid var(--border); border-radius: 9px; padding: 8px 11px; font-size: 13.5px; color: var(--text); outline: none; }
