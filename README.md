@@ -7,12 +7,12 @@
 <p><strong>轻量、透明、可扩展的 AI 编码助手框架、三栏 Web 工作台与 Windows 桌面客户端</strong></p>
 
 <p>
-  异步并行 Agent Loop · 原生 Cockpit 监控驾驶舱 · 四档权限与思考强度调节 · /btw 隔离侧栏问答 · 两层能力集（Plugins + Tools/Skills）· Windows 桌面版（DPAPI 加密设置 / 自动更新 / 右键打开）
+  异步并行 Agent Loop · 原生 Cockpit 监控驾驶舱 · 四档权限与 Plan 交互澄清/划线审阅 · /btw 多模态侧栏问答 · 两层能力集（Plugin API v4 后台值守与加密密钥）· Windows 桌面版（DPAPI 加密 / 自动更新 / 右键打开）
 </p>
 
 <p>
   <img src="https://img.shields.io/static/v1?label=Version&message=v0.1.15&color=10b981&style=flat-square" alt="Version" />
-  <img src="https://img.shields.io/static/v1?label=Tests&message=379+passed&color=22c55e&style=flat-square" alt="Tests" />
+  <img src="https://img.shields.io/static/v1?label=Tests&message=467+passed&color=22c55e&style=flat-square" alt="Tests" />
   <img src="https://img.shields.io/static/v1?label=License&message=MIT&color=2563eb&style=flat-square" alt="License" />
   <img src="https://img.shields.io/static/v1?label=Python&message=3.10%2B&color=0f172a&style=flat-square" alt="Python" />
   <img src="https://img.shields.io/static/v1?label=UI&message=CLI+%7C+Web+%7C+Desktop&color=0284c7&style=flat-square" alt="UI" />
@@ -38,7 +38,7 @@
 
 ---
 
-> **设计理念**：核心代码精简透明（≤ ~3000 行），每一处工程取舍都有明确动机与文档说明；通过极小的 `AgentSink` 协议将核心 `AgentLoop` 与交互界面解耦，一套引擎同时驱动 **Rich 终端 REPL** 与 **零构建链原生三栏 Web 工作台**；默认兼容 Anthropic 原生与任意 OpenAI 协议服务端点（DeepSeek / OpenRouter / Ollama / vLLM 等）。
+> **设计理念**：核心引擎（`agent_loop / context / permissions / events / config / telemetry`）保持在 ~3,000 行，精简透明且每一处工程取舍都有明确动机与文档说明；通过极小的 `AgentSink` 协议将核心 `AgentLoop` 与交互界面解耦，一套引擎同时驱动 **Rich 终端 REPL**、**零构建链原生三栏 Web 工作台**与 **Windows 桌面客户端**；默认兼容 Anthropic 原生与任意 OpenAI 协议服务端点（DeepSeek / OpenRouter / Ollama / vLLM 等）。
 
 ## 界面预览
 
@@ -52,13 +52,13 @@
 
 | 模块 | 核心能力 |
 | :--- | :--- |
-| **异步并行 Agent Loop** | 原生 `asyncio` 驱动，单轮多 `tool_use` 经 `asyncio.gather` 并发执行并严格按原始顺序回填，单个工具异常自动隔离不拖垮整轮；支持实时 Token / 推理链（`reasoning_delta` / `thinking_delta`）流式输出与生成中随时 **Stop** 中断。 |
-| **原生 Cockpit 驾驶舱** | 内置 `cockpit` 插件（默认启用）：顶部支持按项目筛选、历史会话检视与自动刷新间隔（`3s/5s/10s/30s`）；SVG 上下文环形仪表盘 + 5 段悬浮构成明细 + 一键 `/compact`；缓存命中率与累计消耗；TTFT / 均值 / P95 延迟与 `tok/s` 近 24 轮趋势图；跨会话今日 / 7 日消费统计与模型分布（不绑定特定中转站余额）。 |
-| **桌面客户端与三栏工作台** | 提供 **Windows 独立桌面版**（Electron + 内置 PyInstaller 后端，零 Python 环境开箱即用）：支持关闭窗口时询问「最小化到托盘 / 直接退出」并记忆偏好、资源管理器右键“Open with codelet”、带实时下载进度条的 `electron-updater` 自动更新与按 commit 自动分类的英文 Release Notes；左下角内置四分区 **设置中心（通用 / 模型与接口 / 插件 / 关于）**，支持中英双语即时切换、Agent/上下文参数自定义、Windows DPAPI 加密存储 API Key、提供商卡片式管理、模型目录自定义与中转站 AI 读文档发现模型；一体化输入卡片、按工作区分组的会话列表及按工作区独立记住执行模式、思考强度、插件/工具/技能与折叠状态。 |
-| **`/btw` 隔离侧栏问答** | 独立上下文旁路提问面板（Web 右侧 `Side /btw` Tab + CLI `/btw`），可附带主对话只读快照但**绝不污染主上下文**，即使主回合正在运行中也可以并发提问。 |
+| **异步并行 Agent Loop** | 原生 `asyncio` 驱动，单轮多 `tool_use` 经 `asyncio.gather` 并发执行并严格按原始顺序回填（同文件并发写自动串行防覆盖），单个工具异常自动隔离；支持 `edit_file` 批量 `edits`/`replace_all`、实时 Token / 推理链流式输出、随时 **Stop** 中断，以及 `AUTO` 模式下未完成 todo 自动续跑（带 `auto_continue_max` 与暂停原因提示）。 |
+| **原生 Cockpit 驾驶舱** | 内置 `cockpit` 插件（默认启用）：顶部支持按项目筛选、历史会话检视与 3s 级自动刷新；SVG 上下文环形仪表盘 + 5 段悬浮构成明细 + 一键 `/compact`；精确解析缓存读写（含 `cacheCreationInputTokens` / `ephemeral_*`）与中转站实付 `cost`（支持按 profile 切换计费来源），将摘要/标题/`/btw`/router 等辅助调用独立记账；TTFT / 均值 / P95 延迟与 `tok/s` 近 24 轮趋势图及跨会话今日 / 7 日消费统计。 |
+| **桌面客户端与三栏工作台** | 提供 **Windows 独立桌面版**（Electron + 内置 PyInstaller 后端，零 Python 环境开箱即用）：支持关闭窗口询问（托盘 / 退出）、右键 **Open with codelet**、`electron-updater` 实时进度自动更新与 CI 门禁发布；每个会话拥有独立工作目录（多会话后台运行互不窜目录）与消息/工具时间戳；左下角四分区 **设置中心（通用 / 模型与接口 / 插件 / 关于）**，支持中英双语即时切换、Agent/上下文/SubAgent 参数调优、Windows DPAPI 加密存储 API Key 与插件密钥、自定义模型目录与 AI 读文档发现模型。 |
+| **`/btw` 隔离侧栏问答** | 独立上下文旁路提问面板（Web 右侧 `Side /btw` Tab + CLI `/btw`），支持直接粘贴、选择或拖入图片与文本文件，可附带主对话只读快照但**绝不污染主上下文**，即使主回合正在运行中也可以并发提问。 |
 | **动态模型目录与多 Provider** | 自动从 OpenAI 兼容端点（`GET /v1/models`）拉取最新模型目录并本地 TTL 缓存（默认 24h），带搜索、厂商分组、上下文窗口 / 价格 / Vision / Reasoning 能力标签与一键刷新；定价与上下文上限自动同步到遥测与压缩预算。 |
-| **四层上下文压缩与 SubAgent** | L0 超长输出落盘 → L1 零 LLM 清理旧工具结果 → L2 七节结构化滚动摘要（以服务商 `input_tokens` 为锚，保留 todo 列表）→ L3 保持 `tool_use/tool_result` 配对的硬上限；支持 `task` 并行子代理（深度上限 2、隔离上下文）。 |
-| **GitHub Skill 安装与 Creator** | 同时支持扁平 `*.md` 与目录包 `<name>/SKILL.md`；贴入 GitHub 链接即可通过 `install_skill` / `/install` 拉取、审计脚本安全并**热重载**；内置 **`skill-creator`** 与 **`plugin-creator`** + `create_plugin_pack`，按自然语言即可生成并原地热挂载完整插件包。 |
+| **四层上下文压缩与 SubAgent** | L0 超长输出落盘 → L1 保留区防震荡零 LLM 清理旧工具结果 → L2 七节结构化滚动摘要（归档完整 UI 历史、对话页折叠展示不丢前文，保留 todo 与最新任务）→ L3 保持 `tool_use/tool_result` 配对的硬上限（默认 400 条）；`task` 并行子代理支持在通用设置调整步数/深度/摘要上限，耗尽步数时自动触发无工具汇总防止空返回。 |
+| **GitHub Skill 安装与 Creator** | 同时支持扁平 `*.md` 与目录包 `<name>/SKILL.md`；贴入 GitHub 链接即可通过 `install_skill` / `/install` 拉取、审计脚本安全并**热重载**；内置 **`skill-creator`**、**`plugin-creator`**、只读内省工具 **`plugin_info`** 与 `create_plugin_pack`，按自然语言即可生成并原地热挂载完整插件包。 |
 
 ---
 
@@ -70,8 +70,8 @@
 | :--- | :---: | :--- | :--- | :--- |
 | **`normal`** | 标准协同 | 预览 Diff 并等待确认 | 常用安全开发命令自动放行，其余确认 | 日常高效编码与调试 |
 | **`ask`** | 步步确认 | 预览 Diff 并等待确认 | 所有非只读命令均弹窗 / 提示确认 | 关键代码与谨慎改动（默认） |
-| **`plan`** | 只读规划 | 硬拦截（白名单机制） | 仅放行只读查询命令，拒绝任何写入 | 架构调研、方案设计、高风险仓库 |
-| **`auto`** | 全自动执行 | 自动批准执行 | 自动执行（仍强制拦截 `denied_patterns` 高危红线） | 明确边界内的连续批处理任务 |
+| **`plan`** | 只读规划 | 硬拦截（白名单机制） | 仅放行只读查询命令，拒绝任何写入 | 先 `ask_user_question` 交互澄清选项，再生成可划线批注审阅与一键批准执行的方案 |
+| **`auto`** | 全自动执行 | 自动批准执行 | 自动执行（仍强制拦截 `denied_patterns` 高危红线） | 明确边界内的连续批处理任务（有未完成 todo 时自动续跑） |
 
 ### 五档可调思考强度（`--effort` / `/effort` / `Think` 胶囊 / Cockpit）
 
@@ -91,7 +91,11 @@
 
 codelet 采用清晰的两层能力架构，左侧栏直观分区、全部支持会话中热插拔：
 
-- **上层 · Plugins（功能包层）**：将一组相关的 `Tools + Skills + Commands + Panels + Middleware + TurnPolicy` 捆绑为可一键启停的功能包，支持 `*.py` 单文件、entry points 以及目录包 `.codelet/plugins/<name>/`（`plugin.py` + `skills/`）。每个插件拥有**可逆生命周期句柄（`PluginHandle.dispose()` / `ctx.effect()`）**与可选 **`requires` 依赖拓扑排序 + 级联卸载**，勾选或切换滑动开关即可在原 `AgentLoop` 上原地热插拔，零状态丢失；插件还支持声明 **`settings_schema`** 自动在 **设置 → 插件** 生成专属配置表单（保存后自动热重载），以及通过 `ctx.register_panel()` 向右侧 Inspector 动态注册专属 UI 面板。
+- **上层 · Plugins（功能包层 · Plugin API v4）**：将一组相关的 `Tools + Skills + Commands + Panels + Middleware + TurnPolicy` 捆绑为可一键启停的功能包，支持 `*.py` 单文件、entry points 以及目录包 `.codelet/plugins/<name>/`（`plugin.py` + `skills/`）。每个插件拥有**可逆生命周期句柄（`PluginHandle.dispose()` / `ctx.effect()`）**与可选 **`requires` 依赖拓扑排序 + 级联卸载**，勾选即可原地热插拔；同时提供完整的扩展能力：
+  - **后台任务与 UI 定制（API v2）**：`ctx.background()` 托管后台轮询、`ctx.notify()` 线程安全通知、`ctx.submit_prompt()` 唤醒 Agent、`ctx.refresh_panel()` 动态刷新面板，以及卸载即还原的 `set_branding` / `set_theme` / `add_css` 外观定制；
+  - **加密密钥配置（API v3）**：`settings_schema` 支持 `type: "secret"` 密文表单项，经 Windows DPAPI / 系统 Keychain 加密存储（不落 `settings.json`），支持 `ctx.secret()` / `ctx.secret_env()` 注入子进程并对输出与通知自动 `[REDACTED]` 脱敏；
+  - **程序级常驻与专属后台会话（API v4）**：通过 `setup_app(app)` 在整个后端只运行一份常驻实例，配合 `app.session(...)` 在插件仓库工作区维护专属值守会话（支持 `.note()` 进度提示、无前端在线时照常执行、审批挂起并在侧栏与右下角 Toast 提醒）；
+  - **自省工具**：内置只读 `plugin_info` 工具，供 Agent 直接查询当前 Plugin API 版本、能力集、生效配置与密钥状态。
 - **底层 · Base Capabilities（原子能力层）**：`Tools`（按 `Core / From plugins / Self-evolved` 分组）与 `Skills`（按 `Built-in / From plugins / Standalone · Project / Standalone · Global` 分组），支持细粒度单独开关。
 
 ### 内置插件一览
@@ -236,22 +240,25 @@ codelet/
 │   ├── agent_loop.py                  # 异步主循环、并行 dispatch、热重载、/btw 与审批流
 │   ├── cli.py                         # Rich 终端 REPL 与 CLI 入口
 │   ├── config.py / settings.py        # 配置模型、.env / settings.json 分层加载与 profile 解析
-│   ├── context.py                     # L0–L3 分层上下文压缩、5 段占用拆解、CLAUDE.md 加载
+│   ├── context.py                     # L0–L3 分层上下文压缩、归档历史、5 段占用拆解、CLAUDE.md 加载
 │   ├── permissions.py                 # 两层权限门（高危规则 + 四档模式）
-│   ├── telemetry.py                   # Token / 缓存命中 / TTFT / P95 / tok/s / 成本统计
+│   ├── telemetry.py                   # Token / 缓存读写 / TTFT / P95 / tok/s / 中转站实付成本统计
+│   ├── secret_store.py                # 跨平台加密密钥库（Windows DPAPI / Keychain / 0600 文件）与输出脱敏
+│   ├── workspace.py                   # 会话级工作目录隔离（ContextVar，防止多会话并发窜目录）
 │   ├── events.py                      # AgentSink 协议（CLI 与 Web 解耦边界）
 │   ├── llm/                           # Anthropic / OpenAI-compat 客户端与动态 ModelCatalog
-│   ├── plugins/                       # 可逆插件句柄、requires 拓扑加载与 7 个内置插件（含 cockpit / mcp）
+│   ├── plugins/                       # Plugin API v4（base / runtime / app / loader）与 7 个内置插件
 │   ├── skills/                        # 扁平 & SKILL.md 加载器、GitHub installer、内置 skill/plugin-creator
-│   ├── tools/                         # 核心工具（file / bash / glob / grep / web_fetch / skill / task / todo / install_skill）
+│   ├── tools/                         # 核心工具（file / bash / glob / grep / web_fetch / skill / task / todo / ask_user / plugin_info / install_skill）
 │   ├── hooks/                         # PreToolUse / PostToolUse / UserPromptSubmit shell hooks
-│   ├── persistence/                   # 原子 Session 持久化与项目级会话注册表
-│   ├── subagent/                      # 上下文隔离并行子代理
-│   └── web/                           # FastAPI + WebSocket 后端与零构建链三栏前端（含设置中心与动态插件面板）
+│   ├── persistence/                   # Windows 并发重试原子 Session 持久化与项目级会话注册表
+│   ├── subagent/                      # 上下文隔离并行子代理（可配步数/深度/摘要上限与耗尽自动汇总）
+│   └── web/                           # FastAPI + WebSocket 后端（含 managed 后台值守会话）与零构建链三栏前端
 ├── desktop/                           # Electron Windows 桌面客户端（DPAPI 密钥库 / 托盘 / 实时进度更新 / 打包脚本）
+├── scripts/                           # 版本同步校验脚本（bump-version.py）等工程工具
 ├── evals/                             # 本地任务评测、压缩保留评测、记忆/路由评测、SWE-bench Lite 适配器
-├── docs/                              # 架构图、时序图、技术细节、插件架构与面试 Q&A
-└── tests/                             # 361 项单元与 WebSocket 端到端测试
+├── docs/                              # 架构图、时序图、技术细节、插件架构、发版指南与面试 Q&A
+└── tests/                             # 467 项单元与 WebSocket 端到端测试
 ```
 
 ---
@@ -259,8 +266,11 @@ codelet/
 ## 评测与测试
 
 ```bash
-# 运行全部单元与端到端集成测试（361 passed）
+# 运行全部单元与端到端集成测试（467 passed）
 pytest -q
+
+# 校验多文件版本号一致性（CI 每次 push/PR 自动检查）
+python scripts/bump-version.py --check
 
 # 运行本地执行式任务评测（evals/tasks/*.yaml）
 python -m evals.runner
@@ -269,7 +279,7 @@ python -m evals.runner
 python -m evals.swebench.run_swebench --gold --limit 5
 ```
 
-- **全量回归测试**：`361 passed`（覆盖核心 Loop、权限、压缩、遥测、模型目录、设置中心与插件配置热重载、Cockpit、MCP stdio 桥接、可逆 `dispose()` / 级联卸载、Creator 插件包、`/btw`、思考强度、GitHub Skill 安装器、Release Notes 自动分类生成与 WebSocket 端到端流程）。
+- **全量回归测试**：`467 passed`（覆盖核心 Loop、权限与 AUTO 自动续跑、批量编辑与同文件写串行、L0–L3 压缩与归档、中转站 Token/费用核算、模型目录、设置中心、Cockpit、MCP stdio 桥接、Plugin API v2/v3/v4、DPAPI 加密密钥脱敏、程序级后台值守会话与工作区隔离、Windows 并发原子写重试、Plan 交互澄清与划线批注、`/btw` 多模态附件、GitHub Skill 安装器与 WebSocket 端到端流程）。
 - **专项评测成果**：上下文结构化压缩保留率 `59/60`（摘要输入省约 80%）；跨会话记忆纠偏遵守率 `3/20 → 19/20`；意图路由误改率 `1/16 → 0/16`；SWE-bench Lite 实测详见 [`evals/swebench/README.md`](./evals/swebench/README.md)。
 
 ---
@@ -280,7 +290,7 @@ python -m evals.swebench.run_swebench --gold --limit 5
 | :--- | :--- |
 | [USAGE.md](./USAGE.md) | Windows + miniconda 实操指南与常见排坑 |
 | [docs/architecture.md](./docs/architecture.md) | 模块责任划分与扩展点 |
-| [docs/plugin-architecture.md](./docs/plugin-architecture.md) | 插件接口、两层能力集与六大内置插件详解 |
+| [docs/plugin-architecture.md](./docs/plugin-architecture.md) | Plugin API v2–v4、两层能力集与七大内置插件详解 |
 | [docs/flow-diagrams.md](./docs/flow-diagrams.md) | 9 张 Mermaid 运行时核心路径时序图 |
 | [docs/technical-details.md](./docs/technical-details.md) | 12 个易踩坑的实现细节 |
 | [docs/interview-qa.md](./docs/interview-qa.md) | 30 个 Agent 工程设计权衡 Q&A |

@@ -7,12 +7,12 @@
 <p><strong>Lightweight, Transparent, Extensible AI Coding Agent Framework, 3-Pane Web Workbench &amp; Windows Desktop App</strong></p>
 
 <p>
-  Async Parallel Agent Loop · Native Cockpit Telemetry · 4 Modes &amp; 5 Thinking Efforts · Isolated /btw Side Q&amp;A · 2-Layer Capabilities · Windows Desktop (DPAPI Vault / Auto-Update / Explorer Context Menu)
+  Async Parallel Agent Loop · Native Cockpit Telemetry · 4 Modes with Interactive Plan Clarification · Multimodal /btw Side Q&amp;A · 2-Layer Capabilities (Plugin API v4 Background Sessions &amp; Encrypted Secrets) · Windows Desktop (DPAPI Vault / Auto-Update / Explorer Context Menu)
 </p>
 
 <p>
   <img src="https://img.shields.io/static/v1?label=Version&message=v0.1.15&color=10b981&style=flat-square" alt="Version" />
-  <img src="https://img.shields.io/static/v1?label=Tests&message=379+passed&color=22c55e&style=flat-square" alt="Tests" />
+  <img src="https://img.shields.io/static/v1?label=Tests&message=467+passed&color=22c55e&style=flat-square" alt="Tests" />
   <img src="https://img.shields.io/static/v1?label=License&message=MIT&color=2563eb&style=flat-square" alt="License" />
   <img src="https://img.shields.io/static/v1?label=Python&message=3.10%2B&color=0f172a&style=flat-square" alt="Python" />
   <img src="https://img.shields.io/static/v1?label=UI&message=CLI+%7C+Web+%7C+Desktop&color=0284c7&style=flat-square" alt="UI" />
@@ -37,7 +37,7 @@
 
 ---
 
-> **Design Philosophy**: Keep the core agent loop compact and readable (~3,000 LOC) with every design trade-off documented. A minimal `AgentSink` protocol decouples `AgentLoop` from UI rendering so one engine drives both a **Rich CLI REPL** and a **zero-build 3-pane local Web Workbench**. Works natively with Anthropic and any OpenAI-compatible endpoint (DeepSeek, OpenRouter, Ollama, vLLM, etc.).
+> **Design Philosophy**: Keep the core engine (`agent_loop`, `context`, `permissions`, `events`, `config`, `telemetry`) compact and readable (~3,000 LOC) with every design trade-off documented. A minimal `AgentSink` protocol decouples `AgentLoop` from UI rendering so one engine drives a **Rich CLI REPL**, a **zero-build 3-pane local Web Workbench**, and a **Windows Desktop App**. Works natively with Anthropic and any OpenAI-compatible endpoint (DeepSeek, OpenRouter, Ollama, vLLM, etc.).
 
 ## Preview
 
@@ -51,13 +51,13 @@
 
 | Module | Capabilities |
 | :--- | :--- |
-| **Async Parallel Agent Loop** | Native `asyncio` loop dispatching multiple tool calls concurrently via `asyncio.gather` while preserving exact `tool_use` order and isolating per-tool errors; streams text & reasoning deltas (`reasoning_delta` / `thinking_delta`) with instant **Stop** cancellation. |
-| **Native Cockpit Plugin** | Default-enabled `cockpit` plugin featuring project/session selector & auto-refresh toolbar, live SVG context ring + 5-segment hover breakdown + one-click `/compact`, prompt cache hit rate, TTFT/Avg/P95 latency & `tok/s` 24-turn trend charts, and provider-agnostic cross-session today / 7-day spend & model distribution charts. |
-| **Windows Desktop & 3-Pane Workbench** | Standalone **Windows Desktop App** (Electron + bundled PyInstaller FastAPI sidecar — zero Python setup) with close-to-tray prompt & preference persistence, Explorer right-click **"Open with codelet"**, `electron-updater` live download progress toast, and automated categorized English Release Notes; bottom-left 4-section **Settings Center** (**General / Models & API / Plugins / About**) featuring live Chinese/English language switching, agent/context tuning, Windows DPAPI encrypted key vault, card-based provider management, declarative per-plugin `settings_schema` forms, unified composer, workspace-grouped Conversations, and per-workspace persistence for mode/effort/Plugins/Tools/Skills/fold states. |
-| **Isolated `/btw` Side Q&A** | Dedicated side-panel Q&A (`Side /btw` tab & CLI `/btw`) with optional read-only main-context snapshot — **never mutates main conversation messages** and runs concurrently even while a main turn is busy. |
+| **Async Parallel Agent Loop** | Native `asyncio` loop dispatching multiple tool calls concurrently via `asyncio.gather` while preserving exact `tool_use` order (serializing concurrent writes to the same file) and isolating per-tool errors; supports batched `edit_file` (`edits`/`replace_all`), live text & reasoning streaming with instant **Stop** cancellation, and `AUTO`-mode auto-continue while todo items remain open. |
+| **Native Cockpit Plugin** | Default-enabled `cockpit` plugin featuring project/session selector & 3s live refresh, SVG context ring + 5-segment hover breakdown + one-click `/compact`, accurate cache-write & relay-billed cost accounting (`auto` / `estimate` / `provider` per profile, auxiliary calls tracked separately), TTFT/Avg/P95 latency & `tok/s` 24-turn trend charts, and cross-session today / 7-day spend charts. |
+| **Windows Desktop & 3-Pane Workbench** | Standalone **Windows Desktop App** (Electron + bundled PyInstaller FastAPI sidecar — zero Python setup) with close-to-tray prompt, Explorer right-click **"Open with codelet"**, `electron-updater` live download progress toast, and CI-guarded releases; per-session workspace isolation, plugin-owned background sessions with cross-workspace approval toasts, message/tool timestamps, and bottom-left 4-section **Settings Center** (**General / Models & API / Plugins / About**) with bilingual UI, Agent/Context/SubAgent tuning, DPAPI encrypted API keys & plugin secrets, and per-plugin `settings_schema` forms. |
+| **Isolated `/btw` Side Q&A** | Dedicated side-panel Q&A (`Side /btw` tab & CLI `/btw`) supporting pasted, attached, or dropped images and text files with optional read-only main-context snapshot — **never mutates main conversation messages** and runs concurrently even while a main turn is busy. |
 | **Dynamic Model Catalog** | Periodically fetches models from OpenAI-compatible endpoints (`GET /v1/models`) with local TTL disk cache, searchable picker, vendor tabs, context length / pricing / vision / reasoning badges, and automatic pricing + context-window sync. |
-| **4-Layer Compaction & SubAgents** | L0 large-output spill → L1 zero-LLM old tool output clearing → L2 7-section structured rolling summary (usage-anchored, preserving todos) → L3 pair-safe hard ceiling; parallel isolated `task` subagents (max depth 2). |
-| **GitHub Skill Hot-Install & Creator** | Supports both flat `*.md` and `<name>/SKILL.md` bundles (`scripts/`, `references/`); paste any GitHub URL or run `/install <url>` for frontmatter normalization, script security audit, and instant hot-reload; ships with built-in **`skill-creator`** to author new skills from natural language. |
+| **4-Layer Compaction & SubAgents** | L0 large-output spill → L1 hysteresis-free zero-LLM old tool output clearing → L2 7-section structured rolling summary (archiving full UI history so prior messages stay readable, preserving todos & latest request) → L3 pair-safe hard ceiling (default 400 msgs); parallel isolated `task` subagents with configurable turn/depth/summary caps and tool-less synthesis fallback if step cap is hit. |
+| **GitHub Skill Hot-Install & Creator** | Supports both flat `*.md` and `<name>/SKILL.md` bundles (`scripts/`, `references/`); paste any GitHub URL or run `/install <url>` for frontmatter normalization, script security audit, and instant hot-reload; ships with built-in **`skill-creator`**, **`plugin-creator`**, read-only **`plugin_info`** introspection, and `create_plugin_pack`. |
 
 ---
 
@@ -69,8 +69,8 @@
 | :--- | :--- | :--- | :--- |
 | **`normal`** | Unified diff approval | Safe dev commands auto-run; others confirm | Everyday collaborative coding |
 | **`ask`** *(default)* | Unified diff approval | All non-read-only commands confirm | Cautious changes on sensitive repos |
-| **`plan`** | Hard-blocked (allowlist) | Read-only inspection commands only | Exploration & architecture planning |
-| **`auto`** | Auto-approved | Auto-run (hard `denied_patterns` guard stays on) | Fast autonomous batch edits |
+| **`plan`** | Hard-blocked (allowlist) | Read-only inspection commands only | Interactive clarifying options (`ask_user_question`), inline plan annotations & one-click approve |
+| **`auto`** | Auto-approved | Auto-run (hard `denied_patterns` guard stays on) | Fast autonomous batch edits (auto-continues while todos remain open) |
 
 ### 5 Thinking Effort Levels (`--effort` / `/effort` / `Think` Pill / Cockpit)
 
@@ -82,7 +82,7 @@
 
 ## Two-Layer Capabilities
 
-- **Upper Layer · Plugins (`Plugins · Packs`)**: Hot-pluggable feature packs bundling `Tools + Skills + Commands + Dynamic UI Panels + Middleware + TurnPolicy`. Features **reversible `PluginHandle.dispose()` / `ctx.effect()`** in-place hot-plugging (zero `AgentLoop` rebuild), optional **`requires` topological ordering + cascade unmount**, and directory bundles (`.codelet/plugins/<name>/`).
+- **Upper Layer · Plugins (`Plugins · Packs` · Plugin API v4)**: Hot-pluggable feature packs bundling `Tools + Skills + Commands + Dynamic UI Panels + Middleware + TurnPolicy`. Features **reversible `PluginHandle.dispose()` / `ctx.effect()`** in-place hot-plugging, optional **`requires` topological ordering + cascade unmount**, directory bundles (`.codelet/plugins/<name>/`), **API v2** managed background jobs / notifications / agent wake-up / reversible UI branding & theme overrides, **API v3** encrypted `type: "secret"` settings (Windows DPAPI / OS Keychain + automatic `[REDACTED]` output scrubbing), **API v4** app-scope `setup_app(app)` daemons & plugin-owned background sessions (`app.session(...)` pinned to their own workspace), and read-only `plugin_info` introspection.
   - Built-in plugins: **`cockpit`** *(default on)*, **`mcp`** *(stdio & HTTP/SSE MCP bridge)*, **`rag`**, **`memory`**, **`evolve`** *(with `create_plugin_pack` Creator mode)*, **`sandbox`**, **`router`**.
 - **Base Layer · Capabilities (`Tools` & `Skills`)**: Fine-grained toggles grouped by origin (`Core / From plugins / Self-evolved` for tools; `Built-in / From plugins / Standalone · Project / Standalone · Global` for skills). Ships with built-in **`skill-creator`** and **`plugin-creator`** skills.
 
@@ -166,7 +166,8 @@ flowchart LR
 ## Evaluations & Tests
 
 ```bash
-pytest -q                                        # 361 passed
+pytest -q                                        # 467 passed
+python scripts/bump-version.py --check           # verify version sync across all 6 files
 python -m evals.runner                           # local task eval suite
 python -m evals.swebench.run_swebench --gold --limit 5
 ```
