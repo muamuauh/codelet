@@ -29,6 +29,14 @@ def _open_when_ready(url: str, host: str, port: int) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Ensure stdout/stderr never raise GBK UnicodeEncodeError on Windows pipes.
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
     p = argparse.ArgumentParser(prog="codelet.web", description="codelet web GUI")
     p.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1, local-only).")
     p.add_argument("--port", type=int, default=8000, help="Bind port (default 8000).")

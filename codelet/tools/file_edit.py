@@ -36,6 +36,49 @@ def _normalize_edits(params: dict[str, Any]) -> tuple[list[dict[str, Any]], str 
     return edits, None
 
 
+def _closest_match_hint(content: str, old: str, *, min_ratio: float = 0.60) -> str:
+    """Return a concise closest-snippet hint when `old_string` fails to match
+    verbatim (e.g. indentation or 1-line drift), saving a blind re-read."""
+    old_lines = old.splitlines()
+    file_lines = content.splitlines()
+    if not old_lines or not file_lines or len(file_lines) > 4000:
+        return ""
+    win = len(old_lines)
+    if win > len(file_lines):
+        win = len(file_lines)
+    old_norm = "\n".join(ln.strip() for ln in old_lines)
+    if not old_norm:
+        return ""
+
+    best_ratio = 0.0
+    best_start = 0
+    first_norm = old_lines[0].strip()
+    step_limit = len(file_lines) - win + 1
+    # Fast pre-filter for larger files: prioritize windows whose lines share text
+    # with the first/last target line so large files stay O(N) and instantaneous.
+    for i in range(step_limit):
+        if step_limit > 300 and first_norm and first_norm[:12] not in file_lines[i]:
+            continue
+        cand_norm = "\n".join(ln.strip() for ln in file_lines[i : i + win])
+        ratio = difflib.SequenceMatcher(None, old_norm, cand_norm).quick_ratio()
+        if ratio < best_ratio or ratio < min_ratio:
+            continue
+        exact_ratio = difflib.SequenceMatcher(None, old_norm, cand_norm).ratio()
+        if exact_ratio > best_ratio:
+            best_ratio = exact_ratio
+            best_start = i
+
+    if best_ratio < min_ratio:
+        return ""
+    end_idx = min(len(file_lines), best_start + min(win, 8))
+    snippet = "\n".join(f"  {n}: {file_lines[n - 1]}" for n in range(best_start + 1, end_idx + 1))
+    more = "\n  ..." if win > 8 else ""
+    return (
+        f"\nClosest match (lines {best_start + 1}-{best_start + win}, "
+        f"similarity {int(best_ratio * 100)}%):\n{snippet}{more}"
+    )
+
+
 def _apply_edits(content: str, edits: list[dict[str, Any]]) -> tuple[str, int, str | None]:
     """Apply edits in order to an in-memory copy. All-or-nothing: on the first
     failure returns (original, 0, error). Each edit sees the previous edits' result."""
@@ -50,7 +93,8 @@ def _apply_edits(content: str, edits: list[dict[str, Any]]) -> tuple[str, int, s
         count = out.count(old)
         if count == 0:
             hint = " (an earlier edit in this batch may have changed that text)" if multi and i > 1 else ""
-            return content, 0, f"Error: {where}old_string not found in file{hint}"
+            closest = _closest_match_hint(out, old)
+            return content, 0, f"Error: {where}old_string not found in file{hint}{closest}"
         if count > 1 and not e["replace_all"]:
             return content, 0, (f"Error: {where}old_string found {count} times -- must be unique. "
                                 "Add more context, or set replace_all=true to change every occurrence.")

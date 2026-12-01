@@ -29,17 +29,20 @@ from typing import Any
 from .base import Tool, ToolResult
 
 
-# Commands that only read. One command per call: any shell operator (pipe,
-# redirect, chaining, substitution) makes the call count as writing, because
-# `cat a > b` or `ls; rm x` would otherwise slip through.
+# Commands that only read. Pure read-only pipelines (`cmd1 | cmd2`) are also
+# allowed when every stage is in READ_ONLY_COMMANDS / READ_ONLY_PIPE_FILTERS
+# and no mutating shell operators (`;`, `&`, `<`, `>`, `` ` ``, `$(`, `||`) appear.
 READ_ONLY_COMMANDS = {"ls", "dir", "cat", "head", "tail", "wc", "find", "grep", "rg",
                       "tree", "pwd", "which", "where", "echo", "date", "stat", "file", "du",
                       # PowerShell cmdlets and their aliases that only read
                       "get-childitem", "gci", "get-content", "gc", "type", "select-string",
                       "sls", "test-path", "get-location", "gl", "resolve-path", "get-item",
                       "gi", "get-date", "write-output", "get-command", "gcm"}
+READ_ONLY_PIPE_FILTERS = {"select-object", "select", "where-object", "where", "sort-object",
+                          "sort", "format-table", "ft", "format-list", "fl", "out-string",
+                          "measure-object", "measure", "group-object", "uniq", "cut", "tr"}
 READ_ONLY_GIT = {"status", "diff", "log", "show", "blame", "branch", "remote", "rev-parse"}
-_SHELL_OPERATORS = re.compile(r"[;&|<>`]|\$\(")
+_UNSAFE_SHELL_OPERATORS = re.compile(r"[;&<>`]|\$\(|\|\|")
 
 
 # Prepended to every pwsh command: UTF-8 both ways, no progress records, and
@@ -123,12 +126,12 @@ def clean_shell_output(text: str) -> str:
     return text
 
 
-def is_read_only_command(command: str) -> bool:
-    if not command.strip() or _SHELL_OPERATORS.search(command):
-        return False
+def _is_read_only_stage(stage: str, *, allow_filters: bool = False) -> bool:
     try:
-        argv = shlex.split(command, posix=True)
+        argv = shlex.split(stage, posix=True)
     except ValueError:
+        return False
+    if not argv:
         return False
     head = argv[0].lower()
     if head == "git":
@@ -136,7 +139,20 @@ def is_read_only_command(command: str) -> bool:
         return bool(sub) and sub[0] in READ_ONLY_GIT and "-D" not in argv and "-d" not in argv
     if head == "find":
         return not any(a in ("-delete", "-exec", "-execdir", "-ok", "-fprint") for a in argv)
-    return head in READ_ONLY_COMMANDS
+    if head in READ_ONLY_COMMANDS:
+        return True
+    return allow_filters and head in READ_ONLY_PIPE_FILTERS
+
+
+def is_read_only_command(command: str) -> bool:
+    if not command.strip() or _UNSAFE_SHELL_OPERATORS.search(command):
+        return False
+    stages = [s.strip() for s in command.split("|")]
+    if any(not s for s in stages):
+        return False
+    return _is_read_only_stage(stages[0], allow_filters=False) and all(
+        _is_read_only_stage(s, allow_filters=True) for s in stages[1:]
+    )
 
 
 class BashTool(Tool):

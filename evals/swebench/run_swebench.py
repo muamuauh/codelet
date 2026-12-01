@@ -36,6 +36,7 @@ from codelet.cli import _build_config
 from codelet.config import PermissionMode
 from codelet.settings import load_env_files, load_settings
 from codelet.tools.base import ToolRegistry
+from codelet.trajectory import Trajectory
 
 DATASET = "princeton-nlp/SWE-bench_Lite"
 SPLIT = "test"
@@ -158,6 +159,7 @@ def generate_one(
     gold: bool,
     verbose: bool,
     keep_clone: bool,
+    trace_dir: Path | None = None,
 ) -> dict[str, Any]:
     instance_id = instance["instance_id"]
     workdir = Path(tempfile.mkdtemp(prefix=f"swe-{instance_id}-"))
@@ -166,6 +168,18 @@ def generate_one(
     error: str | None = None
     patch = ""
     tokens_in = tokens_out = calls = 0
+    trace: Trajectory | None = None
+    if trace_dir is not None and not gold and config is not None:
+        trace = Trajectory(
+            trace_dir / f"{instance_id}.jsonl",
+            meta={
+                "instance_id": instance_id,
+                "repo": instance.get("repo", ""),
+                "provider": config.provider.value,
+                "model": config.model,
+                "max_turns": config.max_turns,
+            },
+        )
 
     try:
         prepare_repo(instance["repo"], instance["base_commit"], workdir)
@@ -174,7 +188,12 @@ def generate_one(
         else:
             os.chdir(workdir)
             agent_console = console if verbose else Console(file=open(os.devnull, "w"))
-            agent = AgentLoop(config=config, registry=ToolRegistry.default(), console=agent_console)
+            agent = AgentLoop(
+                config=config,
+                registry=ToolRegistry.default(),
+                console=agent_console,
+                trajectory=trace,
+            )
             try:
                 agent.run(build_prompt(instance))
             except Exception as exc:
@@ -207,6 +226,7 @@ def generate_one(
         # (lets scoring tell "wrong answer" apart from "ran out of turns")
         "_max_turns": max_turns,
         "_hit_turn_cap": bool(max_turns is not None and calls >= max_turns),
+        "_trajectory": str(trace.path) if trace is not None and trace.path is not None else None,
     }
 
 
@@ -227,6 +247,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-turns", type=int, default=40, help="Per-instance agent turn cap.")
     p.add_argument("--verbose", action="store_true", help="Show live agent output.")
     p.add_argument("--keep-clones", action="store_true", help="Keep temp clones for debugging.")
+    p.add_argument("--trace-dir", default=None,
+                   help="Directory for per-instance trajectory JSONL files (default: out/traj/<stem>).")
+    p.add_argument("--no-trace", action="store_true", help="Disable per-instance trajectory recording.")
     return p
 
 
@@ -255,11 +278,17 @@ def main(argv: list[str] | None = None) -> int:
     mode = "gold patches" if args.gold else f"{config.provider.value}/{config.model}"
     console.print(f"[dim]Generating predictions for {len(instances)} instance(s) with {mode}[/dim]")
 
+    out_path = Path(args.output)
+    trace_dir: Path | None = None
+    if not args.gold and not args.no_trace:
+        trace_dir = Path(args.trace_dir) if args.trace_dir else (out_path.parent / "traj" / out_path.stem)
+
     predictions: list[dict[str, Any]] = []
     for inst in instances:
         console.print(f"\n[cyan]▶ {inst['instance_id']}[/cyan] [dim]{inst['repo']}[/dim]")
         pred = generate_one(inst, config, console=console, gold=args.gold,
-                            verbose=args.verbose, keep_clone=args.keep_clones)
+                            verbose=args.verbose, keep_clone=args.keep_clones,
+                            trace_dir=trace_dir)
         status = "[red]empty patch[/red]" if pred["_empty_patch"] else "[green]patch produced[/green]"
         extra = f", {pred['_llm_calls']} calls" if not args.gold else ""
         if pred["_error"]:

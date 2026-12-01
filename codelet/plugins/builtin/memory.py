@@ -250,8 +250,16 @@ class MemoryTool(Tool):
         if not description or not content:
             return "Error: write needs both a one-line description and the content."
         if len(description) > MAX_DESCRIPTION:
-            return (f"Error: description is {len(description)} chars; keep it under "
-                    f"{MAX_DESCRIPTION} and put detail in content.")
+            if len(description) <= MAX_DESCRIPTION + 40:
+                # Gently trim slight overruns (e.g. 152-185 chars) on a word
+                # boundary so a minor length slip doesn't waste an LLM round-trip.
+                cut = description[: MAX_DESCRIPTION - 1].rsplit(" ", 1)[0]
+                if len(cut) < MAX_DESCRIPTION // 2:
+                    cut = description[: MAX_DESCRIPTION - 1]
+                description = cut.rstrip(" ,;:-") + "…"
+            else:
+                return (f"Error: description is {len(description)} chars; keep it under "
+                        f"{MAX_DESCRIPTION} and put detail in content.")
         if _SECRET_RE.search(description + "\n" + content):
             return "Error: this looks like a credential. Memory files are plain text; never store secrets."
         new = render(Memory(key, mtype, description, content, str(params.get("source") or "").strip(),

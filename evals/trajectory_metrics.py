@@ -39,11 +39,11 @@ import json
 import re
 import statistics
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
-from codelet.trajectory import load
+from codelet.trajectory import TOOL_ERRORS_LOG, classify_tool_error, load
 
 MUTATING_TOOLS = {"write_file", "edit_file", "create_tool"}
 _TEST_CMD = re.compile(r"\b(pytest|unittest|nose2|tox|npm (run )?test|yarn test|go test|"
@@ -96,10 +96,20 @@ def metrics(events: list[dict[str, Any]], *, agent: str | None = "main") -> dict
     last_change_step: int | None = None
     bash_after_change = False
     bash_errors: Counter[str] = Counter()
+    errors_by_tool: Counter[str] = Counter()
+    error_taxonomy: Counter[str] = Counter()
     for t in tools:
         name = t["name"]
-        if name == "bash" and t["outcome"] == "error":
-            bash_errors[bash_error_kind(t, changed=last_change_step is not None)] += 1
+        outcome = t.get("outcome", "ok")
+        if name == "bash" and outcome == "error":
+            bkind = bash_error_kind(t, changed=last_change_step is not None)
+            bash_errors[bkind] += 1
+            if bkind not in ("repro", "test_failed"):
+                errors_by_tool[name] += 1
+                error_taxonomy[classify_tool_error(name, outcome, str(t.get("output") or ""), t.get("input"))] += 1
+        elif outcome != "ok":
+            errors_by_tool[name] += 1
+            error_taxonomy[classify_tool_error(name, outcome, str(t.get("output") or ""), t.get("input"))] += 1
         key = _key(t)
         if key in seen:
             repeats += 1
@@ -121,6 +131,10 @@ def metrics(events: list[dict[str, Any]], *, agent: str | None = "main") -> dict
     usage_out = sum(int((e.get("usage") or {}).get("output_tokens", 0) or 0) for e in llm)
     costs = [e.get("cost_usd") for e in llm]
     end = next((e for e in reversed(scoped) if e["kind"] == "turn_end"), {})
+    subagent_tool_errors = Counter(
+        e["name"] for e in events
+        if e.get("kind") == "tool_call" and e.get("agent") != "main" and e.get("outcome") != "ok"
+    )
 
     return {
         "llm_calls": len(llm),
@@ -128,6 +142,9 @@ def metrics(events: list[dict[str, Any]], *, agent: str | None = "main") -> dict
         "by_tool": dict(Counter(t["name"] for t in tools)),
         "tool_error_rate": (round((errors - bash_errors["repro"] - bash_errors["test_failed"])
                                   / len(ran), 3) if ran else None),
+        "errors_by_tool": dict(errors_by_tool),
+        "error_taxonomy": dict(error_taxonomy),
+        "subagent_tool_errors": dict(subagent_tool_errors),
         "bash_errors": dict(bash_errors),
         "env_errors": bash_errors["env"],
         "gate_blocks": dict(gate_blocks),
@@ -164,14 +181,23 @@ def aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
     gates: Counter[str] = Counter()
     bash: Counter[str] = Counter()
+    by_tool_err: Counter[str] = Counter()
+    taxonomy: Counter[str] = Counter()
+    sub_err: Counter[str] = Counter()
     for r in rows:
         gates.update(r.get("gate_blocks") or {})
         bash.update(r.get("bash_errors") or {})
+        by_tool_err.update(r.get("errors_by_tool") or {})
+        taxonomy.update(r.get("error_taxonomy") or {})
+        sub_err.update(r.get("subagent_tool_errors") or {})
     return {
         "n": len(rows),
         "median_llm_calls": med("llm_calls"),
         "median_tool_calls": med("tool_calls"),
         "mean_tool_error_rate": mean("tool_error_rate"),
+        "errors_by_tool": dict(by_tool_err),
+        "error_taxonomy": dict(taxonomy),
+        "subagent_tool_errors": dict(sub_err),
         "total_repeat_calls": sum(r.get("repeat_calls", 0) for r in rows),
         "mean_read_before_edit": mean("read_before_edit"),
         "verified_after_edit_rate": mean("verified_after_edit"),
@@ -184,17 +210,71 @@ def aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def summarize_tool_errors_log(path: Path | None = None, *, limit: int = 500) -> dict[str, Any]:
+    """Summarize `~/.codelet/tool_errors.jsonl` into per-tool and per-kind counts + samples."""
+    target = Path(path) if path is not None else TOOL_ERRORS_LOG
+    if not target.is_file():
+        return {"path": str(target), "total": 0, "by_tool": {}, "by_kind": {}, "by_agent": {}, "samples": {}}
+    rows = load(target)
+    if limit > 0 and len(rows) > limit:
+        rows = rows[-limit:]
+    by_tool: Counter[str] = Counter()
+    by_kind: Counter[str] = Counter()
+    by_agent: Counter[str] = Counter()
+    samples: dict[str, list[str]] = defaultdict(list)
+    for r in rows:
+        tname = str(r.get("tool") or "unknown")
+        ekind = str(r.get("error_kind") or r.get("outcome") or "tool_error")
+        ag = str(r.get("agent") or "main")
+        by_tool[tname] += 1
+        by_kind[ekind] += 1
+        by_agent[ag] += 1
+        if len(samples[tname]) < 3:
+            snippet = " ".join(str(r.get("output") or "").split())[:160]
+            samples[tname].append(f"[{ekind}] {snippet}")
+    return {
+        "path": str(target),
+        "total": len(rows),
+        "by_tool": dict(by_tool.most_common()),
+        "by_kind": dict(by_kind.most_common()),
+        "by_agent": dict(by_agent.most_common()),
+        "samples": dict(samples),
+    }
+
+
 def _files(target: Path) -> list[Path]:
     return sorted(target.glob("*.jsonl")) if target.is_dir() else [target]
 
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="evals.trajectory_metrics")
-    p.add_argument("target", type=Path, help="a trajectory .jsonl or a directory of them")
+    p.add_argument("target", nargs="?", type=Path, help="a trajectory .jsonl or a directory of them")
+    p.add_argument("--tool-errors", nargs="?", const=str(TOOL_ERRORS_LOG), default=None,
+                   help="Summarize a tool_errors.jsonl log (defaults to ~/.codelet/tool_errors.jsonl).")
+    p.add_argument("--all-agents", action="store_true", help="Pool main agent and subagents together.")
     p.add_argument("--json", action="store_true", help="print raw JSON")
     args = p.parse_args(argv)
 
-    per = {f.stem: metrics(load(f)) for f in _files(args.target)}
+    if args.tool_errors is not None:
+        report = summarize_tool_errors_log(Path(args.tool_errors))
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0
+        print(f"Tool error log: {report['path']} ({report['total']} failure(s))")
+        if report["by_tool"]:
+            print("By tool:", json.dumps(report["by_tool"], ensure_ascii=False))
+            print("By kind:", json.dumps(report["by_kind"], ensure_ascii=False))
+            for tname, items in report["samples"].items():
+                print(f"\n[{tname}]")
+                for s in items:
+                    print(f"  - {s}")
+        return 0
+
+    if args.target is None:
+        p.error("provide a trajectory path or --tool-errors")
+
+    agent_scope = None if args.all_agents else "main"
+    per = {f.stem: metrics(load(f), agent=agent_scope) for f in _files(args.target)}
     summary = aggregate(list(per.values()))
     if args.json:
         print(json.dumps({"tasks": per, "summary": summary}, ensure_ascii=False, indent=2))

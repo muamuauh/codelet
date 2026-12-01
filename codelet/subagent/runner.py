@@ -179,6 +179,7 @@ class SubAgentSession:
         # Imported here to avoid the agent_loop -> subagent -> agent_loop cycle.
         import asyncio
         from ..agent_loop import AgentLoop
+        from ..events import NullSink
 
         # Hand the child a copy so unregister/replace inside the child can't
         # mutate the parent's registry.
@@ -209,6 +210,7 @@ class SubAgentSession:
             registry=registry,
             client=self._client,
             console=self._console,
+            sink=NullSink(),
             skill_index=self._skill_index,
             allowed_tools=spec.allowed_tools,
             hook_runner=self._hook_runner,

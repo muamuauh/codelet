@@ -54,7 +54,7 @@ from .tools.base import ToolRegistry, ToolResult
 from .tools.skill_tool import SkillTool
 from .tools.task_tool import TaskTool
 from .tools.todo_write import TodoStore, TodoWriteTool
-from .trajectory import OUTPUT_CAP, TEXT_CAP, Trajectory, clip
+from .trajectory import OUTPUT_CAP, TEXT_CAP, Trajectory, clip, record_tool_failure
 
 # Tools that should pop a diff preview + y/n confirm in ASK mode. `create_tool`
 # (self-evolution) previews the *generated tool source* so the user vets any
@@ -204,8 +204,14 @@ class AgentLoop:
 
         # Where progress is shown. Default reproduces the terminal REPL output;
         # the web server injects a sink that serializes events to a WebSocket.
+        # Subagents default to NullSink so they never write to a GBK stdout pipe.
         # `wants_stream` (per sink) decides token streaming vs one blocking call.
-        self._sink: AgentSink = sink if sink is not None else RichSink(self.console)
+        if sink is not None:
+            self._sink: AgentSink = sink
+        elif _is_subagent:
+            self._sink = NullSink()
+        else:
+            self._sink = RichSink(self.console)
 
         # Stream assistant text live (+ spinner). Off for subagents -- their
         # output isn't shown to the user, and concurrent subagents would
@@ -1371,12 +1377,29 @@ class AgentLoop:
     async def _dispatch_one(self, call: ToolCall, batch: int = 1) -> dict[str, Any]:
         started = Trajectory.now_ms()
         result, outcome, raw = await self._dispatch_gated(call)
+        elapsed_ms = round(Trajectory.now_ms() - started, 1)
         if self.trajectory is not None:
             self._trace("tool_call", tool_use_id=call.id, name=call.name,
                         input=self.trajectory.tool_input(dict(call.input or {})),
                         outcome=outcome, is_error=bool(result.get("is_error")),
                         output=clip(raw, OUTPUT_CAP), output_chars=len(raw),
-                        latency_ms=round(Trajectory.now_ms() - started, 1), batch=batch)
+                        latency_ms=elapsed_ms, batch=batch)
+        if outcome != "ok":
+            agent_label = (
+                self.trajectory.agent
+                if self.trajectory is not None
+                else (f"sub{self.context.depth}" if self.context.depth > 0 else "main")
+            )
+            record_tool_failure(
+                tool=call.name,
+                outcome=outcome,
+                output=raw,
+                tool_input=dict(call.input or {}),
+                latency_ms=elapsed_ms,
+                model=getattr(self.config, "model", ""),
+                workspace=str(self.workspace),
+                agent=agent_label,
+            )
         return result
 
     async def _dispatch_gated(self, call: ToolCall) -> tuple[dict[str, Any], str, str]:

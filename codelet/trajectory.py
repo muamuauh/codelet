@@ -28,6 +28,7 @@ Recording never raises into the loop: a full disk costs the trace, not the run.
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 import uuid
@@ -39,6 +40,91 @@ SCHEMA_VERSION = 1
 INPUT_CAP = 4000
 OUTPUT_CAP = 2000
 TEXT_CAP = 2000
+TOOL_ERRORS_LOG = Path.home() / ".codelet" / "tool_errors.jsonl"
+
+_ENV_ERR_RE = re.compile(
+    r"not recognized as an internal or external command|不是内部或外部命令|"
+    r"此时不应有|was unexpected at this time|"
+    r"is not recognized as a name of a cmdlet|识别为 cmdlet|"
+    r"cannot be found that matches parameter name|找不到与参数名称|ParserError|"
+    r"not a git repository|command not found|unknown option",
+    re.I,
+)
+
+
+def classify_tool_error(
+    name: str,
+    outcome: str,
+    output: str,
+    tool_input: dict[str, Any] | None = None,
+) -> str:
+    """Classify a failed or blocked tool call into a stable error taxonomy."""
+    if outcome and outcome not in ("ok", "error"):
+        return outcome
+    out = output or ""
+    if out.startswith("Tool raised:"):
+        return "tool_exception"
+    if "timed out" in out.lower():
+        return "timeout"
+    if name == "edit_file" and ("not found in file" in out or "must be unique" in out):
+        return "edit_mismatch"
+    if "file not found" in out.lower() or "no such file" in out.lower() or "not a file" in out.lower():
+        return "path_not_found"
+    if name == "bash" and _ENV_ERR_RE.search(out):
+        return "env"
+    low = out.lower()
+    if any(tok in low for tok in ("keep it under", "must be", "required", "invalid ", "unknown action")):
+        return "validation"
+    return "tool_error"
+
+
+def record_tool_failure(
+    *,
+    tool: str,
+    outcome: str,
+    output: str,
+    tool_input: dict[str, Any] | None = None,
+    latency_ms: float = 0.0,
+    model: str = "",
+    workspace: str = "",
+    agent: str = "main",
+    log_path: Path | None = None,
+) -> dict[str, Any] | None:
+    """Append one failed/blocked tool call to `~/.codelet/tool_errors.jsonl`.
+
+    Disabled automatically under pytest unless `log_path` is explicitly supplied,
+    or when `CODELET_DISABLE_TOOL_ERROR_LOG=1` is set. Never raises.
+    """
+    if log_path is None:
+        if os.environ.get("CODELET_DISABLE_TOOL_ERROR_LOG") == "1":
+            return None
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return None
+        dest = TOOL_ERRORS_LOG
+    else:
+        dest = Path(log_path)
+
+    try:
+        error_kind = classify_tool_error(tool, outcome, output, tool_input)
+        row = {
+            "v": SCHEMA_VERSION,
+            "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+            "agent": agent,
+            "model": model,
+            "workspace": workspace,
+            "tool": tool,
+            "outcome": outcome,
+            "error_kind": error_kind,
+            "input": _clip_value(dict(tool_input or {}), 1000),
+            "output": clip(output or "", OUTPUT_CAP),
+            "latency_ms": round(float(latency_ms or 0.0), 1),
+        }
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with dest.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False, default=str) + "\n")
+        return row
+    except Exception:  # noqa: BLE001 -- logging must never break the agent
+        return None
 
 # Same families the memory plugin refuses to store: provider keys, AWS keys,
 # PEM blocks, and key=value credentials.
