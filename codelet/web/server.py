@@ -1068,6 +1068,8 @@ class Connection:
         if sid:
             with contextlib.suppress(Exception):
                 delete_session(sid, project_dir=Path.cwd() / ".codelet")
+            if _load_last_session_id()[0] == sid:
+                _save_last_session_id(None)
             self.send({"type": "sessions_changed"})
 
     async def _generate_session_title(self, session_id: str, user_text: str, workspace: str) -> None:
@@ -1181,6 +1183,7 @@ class Connection:
         if run_store is not None:
             with contextlib.suppress(Exception):
                 run_store.record(run_agent, initial_prompt=text or prompt)
+            _save_last_session_id(run_store.id)
             self.send({
                 "type": "sessions_changed",
                 "active_session_id": run_store.id,
@@ -1329,6 +1332,7 @@ class Connection:
         self.managed = ms
         self.busy = False
         self._title_finalized = True
+        _save_last_session_id(ms.id)
         self.send({
             "type": "resumed",
             "id": ms.id,
@@ -1757,6 +1761,7 @@ class Connection:
             with contextlib.suppress(Exception):
                 self.agent._applied_plugins.dispose_all(self.agent.registry)
         self._build()
+        _save_last_session_id(None)
         self.send({"type": "cleared", "running_sessions": self._running_session_ids(), "plan": None})
         self.send({"type": "profile", **self._profile_data()})
         self.send({"type": "workspace", **self._workspace_data()})
@@ -1872,6 +1877,7 @@ class Connection:
                 base_msgs.append({"role": "user", "text": bg.pending_user_text, "tools": [], "steps": [], "ts": u_ts})
             live_events = list(bg.sink.turn_events)
             bg.sink.attached = True
+            _save_last_session_id(session_id)
 
             self.send({
                 "type": "resumed",
@@ -1928,6 +1934,7 @@ class Connection:
             created_at=snapshot.get("created_at") or None,
         )
         self._title_finalized = True
+        _save_last_session_id(session_id)
         self.send({
             "type": "resumed",
             "id": session_id,
@@ -2145,6 +2152,40 @@ def _save_workspace_state(workspace: str, patch: dict[str, Any]) -> dict[str, An
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(all_states, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return entry
+
+
+def _load_last_session_id() -> tuple[str | None, bool]:
+    """Return `(last_session_id, has_explicit_record)` persisted across restarts."""
+    path = _workspace_states_file()
+    if not path.is_file():
+        return None, False
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(parsed, dict):
+            return None, False
+        g = parsed.get("__global__")
+        if not isinstance(g, dict) or "last_session_id" not in g:
+            return None, False
+        raw = g.get("last_session_id")
+        return (str(raw).strip() or None) if raw is not None else None, True
+    except (OSError, json.JSONDecodeError):
+        return None, False
+
+
+def _save_last_session_id(session_id: str | None) -> None:
+    path = _workspace_states_file()
+    all_states: dict[str, Any] = {}
+    if path.is_file():
+        with contextlib.suppress(OSError, json.JSONDecodeError):
+            parsed = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                all_states = parsed
+    g = dict(all_states.get("__global__") or {}) if isinstance(all_states.get("__global__"), dict) else {}
+    g["last_session_id"] = (session_id.strip() or None) if isinstance(session_id, str) else None
+    all_states["__global__"] = g
+    with contextlib.suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(all_states, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def _mask_secret(secret: str | None) -> str:
@@ -3428,12 +3469,15 @@ def create_app(
     @app.get("/api/sessions")
     def api_sessions() -> dict[str, Any]:
         cur = os.getcwd()
+        last_sid, last_explicit = _load_last_session_id()
         return {
             "project": list_project_sessions()[:20],
             "global": list_sessions()[:20],
             "current_workspace": cur,
             "groups": list_sessions_by_workspace(current_workspace=cur),
             "managed": managed.state(),          # plugin-owned sessions: busy / attention / unread
+            "last_session_id": last_sid,
+            "last_session_explicit": last_explicit,
         }
 
     @app.get("/api/tools")

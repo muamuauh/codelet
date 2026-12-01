@@ -6,6 +6,51 @@ const transcript = $("transcript");
 const scroller = $("scroller");
 
 let ws = null, current = null, busy = false, activeSession = null, attachments = [], btwAttachments = [];
+let autoResumeDone = false, wsHandshakeReady = false, lastSessionsPayload = null;
+function rememberLastSession(id) {
+  try {
+    if (id) localStorage.setItem("codelet_last_session", String(id));
+    else localStorage.removeItem("codelet_last_session");
+  } catch (_) {}
+}
+function tryAutoResumeLastSession() {
+  if (autoResumeDone || !wsHandshakeReady || !lastSessionsPayload) return;
+  if (activeSession || busy || transcript.children.length > 0) {
+    autoResumeDone = true;
+    return;
+  }
+  autoResumeDone = true;
+  const s = lastSessionsPayload;
+  const available = new Set();
+  if (Array.isArray(s.groups)) {
+    s.groups.forEach((g) => (g.sessions || []).forEach((x) => { if (x && x.id) available.add(x.id); }));
+  }
+  (s.project || []).forEach((x) => { if (x && x.id) available.add(x.id); });
+  (s.global || []).forEach((x) => { if (x && x.id) available.add(x.id); });
+  (s.managed || []).forEach((x) => { if (x && x.id) available.add(x.id); });
+  if (!available.size) return;
+
+  let targetId = null;
+  if (s.last_session_id && available.has(s.last_session_id)) {
+    targetId = s.last_session_id;
+  } else if (!s.last_session_explicit) {
+    let localSaved = null;
+    try { localSaved = localStorage.getItem("codelet_last_session"); } catch (_) {}
+    if (localSaved && available.has(localSaved)) {
+      targetId = localSaved;
+    } else if (Array.isArray(s.global) && s.global[0] && s.global[0].id && available.has(s.global[0].id)) {
+      targetId = s.global[0].id;
+    } else if (Array.isArray(s.project) && s.project[0] && s.project[0].id && available.has(s.project[0].id)) {
+      targetId = s.project[0].id;
+    }
+  }
+  if (targetId) {
+    activeSession = targetId;
+    rememberLastSession(targetId);
+    send({ type: "resume", id: targetId });
+    highlight();
+  }
+}
 const btwLocalUrls = new Map();
 let runningSessions = new Set();
 let activeModel = "", activeMode = "ask", activeEffort = "auto", modelCatalog = [], modelsMeta = {}, activeVendor = "all", refreshingModels = false;
@@ -945,6 +990,7 @@ function render(ev) {
     case "workspace": return onWorkspace(ev);
     case "cleared":
       transcript.innerHTML = ""; current = null; activeSession = null;
+      rememberLastSession(null);
       cockpitViewSession = "__live__";
       setBusy(false);
       if (Array.isArray(ev.running_sessions)) syncRunningSessions(ev.running_sessions);
@@ -954,7 +1000,10 @@ function render(ev) {
       return;
     case "plan": return onPlanFrame(ev);
     case "sessions_changed":
-      if (ev.active_session_id) activeSession = ev.active_session_id;
+      if (ev.active_session_id) {
+        activeSession = ev.active_session_id;
+        rememberLastSession(activeSession);
+      }
       if (Array.isArray(ev.running_sessions)) syncRunningSessions(ev.running_sessions);
       return loadSessions();
     case "tools": return renderToolsList(ev.tools);
@@ -2280,6 +2329,8 @@ function onProfile(ev) {
     $("st-nav-key-dot")?.classList.toggle("hidden", ev.api_key_configured);
   }
   setRefreshing(false);
+  wsHandshakeReady = true;
+  tryAutoResumeLastSession();
   updateModelChip();
   if (!$("model-modal").classList.contains("hidden")) renderModelPicker();
 }
@@ -2525,7 +2576,10 @@ function addCompactionMarker(summary, ts) {
 function onResumed(ev) {
   transcript.innerHTML = ""; current = null;
   if (typeof resetPlanReviewState === "function") resetPlanReviewState();
-  if (ev.id) activeSession = ev.id;
+  if (ev.id) {
+    activeSession = ev.id;
+    rememberLastSession(ev.id);
+  }
   if (Array.isArray(ev.running_sessions)) syncRunningSessions(ev.running_sessions);
   cockpitViewSession = "__live__";
   let lastPlanCandidate = null;
@@ -3109,6 +3163,7 @@ function buildSessionRow(r) {
 }
 async function loadSessions() {
   const s = await safe("/api/sessions");
+  if (s) lastSessionsPayload = s;
   if (s && Array.isArray(s.managed)) syncManagedSessions(s.managed);
   const ul = $("sessions"); ul.innerHTML = "";
   const groups = (s && Array.isArray(s.groups) && s.groups.length) ? s.groups : null;
@@ -3170,13 +3225,15 @@ async function loadSessions() {
       ul.appendChild(wrap);
     });
     highlight();
+    tryAutoResumeLastSession();
     return;
   }
   const rows = (s && s.project) || [];
   $("cnt-sessions").textContent = String(rows.length);
-  if (!rows.length) { ul.appendChild(el("li", "meta", "(no conversations here yet)")); return; }
+  if (!rows.length) { ul.appendChild(el("li", "meta", "(no conversations here yet)")); tryAutoResumeLastSession(); return; }
   rows.forEach((r) => ul.appendChild(buildSessionRow(r)));
   highlight();
+  tryAutoResumeLastSession();
 }
 function syncRunningSessions(ids) {
   runningSessions = new Set(Array.isArray(ids) ? ids.filter(Boolean) : []);

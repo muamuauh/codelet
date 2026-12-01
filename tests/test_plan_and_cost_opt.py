@@ -370,3 +370,16 @@ def test_web_general_settings_cost_routing_and_ws_plan_lifecycle(tmp_path: Path,
         notice_ev = ws.receive_json()
         assert notice_ev["type"] == "notice"
         assert (tmp_path / "PLAN.md").read_text(encoding="utf-8") == plan["content"]
+
+        # Last active session is persisted for auto-reopen on next launch
+        sess_res = tc.get("/api/sessions").json()
+        assert sess_res["last_session_id"]
+        assert sess_res["last_session_explicit"] is True
+
+        # Starting a new conversation clears last_session_id explicitly
+        ws.send_json({"type": "new_conversation"})
+        for _ in range(11):
+            ws.receive_json()
+        sess_after_new = tc.get("/api/sessions").json()
+        assert sess_after_new["last_session_id"] is None
+        assert sess_after_new["last_session_explicit"] is True
