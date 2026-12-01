@@ -389,10 +389,12 @@ def _serialize(
         "todos": todos,
         "tool_call_counts": tool_counts,
         "message_timestamps": list(getattr(agent.context, "message_timestamps", []) or []),
+        "message_costs": list(getattr(agent.context, "message_costs", []) or []),
         "tool_timestamps": dict(getattr(agent.context, "tool_timestamps", {}) or {}),
         # Display-only history removed from the model context by compaction.
         "archived_messages": list(getattr(agent.context, "archived_messages", []) or []),
         "archived_timestamps": list(getattr(agent.context, "archived_timestamps", []) or []),
+        "archived_costs": list(getattr(agent.context, "archived_costs", []) or []),
         "plan": getattr(agent, "plan_state", None),
         "telemetry": _telemetry_dump(agent),
     }
@@ -431,6 +433,9 @@ def restore_into(agent: "AgentLoop", snapshot: dict[str, Any]) -> None:
             agent.context.message_timestamps = [float(x or 0.0) for x in raw_mts]
         else:
             agent.context.message_timestamps = []
+        if hasattr(agent.context, "message_costs"):
+            raw_mcs = snapshot.get("message_costs")
+            agent.context.message_costs = [float(x or 0.0) for x in raw_mcs] if isinstance(raw_mcs, list) else []
         agent.context._sync_msg_ts_len()
     if hasattr(agent.context, "tool_timestamps"):
         raw_tts = snapshot.get("tool_timestamps")
@@ -442,6 +447,11 @@ def restore_into(agent: "AgentLoop", snapshot: dict[str, Any]) -> None:
         agent.context.archived_timestamps = (
             [float(x or 0.0) for x in raw_ats] if isinstance(raw_ats, list) else []
         )
+        if hasattr(agent.context, "archived_costs"):
+            raw_acs = snapshot.get("archived_costs")
+            agent.context.archived_costs = (
+                [float(x or 0.0) for x in raw_acs] if isinstance(raw_acs, list) else []
+            )
 
     # Clean any dangling/orphaned tool blocks from interrupted snapshots.
     if hasattr(agent.context, "sanitize_tool_pairs"):

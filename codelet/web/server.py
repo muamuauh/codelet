@@ -1309,9 +1309,11 @@ class Connection:
         """UI transcript of the full conversation, including compacted-away turns
         and (for plugin-owned sessions) display-only plugin notes."""
         msgs, ts = self.agent.context.display_history()
+        costs = self.agent.context.display_costs() if hasattr(self.agent.context, "display_costs") else None
         return _merge_notes(_transcript(
             msgs,
             message_timestamps=ts,
+            message_costs=costs,
             tool_timestamps=getattr(self.agent.context, "tool_timestamps", None),
         ), notes)
 
@@ -1866,9 +1868,14 @@ class Connection:
             self._turn_user_text = bg.pending_user_text
 
             hist_msgs, hist_ts = self.agent.context.display_history(limit=bg.base_msg_count)
+            hist_costs = (
+                self.agent.context.display_costs(limit=bg.base_msg_count)
+                if hasattr(self.agent.context, "display_costs") else None
+            )
             base_msgs = _transcript(
                 hist_msgs,
                 message_timestamps=hist_ts,
+                message_costs=hist_costs,
                 tool_timestamps=getattr(self.agent.context, "tool_timestamps", None),
             )
             if bg.pending_user_text:
@@ -2343,11 +2350,13 @@ def _transcript(
     messages: list[dict[str, Any]],
     *,
     message_timestamps: list[float] | None = None,
+    message_costs: list[float] | None = None,
     tool_timestamps: dict[str, dict[str, float]] | None = None,
 ) -> list[dict[str, Any]]:
     """Group stored context messages into UI turns with chronological `steps`
     (thinking, intermediate notes, tool calls + outputs) and final `text`."""
     mts = message_timestamps or []
+    mcs = message_costs or []
     tts = tool_timestamps or {}
     tool_results: dict[str, dict[str, Any]] = {}
     for m in messages:
@@ -2370,6 +2379,7 @@ def _transcript(
         role = m.get("role")
         content = m.get("content")
         msg_ts = float(mts[idx]) if idx < len(mts) and mts[idx] else 0.0
+        msg_cost = float(mcs[idx]) if idx < len(mcs) and mcs[idx] else 0.0
 
         if role == "user":
             if isinstance(content, str):
@@ -2414,6 +2424,8 @@ def _transcript(
                     if active_assistant["text"].strip():
                         active_assistant["steps"].append({"type": "note", "text": active_assistant["text"]})
                     active_assistant["text"] = content
+                if msg_cost > 0:
+                    active_assistant["cost_usd"] = round(float(active_assistant.get("cost_usd") or 0.0) + msg_cost, 6)
                 continue
 
             think_parts: list[str] = []
@@ -2468,6 +2480,8 @@ def _transcript(
                     active_assistant["tools"].append(tc["name"])
             else:
                 active_assistant["text"] = joined_text
+            if msg_cost > 0:
+                active_assistant["cost_usd"] = round(float(active_assistant.get("cost_usd") or 0.0) + msg_cost, 6)
             continue
 
         # Any other role: preserve text safely

@@ -274,6 +274,10 @@ def test_turn_cost_limit_pauses_autonomous_tool_loop(tmp_path: Path):
     resp1 = LLMResponse(
         text_blocks=["checking"],
         tool_calls=[ToolCall(id="call_1", name="todo_write", input={"todos": [{"content": "step 1", "status": "in_progress"}]})],
+        raw_content=[
+            {"type": "text", "text": "checking"},
+            {"type": "tool_use", "id": "call_1", "name": "todo_write", "input": {"todos": [{"content": "step 1", "status": "in_progress"}]}},
+        ],
         usage={"input_tokens": 1000, "output_tokens": 200, "provider_cost_usd": 0.50},
     )
     resp2 = LLMResponse(text_blocks=["should not run"])
@@ -290,6 +294,17 @@ def test_turn_cost_limit_pauses_autonomous_tool_loop(tmp_path: Path):
     assert agent.last_stop_reason == "cost_limit"
     assert agent.last_turn_cost_usd >= 0.50
     assert len(client.calls) == 1
+
+    # Turn cost is attached to the assistant message, persists in session snapshot, and appears in _transcript()
+    from codelet.web.server import _transcript
+    store = SessionStore(session_id="sess-cost", base_dir=tmp_path / "sessions")
+    store.record(agent)
+    agent2 = AgentLoop(config=Config(stream=False), client=_RecordingClient([]), workspace=tmp_path)
+    restore_into(agent2, load_session("sess-cost", base_dir=tmp_path / "sessions"))
+    msgs, ts = agent2.context.display_history()
+    ui_turns = _transcript(msgs, message_timestamps=ts, message_costs=agent2.context.display_costs())
+    asst_turns = [m for m in ui_turns if m["role"] == "assistant"]
+    assert asst_turns and asst_turns[-1].get("cost_usd", 0) >= 0.50
 
 
 # ---------- 6. Web API & WebSocket Plan E2E ----------

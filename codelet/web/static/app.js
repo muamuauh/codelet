@@ -957,6 +957,17 @@ function appendToolCard(a, { name, input, output = "", is_error = false, status 
   return card;
 }
 
+function appendMsgCostBadge(a, turnCost) {
+  const c = Number(turnCost || 0);
+  if (!a || c <= 0 || !a.head || a.head.querySelector(".msg-cost")) return;
+  const costLabel = c >= 0.01 ? `$${c.toFixed(3)}` : `$${c.toFixed(4)}`;
+  const costEl = el("span", "msg-cost", costLabel);
+  costEl.title = currentLang === "en" ? "This turn spend" : "本轮花费";
+  const copyBtn = a.head.querySelector(".msg-copy");
+  if (copyBtn) a.head.insertBefore(costEl, copyBtn);
+  else a.head.appendChild(costEl);
+}
+
 function finalizeAssistantTurn(a, { cancelled = false, mode = "", turnCost = 0 } = {}) {
   if (!a || a.finalized) return;
   a.finalized = true;
@@ -969,13 +980,8 @@ function finalizeAssistantTurn(a, { cancelled = false, mode = "", turnCost = 0 }
     // Collapse thinking & tool calls automatically once the final answer is ready.
     a.traceEl.open = !hasFinalText || cancelled;
   }
-  if (!cancelled && turnCost > 0 && a.head && !a.head.querySelector(".msg-cost")) {
-    const costLabel = turnCost >= 0.01 ? `$${turnCost.toFixed(3)}` : `$${turnCost.toFixed(4)}`;
-    const costEl = el("span", "msg-cost", costLabel);
-    costEl.title = currentLang === "en" ? "This turn spend" : "本轮花费";
-    const copyBtn = a.head.querySelector(".msg-copy");
-    if (copyBtn) a.head.insertBefore(costEl, copyBtn);
-    else a.head.appendChild(costEl);
+  if (!cancelled && turnCost > 0) {
+    appendMsgCostBadge(a, turnCost);
   }
   const effectiveMode = mode || activeMode;
   if (!cancelled && hasFinalText && effectiveMode === "plan" && typeof attachPlanReview === "function") {
@@ -2631,6 +2637,7 @@ function onResumed(ev) {
       } else {
         b.bubble.classList.add("empty-bubble");
       }
+      if (Number(m.cost_usd || 0) > 0) appendMsgCostBadge(b, m.cost_usd);
     } else {
       b.bubble.textContent = b.text;
     }

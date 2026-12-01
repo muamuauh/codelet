@@ -495,6 +495,8 @@ class AgentLoop:
             max(0.0, float(getattr(self.telemetry.cumulative, "cost_usd", 0.0) or 0.0) - turn_cost_start),
             6,
         )
+        if self.last_turn_cost_usd > 0 and hasattr(self.context, "record_last_assistant_cost"):
+            self.context.record_last_assistant_cost(self.last_turn_cost_usd)
         self._trace("turn_end", final_chars=len(final_text), llm_calls=llm_calls,
                     max_turns_hit=max_turns_hit, stop_reason=stop_reason,
                     auto_continues=auto_continues, turn_cost_usd=self.last_turn_cost_usd,

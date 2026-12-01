@@ -106,6 +106,7 @@ class ConversationContext:
     # `message_timestamps[i]` is the epoch seconds when `messages[i]` was added;
     # `tool_timestamps[tool_use_id]` stores `{"started_at": float, "duration_ms": float}`.
     message_timestamps: list[float] = field(default_factory=list)
+    message_costs: list[float] = field(default_factory=list)
     tool_timestamps: dict[str, dict[str, float]] = field(default_factory=dict)
     # Display-only history: messages that compaction / the hard ceiling removed
     # from the model's context, in chronological order (they sit between
@@ -113,6 +114,7 @@ class ConversationContext:
     # the session so the user can still scroll the full conversation.
     archived_messages: list[dict[str, Any]] = field(default_factory=list)
     archived_timestamps: list[float] = field(default_factory=list)
+    archived_costs: list[float] = field(default_factory=list)
     # Receives (model, usage) for LLM calls the context makes itself (L2 summaries),
     # so they show up in telemetry / spend. Wired by AgentLoop.
     usage_sink: "Callable[[str, dict[str, Any]], Any] | None" = None
@@ -124,6 +126,7 @@ class ConversationContext:
         self._sync_msg_ts_len()
         self.archived_messages.extend(copy.deepcopy(self.messages[start:end]))
         self.archived_timestamps.extend(self.message_timestamps[start:end])
+        self.archived_costs.extend(self.message_costs[start:end])
 
     def display_history(self, limit: int | None = None) -> tuple[list[dict[str, Any]], list[float]]:
         """Full chronological conversation for the UI: first message, everything
@@ -139,6 +142,27 @@ class ConversationContext:
         ts_arch = (list(self.archived_timestamps) + [0.0] * n_arch)[:n_arch]
         return live[:1] + self.archived_messages + live[1:], live_ts[:1] + ts_arch + live_ts[1:]
 
+    def display_costs(self, limit: int | None = None) -> list[float]:
+        """Per-message turn spend aligned 1:1 with `display_history(limit)`."""
+        self._sync_msg_ts_len()
+        live = self.messages if limit is None else self.messages[:limit]
+        live_c = self.message_costs[: len(live)]
+        if not self.archived_messages or not live:
+            return list(live_c)
+        n_arch = len(self.archived_messages)
+        c_arch = (list(self.archived_costs) + [0.0] * n_arch)[:n_arch]
+        return live_c[:1] + c_arch + live_c[1:]
+
+    def record_last_assistant_cost(self, cost_usd: float) -> None:
+        """Attach a completed turn's spend to the latest assistant message for UI persistence."""
+        if cost_usd <= 0:
+            return
+        self._sync_msg_ts_len()
+        for i in range(len(self.messages) - 1, -1, -1):
+            if self.messages[i].get("role") == "assistant":
+                self.message_costs[i] = round(float(cost_usd), 6)
+                return
+
     def _sync_msg_ts_len(self) -> None:
         n = len(self.messages)
         cur = len(self.message_timestamps)
@@ -146,6 +170,11 @@ class ConversationContext:
             self.message_timestamps.extend([0.0] * (n - cur))
         elif cur > n:
             self.message_timestamps = self.message_timestamps[:n]
+        cur_c = len(self.message_costs)
+        if cur_c < n:
+            self.message_costs.extend([0.0] * (n - cur_c))
+        elif cur_c > n:
+            self.message_costs = self.message_costs[:n]
 
     def record_tool_timing(self, tool_use_id: str, started_at: float, duration_ms: float | None = None) -> None:
         if not tool_use_id:
@@ -207,6 +236,8 @@ class ConversationContext:
             self.messages = self.messages[:1] + self.messages[start:]
             if len(self.message_timestamps) >= start:
                 self.message_timestamps = self.message_timestamps[:1] + self.message_timestamps[start:]
+            if len(self.message_costs) >= start:
+                self.message_costs = self.message_costs[:1] + self.message_costs[start:]
             self._sync_msg_ts_len()
             self._anchor = None
 
@@ -529,6 +560,9 @@ class ConversationContext:
         ts_head = self.message_timestamps[:1] if self.message_timestamps else [0.0]
         ts_tail = self.message_timestamps[tail_start:] if len(self.message_timestamps) >= tail_start else [0.0] * len(tail)
         self.message_timestamps = ts_head + [time.time()] + ts_tail
+        c_head = self.message_costs[:1] if self.message_costs else [0.0]
+        c_tail = self.message_costs[tail_start:] if len(self.message_costs) >= tail_start else [0.0] * len(tail)
+        self.message_costs = c_head + [0.0] + c_tail
         self._sync_msg_ts_len()
         self.compactions += 1
         self._anchor = None
