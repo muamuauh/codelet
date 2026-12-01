@@ -315,6 +315,7 @@ v2 在 `PluginContext` 上补齐了"插件能主动做事"和"插件能改外观
 | 样式 | `ctx.add_css(css)` | 注入样式表 |
 | 存储 | `ctx.data_dir` / `ctx.file_data_uri(path)` | `~/.codelet/plugin-data/<name>/`；本地图片转 data URI 作 Logo |
 | 密钥（v3） | `settings_schema` 字段 `"type": "secret"`；`ctx.secret(key)` / `ctx.secret_env({...})` | 加密保存在 `~/.codelet/secrets.dpapi.json`（Windows DPAPI，按当前用户加密；其他平台用系统钥匙串或 600 权限文件），不进 `settings.json`、不回传页面、不进 `ctx.config`；声明过的密钥在工具输出和提示中自动替换为 `[REDACTED]`。实现见 `codelet/secret_store.py` |
+| 运行时自省 | 只读工具 `plugin_info(name?)` | 返回 codelet 版本、插件 API 版本与能力、设置字段类型、`ctx.config` 加载规则（schema 默认值 + 用户保存值，密钥除外）、密钥存储位置、插件目录，以及指定插件的生效配置、密钥状态（掩码）、已注册的工具/命令/面板与跳过原因。用来替代"写探针插件试接口" |
 
 设计要点：
 

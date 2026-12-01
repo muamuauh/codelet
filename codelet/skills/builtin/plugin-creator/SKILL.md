@@ -10,8 +10,11 @@ allowed_tools: [create_plugin_pack, create_tool, read_file, write_file, skill]
 
 **This skill is the source of truth for the plugin API.** The desktop build ships only
 compiled code (no `.py` files under `_internal`), so do NOT search the install folder for
-codelet's source — everything you need is below. If in doubt at runtime, feature-detect
-with `ctx.has("<capability>")` instead of guessing.
+codelet's source — everything you need is below. For anything about the **running**
+codelet (API version, capabilities, plugin dirs, secret storage, a plugin's effective
+config / registered tools / skip reason), call the read-only **`plugin_info`** tool —
+**do not write throwaway "probe" plugins** to find out. Inside plugin code, feature-detect
+with `ctx.has("<capability>")`. `create_plugin_pack` already reports what it mounted.
 
 ## 1. Pick the right abstraction
 
@@ -59,8 +62,13 @@ PLUGIN = MyPlugin()                    # module-level PLUGIN is required
 
 `setup()` runs every time the plugin is mounted: at session start, when toggled on, when its
 settings are saved (unmount → remount) and when a new conversation / workspace starts.
-Everything registered through `ctx` is undone automatically on unmount. Saved settings arrive
-in `ctx.config` (a dict) — always use `ctx.config.get(key, default)`.
+Everything registered through `ctx` is undone automatically on unmount.
+
+**How `ctx.config` is loaded:** the `default` of every `settings_schema` field, overlaid
+with the values the user saved in Settings → Plugins (`settings.json` →
+`plugins.config.<name>`). So declared fields are always present; `ctx.config.get(key)` is
+only needed for undeclared keys. `"type": "secret"` fields are never in `ctx.config` — use
+`ctx.secret(key)`. Saving settings re-runs `setup()` with the new config.
 
 ## 3. PluginContext API
 

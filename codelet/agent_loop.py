@@ -496,6 +496,8 @@ class AgentLoop:
             from .tools.ask_user import AskUserQuestionTool
             maybe("install_skill", InstallSkillTool)
             maybe("ask_user_question", lambda: AskUserQuestionTool(self))
+            from .tools.plugin_info import PluginInfoTool
+            maybe("plugin_info", lambda: PluginInfoTool(self))
 
     def _apply_plugins(self) -> None:
         """Discover + apply plugins to this loop. Failures are non-fatal."""

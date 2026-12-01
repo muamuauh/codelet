@@ -63,6 +63,10 @@ class Config:
     compact_clear_ratio: float = 0.5            # L1: clear old tool outputs past ratio * window
     compact_clear_max_tokens: int = 80_000      # L1: absolute ceiling so 1M-window models don't bloat to 500K
     compact_clear_min_chars: int = 1_500        # L1: only outputs longer than this are cleared
+    # L1: also keep the newest tool outputs up to this many (heuristic) tokens beyond
+    # the always-kept tail, so a batch clear doesn't wipe what the model is working
+    # with. None = a quarter of the L1 threshold; 0 = keep only the tail.
+    compact_clear_keep_tokens: int | None = None
     compact_threshold_ratio: float = 0.75       # L2: summarize past ratio * window
     compact_keep_recent: int = 4                # last N messages always preserved
     compact_model: str = "claude-haiku-4-5"     # cheap summarizer

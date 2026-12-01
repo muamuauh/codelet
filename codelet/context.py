@@ -97,9 +97,6 @@ class ConversationContext:
     cleared_results: int = 0    # L1 tool outputs replaced by a placeholder
     # (input_tokens the provider reported, len(messages) sent on that call)
     _anchor: tuple[int, int] | None = None
-    # L1 hysteresis: heuristic tokens appended since the last L1 pass
-    # (None = no pass yet / reset by an L2 summary).
-    _l1_growth: int | None = None
     # Sidecar UI timestamps (never included in `get_api_messages()`):
     # `message_timestamps[i]` is the epoch seconds when `messages[i]` was added;
     # `tool_timestamps[tool_use_id]` stores `{"started_at": float, "duration_ms": float}`.
@@ -160,22 +157,16 @@ class ConversationContext:
     def system_prompt(self) -> str:
         return self._system_prompt
 
-    def _note_growth(self, msg: dict[str, Any]) -> None:
-        if self._l1_growth is not None:
-            self._l1_growth += approx_tokens(_render_message(msg))
-
     def add_user_message(self, content: str) -> None:
         self._sync_msg_ts_len()
         self.messages.append({"role": "user", "content": content})
         self.message_timestamps.append(time.time())
-        self._note_growth(self.messages[-1])
         self._truncate_if_needed()
 
     def add_assistant_message(self, content: Any) -> None:
         self._sync_msg_ts_len()
         self.messages.append({"role": "assistant", "content": content})
         self.message_timestamps.append(time.time())
-        self._note_growth(self.messages[-1])
         self._truncate_if_needed()
 
     def add_tool_results(self, results: list[dict[str, Any]]) -> None:
@@ -185,7 +176,6 @@ class ConversationContext:
         self._sync_msg_ts_len()
         self.messages.append({"role": "user", "content": results})
         self.message_timestamps.append(time.time())
-        self._note_growth(self.messages[-1])
         self._truncate_if_needed()
 
     def get_api_messages(self) -> list[dict[str, Any]]:
@@ -424,7 +414,6 @@ class ConversationContext:
                 content = _compose_summary_message(summary_text, pinned, middle, tail)
                 self._archive(1, tail_start)
                 self.messages = head + [{"role": "user", "content": content}] + tail
-                self._l1_growth = None
                 ts_head = self.message_timestamps[:1] if self.message_timestamps else [0.0]
                 ts_tail = self.message_timestamps[tail_start:] if len(self.message_timestamps) >= tail_start else [0.0] * len(tail)
                 self.message_timestamps = ts_head + [time.time()] + ts_tail
@@ -472,24 +461,25 @@ class ConversationContext:
         clear_at = min(clear_by_ratio, max_cap) if max_cap > 0 else clear_by_ratio
 
         did = False
-        # Hysteresis: after an L1 pass, wait until the context has grown by `step`
-        # before clearing again. Without it, a context whose non-tool bulk already
-        # exceeds `clear_at` re-triggers on EVERY tool round and clears the single
-        # result that just left the tail -- the model then re-reads that file next
-        # turn (thrash), and each clear rewrites a recently cached message.
+        # Which outputs L1 may clear: everything before the always-kept tail AND
+        # before the newest `keep` tokens of tool output (so a clear never wipes what
+        # the model is actively working with).
         #
-        # Growth is measured as heuristic tokens APPENDED since the last pass, never
-        # by comparing two totals: right after a clear the provider anchor is gone
-        # and the total falls back to the heuristic, which omits tool schemas and
-        # undercounts code (~2x below the provider count in practice), so a
-        # "total + step" line was crossed again on the very next anchored call.
-        step = max(10_000, clear_at // 4)
-        waiting = self._l1_growth is not None and self._l1_growth < step
-        if not count_hit and not waiting and self.estimate_tokens() > clear_at:
-            n = self._clear_old_tool_results(self._tail_start())
-            self.cleared_results += n
-            did = n > 0
-            self._l1_growth = 0
+        # When to clear: only once those clearable outputs add up to a worthwhile
+        # batch. Clearing whenever the total is over the line made a context whose
+        # non-tool bulk already exceeds `clear_at` clear the single output that just
+        # left the protected window after EVERY tool call -- the model then re-read
+        # that file (thrash), and each clear rewrote a recently cached message.
+        # Measuring the clearable outputs themselves (not two totals, which mix the
+        # provider count with the ~2x lower heuristic) keeps this stable.
+        if not count_hit and self.estimate_tokens() > clear_at:
+            keep = self.config.compact_clear_keep_tokens
+            keep = clear_at // 4 if keep is None else max(0, int(keep))
+            stop = self._recent_budget_start(self._tail_start(), keep)
+            if self._clearable_tokens(stop) >= max(1, clear_at // 8):
+                n = self._clear_old_tool_results(stop)
+                self.cleared_results += n
+                did = n > 0
 
         if not self.should_compact():
             return did
@@ -515,7 +505,6 @@ class ConversationContext:
 
         self._archive(1, tail_start)
         self.messages = head + [{"role": "user", "content": content}] + tail
-        self._l1_growth = None
         ts_head = self.message_timestamps[:1] if self.message_timestamps else [0.0]
         ts_tail = self.message_timestamps[tail_start:] if len(self.message_timestamps) >= tail_start else [0.0] * len(tail)
         self.message_timestamps = ts_head + [time.time()] + ts_tail
@@ -530,6 +519,39 @@ class ConversationContext:
         if start > 1 and _is_tool_result_turn(self.messages[start]):
             start -= 1                                  # keep the tool_use with its result
         return start
+
+    def _clearable_tokens(self, stop: int) -> int:
+        """Heuristic tokens L1 would free by clearing tool outputs before `stop`."""
+        total = 0
+        for msg in self.messages[:stop]:
+            if not _is_tool_result_turn(msg):
+                continue
+            for b in msg["content"]:
+                text = b.get("content") if isinstance(b, dict) else None
+                if (isinstance(text, str) and len(text) > self.config.compact_clear_min_chars
+                        and not text.startswith(CLEARED_PREFIX)):
+                    total += approx_tokens(text)
+        return total
+
+    def _recent_budget_start(self, tail_start: int, budget: int) -> int:
+        """Walk back from the tail, keeping whole tool-result turns while their output
+        fits in `budget` heuristic tokens; return the index L1 may clear up to."""
+        stop = tail_start
+        used = 0
+        i = tail_start - 1
+        while i >= 1 and budget > 0:
+            msg = self.messages[i]
+            if _is_tool_result_turn(msg):
+                cost = sum(approx_tokens(b.get("content")) for b in msg["content"]
+                           if isinstance(b, dict) and b.get("type") == "tool_result"
+                           and isinstance(b.get("content"), str)
+                           and not b["content"].startswith(CLEARED_PREFIX))
+                if used + cost > budget:
+                    break
+                used += cost
+                stop = i - 1 if i - 1 >= 1 else i      # keep the tool_use with its result
+            i -= 1
+        return max(1, min(stop, tail_start))
 
     def _clear_old_tool_results(self, stop: int) -> int:
         """L1: replace long tool outputs before `stop` with a placeholder that

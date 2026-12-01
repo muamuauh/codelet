@@ -61,7 +61,7 @@ MODE_DESCRIPTIONS = {
         "Work autonomously: while your todo list has open items, keep going through them in "
         "this turn instead of stopping to report progress or asking whether to continue. "
         "End your turn only when the work is done, or when you genuinely need a decision from "
-        "the user -- then ask it as a direct question (or use `ask_user`)."
+        "the user -- then ask it as a direct question (or use `ask_user_question`)."
     ),
     "plan": (
         "In PLAN mode, only read-only operations are allowed; writes are blocked. "

@@ -340,16 +340,22 @@ class AppliedPlugins:
             _warn(f"plugin '{name}' skipped: {reason}")
             return None
 
+        # ctx.config = settings_schema defaults, overlaid with the user's saved values
+        # (secrets live in the encrypted store, never here).
+        schema = _schema_for(name, plugin)
+        effective = {f["key"]: f["default"] for f in schema
+                     if f.get("type") != "secret" and f.get("default") is not None}
+        effective.update({k: v for k, v in (config or {}).items() if k not in set(secret_fields(schema))})
         ctx = PluginContext(
             registry,
-            config or {},
+            effective,
             host=host,
             plugin_name=name,
             services=self.services,
         )
         # Mask this plugin's stored secrets in tool output even if it never reads
         # them itself (e.g. it hands them to a subprocess whose logs a tool prints).
-        for key in secret_fields(_schema_for(name, plugin)):
+        for key in secret_fields(schema):
             try:
                 ctx.secret(key)
             except Exception:

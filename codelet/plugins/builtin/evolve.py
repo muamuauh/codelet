@@ -112,7 +112,9 @@ PROMPT_SECTION = (
     "the agent, settings forms, renaming/re-theming the app) use **`create_plugin_pack`**, "
     "and load the `plugin-creator` skill first: it is the complete PluginContext API "
     "reference. Do not go looking for codelet's Python source -- the desktop build "
-    "ships only compiled code, so that skill is the source of truth."
+    "ships only compiled code, so that skill is the source of truth. To check the running "
+    "codelet (API version, a plugin's effective config, what got registered), call the "
+    "read-only `plugin_info` tool instead of writing probe plugins."
 )
 
 
@@ -419,6 +421,40 @@ class CreatePluginPackTool(Tool):
     def _base_dir(self) -> Path:
         return self._plugins_dir if self._plugins_dir is not None else (Path.cwd() / ".codelet" / "plugins")
 
+    def _mount_report(self, pack: str) -> str:
+        """What the mount actually registered -- so no extra round-trip is needed to check."""
+        from ..loader import _schema_for, _secrets_view, resolve_plugin
+
+        applied = getattr(self._host, "_applied_plugins", None)
+        det = (getattr(applied, "details", {}) or {}).get(pack)
+        handle = (getattr(applied, "handles", {}) or {}).get(pack)
+        if det is None:
+            return "Mounted. (Call plugin_info(name=...) for details.)"
+        # Build from the live handle + the plugin's own schema: the regular listing only
+        # scans the default plugin dirs, which misses packs written to a custom plugins_dir.
+        plugin = resolve_plugin(pack, plugin_dirs=[self._base_dir()])
+        schema = _schema_for(pack, plugin) if plugin is not None else []
+        row = {
+            **det,
+            "settings_schema": schema,
+            "secrets": _secrets_view(pack, schema),
+            "background_tasks": sum(1 for t in getattr(handle, "background_tasks", []) if t.alive),
+        }
+        secrets = row.get("secrets") or {}
+        lines = [
+            f"- tools: {', '.join(row.get('tools') or []) or 'none'}",
+            f"- commands: {', '.join('/' + c for c in row.get('commands') or []) or 'none'}",
+            f"- panels: {', '.join(p.get('id', '') for p in row.get('panels') or []) or 'none'}",
+            f"- skills: {', '.join(row.get('skills') or []) or 'none'}",
+            f"- settings fields: {', '.join(f['key'] + ':' + f['type'] for f in row.get('settings_schema') or []) or 'none'}",
+            f"- secrets set: {', '.join(k for k, v in secrets.items() if v.get('set')) or 'none'}"
+            + (f" (unset: {', '.join(k for k, v in secrets.items() if not v.get('set'))})"
+               if any(not v.get('set') for v in secrets.values()) else ""),
+            f"- background tasks running: {row.get('background_tasks', 0)}",
+            f"- ui overrides: {'yes' if row.get('contributes_ui') else 'no'}",
+        ]
+        return "Live now:\n" + "\n".join(lines) + "\n(plugin_info(name=...) shows effective config and more.)"
+
     def _validate(self, params: dict[str, Any]) -> tuple[str, str, list[dict[str, Any]], list[dict[str, Any]], tuple[str, ...]] | str:
         raw_name = str(params.get("name") or "").strip()
         pack = re.sub(r"[^a-zA-Z0-9_-]+", "-", raw_name.lower()).strip("-_")
@@ -533,8 +569,8 @@ class CreatePluginPackTool(Tool):
                     is_error=True,
                 )
             return ToolResult(
-                output=f"Created and hot-mounted plugin pack '{pack}' ({len(written)} files at {pack_dir}). "
-                       "Its tools and skills are live now."
+                output=f"Created and hot-mounted plugin pack '{pack}' ({len(written)} files at {pack_dir}).\n"
+                       + self._mount_report(pack)
             )
         return ToolResult(output=f"Created plugin pack '{pack}' at {pack_dir} ({len(written)} files).")
 

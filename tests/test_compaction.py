@@ -184,7 +184,8 @@ def _results(ctx: ConversationContext) -> list[str]:
 async def test_l1_clears_old_tool_outputs_without_an_llm_call():
     # 6 outputs of ~2k tokens: over the L1 line (10k), under the L2 line (15k).
     cfg = Config(context_window=20_000, compact_clear_ratio=0.5,
-                 compact_threshold_ratio=0.75, compact_keep_recent=4)
+                 compact_threshold_ratio=0.75, compact_keep_recent=4,
+                 compact_clear_keep_tokens=0)            # tail-only: pin the clear mechanics
     ctx = ConversationContext(config=cfg)
     client = StubSummarizer()
     _big_tool_rounds(ctx, 6, 8_000)
@@ -227,10 +228,11 @@ async def test_l1_respects_absolute_max_tokens_cap_on_1m_window():
         compact_clear_max_tokens=80_000,
         compact_threshold_ratio=0.75,
         compact_keep_recent=2,
+        compact_clear_keep_tokens=0,
     )
     ctx = ConversationContext(config=cfg)
     client = StubSummarizer()
-    _big_tool_rounds(ctx, 5, 4_000, name="bash")
+    _big_tool_rounds(ctx, 5, 40_000, name="bash")         # ~10k tokens each: a worthwhile batch
     ctx.note_usage({"input_tokens": 95_000})
 
     assert await ctx.compact_if_needed(client) is True
@@ -335,17 +337,36 @@ async def test_l1_does_not_fire_every_round_once_over_the_line():
 
 
 @pytest.mark.asyncio
-async def test_l1_hysteresis_resets_after_l2_summary():
-    cfg = Config(context_window=20_000, compact_clear_ratio=0.5,
-                 compact_threshold_ratio=0.75, compact_keep_recent=4)
+async def test_l1_keeps_newest_tool_outputs_within_budget():
+    """A batch clear must not wipe what the model is working with: the newest tool
+    outputs up to `compact_clear_keep_tokens` survive, beyond the always-kept tail."""
+    cfg = Config(context_window=1_048_576, compact_clear_max_tokens=80_000, compact_keep_recent=2,
+                 compact_clear_keep_tokens=6_000)
     ctx = ConversationContext(config=cfg)
-    _big_tool_rounds(ctx, 6, 8_000)
+    ctx.add_user_message("seed " + "x" * 300_000)          # ~75k of non-tool context
+    _rounds = 12
+    for i in range(_rounds):                               # ~2.5k-token outputs
+        ctx.add_assistant_message([{"type": "tool_use", "id": f"t{i}", "name": "read_file", "input": {}}])
+        ctx.add_tool_results([{"type": "tool_result", "tool_use_id": f"t{i}", "content": f"out{i} " + "z" * 10_000}])
     assert await ctx.compact_if_needed(StubSummarizer()) is True
-    assert ctx._l1_growth == 0
-    ctx.add_user_message("more " + "x" * 400)
-    assert ctx._l1_growth > 0
-    await ctx.force_compact(StubSummarizer())
-    assert ctx._l1_growth is None
+    results = _results(ctx)
+    kept = [r for r in results if r.startswith("out")]
+    # tail (last round) + the next 2 newest fit the 6k budget; everything older is cleared
+    assert [r.split()[0] for r in kept] == ["out9", "out10", "out11"]
+    assert all(r.startswith("[cleared to save context") for r in results[:9])
+
+
+@pytest.mark.asyncio
+async def test_l1_skips_a_clear_that_would_free_too_little():
+    cfg = Config(context_window=1_048_576, compact_clear_max_tokens=80_000, compact_keep_recent=2,
+                 compact_clear_keep_tokens=0)
+    ctx = ConversationContext(config=cfg)
+    ctx.add_user_message("seed " + "x" * 360_000)          # over the line from non-tool bulk alone
+    for i in range(3):                                     # clearable: ~1.25k x 2 << 10k batch
+        ctx.add_assistant_message([{"type": "tool_use", "id": f"t{i}", "name": "bash", "input": {}}])
+        ctx.add_tool_results([{"type": "tool_result", "tool_use_id": f"t{i}", "content": "y" * 5_000}])
+    assert await ctx.compact_if_needed(StubSummarizer()) is False
+    assert ctx.cleared_results == 0
 
 
 @pytest.mark.asyncio
