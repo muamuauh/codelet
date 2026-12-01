@@ -438,6 +438,9 @@ async function bootBackendAndLoad() {
     });
     backendOrigin = info.origin;
     if (mainWindow && !mainWindow.isDestroyed()) {
+      // Clear HTTP disk cache on startup (preserves localStorage/cookies) so
+      // in-place desktop upgrades on the same localhost port never load stale UI.
+      await mainWindow.webContents.session.clearCache().catch(() => {});
       await mainWindow.loadURL(info.entryUrl);
     }
   } catch (err) {

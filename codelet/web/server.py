@@ -2664,6 +2664,16 @@ def create_app(
                 return JSONResponse({"detail": "desktop token required"}, status_code=403)
             return await call_next(request)
 
+    @app.middleware("http")
+    async def _no_cache_ui_assets(request: Request, call_next: Any) -> Any:
+        # Localhost serves UI assets in <1ms; disabling HTTP disk caching ensures
+        # Electron/browser upgrades on the same fixed port never render stale HTML/JS.
+        resp = await call_next(request)
+        path = request.url.path
+        if path == "/" or path.startswith("/static/"):
+            resp.headers["Cache-Control"] = "no-store"
+        return resp
+
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
