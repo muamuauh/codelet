@@ -1779,6 +1779,27 @@ details.st-sec-collapsible[open] > .st-sec-sum .st-sec-chev { transform: rotate(
   border-radius: 6px; background: var(--bg-soft); border: 1px solid var(--border);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
+.pl-notice {
+  font-size: 12px; padding: 7px 10px; margin-bottom: 8px; border-radius: 8px;
+  border: 1px solid var(--border); background: var(--bg-soft); color: var(--text);
+}
+.pl-notice.ok { border-color: color-mix(in srgb, var(--ok) 45%, transparent); color: var(--ok); background: color-mix(in srgb, var(--ok) 10%, transparent); }
+.pl-notice.warn { border-color: color-mix(in srgb, var(--warn) 45%, transparent); color: var(--warn); background: color-mix(in srgb, var(--warn) 10%, transparent); }
+.pl-notice.error { border-color: color-mix(in srgb, var(--err) 45%, transparent); color: var(--err); background: color-mix(in srgb, var(--err) 10%, transparent); }
+.pl-actions-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 10px;
+}
+.pl-act-btn {
+  padding: 4px 10px; border-radius: 7px; border: 1px solid var(--border);
+  background: var(--panel); color: var(--text); font-size: 12px; font-weight: 500;
+  cursor: pointer; transition: border-color .14s, background .14s, color .14s;
+}
+.pl-act-btn:hover:not(:disabled) { border-color: var(--accent); background: var(--panel-2); }
+.pl-act-btn.primary { background: var(--accent); border-color: transparent; color: #fff; }
+.pl-act-btn.primary:hover:not(:disabled) { opacity: .92; }
+.pl-act-btn.danger { color: var(--err); border-color: color-mix(in srgb, var(--err) 45%, transparent); }
+.pl-act-btn.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--err) 12%, transparent); }
+.pl-act-btn:disabled { opacity: .5; cursor: default; }
 .pl-sel-bar {
   display: flex; align-items: center; gap: 6px; margin-bottom: 10px;
 }

@@ -336,4 +336,19 @@ def test_question_expired_and_rest_answer_fallback() -> None:
         assert got_expired is True
 
 
+def test_app_context_refresh_panel_broadcasts(tmp_path: Path) -> None:
+    from codelet.plugins.app import AppContext
+
+    frames: list[dict[str, Any]] = []
+
+    class _FakeHost:
+        def broadcast(self, frame: dict[str, Any]) -> None:
+            frames.append(frame)
+
+    ctx = AppContext(_FakeHost(), "quant-ops", tmp_path, {})  # type: ignore[arg-type]
+    ctx.refresh_panel("quant-ops")
+    assert frames == [{"type": "panel_refresh", "id": "quant-ops"}]
+
+
+
 

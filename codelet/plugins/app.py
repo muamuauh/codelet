@@ -109,6 +109,12 @@ class AppContext:
         self._host.broadcast({"type": "notice", "level": level if level in ("info", "warn", "error", "dim") else "info",
                               "message": redact(f"[{self.plugin_name}] {message}")})
 
+    def refresh_panel(self, panel_id: str) -> None:
+        """Ask open UI tabs currently viewing `panel_id` to re-fetch it (keeping selected params)."""
+        pid = str(panel_id or "").strip()
+        if pid:
+            self._host.broadcast({"type": "panel_refresh", "id": pid})
+
     def background(self, fn: Callable[..., Any], interval: float | None = None, *,
                    delay: float = 0.0, name: str = "") -> BackgroundTask:
         label = f"{self.plugin_name}:{name or getattr(fn, '__name__', 'task')}"

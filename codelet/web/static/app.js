@@ -1048,6 +1048,13 @@ function render(ev) {
     case "plugin_note": return addPluginNote(ev);
     case "external_prompt": return onExternalPrompt(ev);
     case "panel_data": return renderPluginPanelData(ev);
+    case "panel_refresh": {
+      const pid = String(ev.id || "").trim();
+      if (pid && activeInspectorTab === "plugin:" + pid && $("app")?.classList.contains("insp-open")) {
+        requestPluginPanel(pid);
+      }
+      return;
+    }
     case "ui_action": return onUiAction(ev);
     case "export_markdown": return downloadMarkdown(ev.filename || "codelet.md", ev.content || "");
     case "btw_start": return onBtwStart(ev);
@@ -1452,15 +1459,18 @@ function switchInspectorTab(tab) {
 // ---------- Dynamic plugin UI panels ----------
 const pluginPanelParams = new Map();
 
-function requestPluginPanel(panelId, paramsPatch = null) {
+function requestPluginPanel(panelId, paramsPatch = null, { ephemeral = false } = {}) {
   if (!panelId) return;
   let cur = pluginPanelParams.get(panelId) || {};
+  let sendParams = cur;
   if (paramsPatch && typeof paramsPatch === "object") {
-    cur = { ...cur, ...paramsPatch };
-    pluginPanelParams.set(panelId, cur);
+    sendParams = { ...cur, ...paramsPatch };
+    if (!ephemeral) {
+      pluginPanelParams.set(panelId, sendParams);
+    }
   }
   const frame = { type: "render_panel", id: panelId };
-  if (Object.keys(cur).length) frame.params = cur;
+  if (Object.keys(sendParams).length) frame.params = sendParams;
   send(frame);
 }
 
@@ -1530,6 +1540,48 @@ function renderPluginPanelData(ev) {
 
   let renderedAny = false;
 
+  // Optional status/action feedback notice banner
+  if (ev.notice) {
+    const nObj = typeof ev.notice === "object" ? ev.notice : { text: String(ev.notice), level: "info" };
+    if (nObj.text) {
+      const lvl = ["ok", "warn", "error", "info"].includes(nObj.level) ? nObj.level : "info";
+      pane.appendChild(el("div", `pl-notice ${lvl}`, String(nObj.text)));
+      renderedAny = true;
+    }
+  }
+
+  // Optional interactive action buttons (e.g. Run Preflight / Pause / Resume)
+  if (Array.isArray(ev.actions) && ev.actions.length) {
+    const actBar = el("div", "pl-actions-bar");
+    ev.actions.forEach((act) => {
+      if (!act || typeof act !== "object" || !act.label) return;
+      const stCls = act.style === "primary" ? " primary" : act.style === "danger" ? " danger" : "";
+      const btn = el("button", "pl-act-btn" + stCls, String(act.label));
+      btn.type = "button";
+      if (act.title) btn.title = String(act.title);
+      if (act.disabled) btn.disabled = true;
+      btn.onclick = async () => {
+        if (act.disabled) return;
+        if (act.confirm) {
+          const ok = await askConfirm({
+            title: String(act.label),
+            message: String(act.confirm),
+            okText: currentLang === "en" ? "Confirm" : "确认",
+            danger: act.style === "danger",
+          });
+          if (!ok) return;
+        }
+        btn.disabled = true;
+        requestPluginPanel(pid, act.params || {}, { ephemeral: true });
+      };
+      actBar.appendChild(btn);
+    });
+    if (actBar.childNodes.length) {
+      pane.appendChild(actBar);
+      renderedAny = true;
+    }
+  }
+
   // Optional subtitle / archive path strip
   if (ev.subtitle || ev.path) {
     const sub = el("div", "pl-subtitle mono", String(ev.subtitle || ev.path));
@@ -1596,12 +1648,21 @@ function renderPluginPanelData(ev) {
     renderedAny = true;
   }
 
-  // Clickable index list (e.g. historical report dates)
+  // Clickable index list(s) (e.g. historical report dates, reviews, proposals)
+  const itemSpecs = [];
   const rawItems = ev.items;
-  const itemsObj = Array.isArray(rawItems)
-    ? { entries: rawItems, param: "selected", title: currentLang === "en" ? "Index" : "索引列表" }
-    : (rawItems && typeof rawItems === "object" && Array.isArray(rawItems.entries) ? rawItems : null);
-  if (itemsObj && itemsObj.entries.length) {
+  if (Array.isArray(rawItems)) {
+    itemSpecs.push({ entries: rawItems, param: "selected", title: currentLang === "en" ? "Index" : "索引列表" });
+  } else if (rawItems && typeof rawItems === "object" && Array.isArray(rawItems.entries)) {
+    itemSpecs.push(rawItems);
+  }
+  if (Array.isArray(ev.extra_items)) {
+    ev.extra_items.forEach((g) => {
+      if (g && typeof g === "object" && Array.isArray(g.entries) && g.entries.length) itemSpecs.push(g);
+    });
+  }
+  itemSpecs.forEach((itemsObj) => {
+    if (!itemsObj.entries.length) return;
     const paramName = String(itemsObj.param || "selected");
     const selectedVal = itemsObj.selected != null
       ? String(itemsObj.selected)
@@ -1616,7 +1677,7 @@ function renderPluginPanelData(ev) {
       if (typeof it === "object" && it.meta) {
         btn.appendChild(el("span", "pl-idx-meta", String(it.meta)));
       }
-      if (typeof it === "object" && it.badge) {
+      if (typeof it === "object" && (it.badge || it.badge_text)) {
         const bCls = it.badge === "ok" ? " good" : it.badge === "warn" ? " warn" : it.badge === "err" ? " err" : "";
         btn.appendChild(el("span", "pl-idx-badge" + bCls, String(it.badge_text || it.badge)));
       }
@@ -1643,7 +1704,7 @@ function renderPluginPanelData(ev) {
       pane.appendChild(card);
     }
     renderedAny = true;
-  }
+  });
 
   // Structured KPI / KV sections
   if (Array.isArray(ev.sections) && ev.sections.length) {
