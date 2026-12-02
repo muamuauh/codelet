@@ -996,6 +996,10 @@ function render(ev) {
     case "workspace": return onWorkspace(ev);
     case "cleared":
       transcript.innerHTML = ""; current = null; activeSession = null;
+      historyViewMode = "flat";
+      historySessionMeta = { isManaged: false, multiDay: false, totalMessages: 0 };
+      historyBucketCache.clear();
+      historyBucketsGen += 1;
       rememberLastSession(null);
       cockpitViewSession = "__live__";
       setBusy(false);
@@ -1418,10 +1422,24 @@ function switchInspectorTab(tab) {
   if (tab === "cockpit") send({ type: "get_cockpit" });
   else if (tab === "changes") loadGitChanges();
   else if (tab === "btw") setTimeout(() => $("btw-input")?.focus(), 40);
-  else if (tab && tab.startsWith("plugin:")) send({ type: "render_panel", id: tab.slice(7) });
+  else if (tab && tab.startsWith("plugin:")) requestPluginPanel(tab.slice(7));
 }
 
 // ---------- Dynamic plugin UI panels ----------
+const pluginPanelParams = new Map();
+
+function requestPluginPanel(panelId, paramsPatch = null) {
+  if (!panelId) return;
+  let cur = pluginPanelParams.get(panelId) || {};
+  if (paramsPatch && typeof paramsPatch === "object") {
+    cur = { ...cur, ...paramsPatch };
+    pluginPanelParams.set(panelId, cur);
+  }
+  const frame = { type: "render_panel", id: panelId };
+  if (Object.keys(cur).length) frame.params = cur;
+  send(frame);
+}
+
 function syncPluginPanels(panels) {
   const tabBar = document.querySelector(".insp-tabs");
   const insp = $("inspector");
@@ -1459,9 +1477,9 @@ function syncPluginPanels(panels) {
       pane.dataset.dynamic = "1";
       const bar = el("div", "changes-bar");
       bar.appendChild(el("span", "git-branch mono", `${p.plugin || "plugin"} · ${p.title || p.id}`));
-      const refBtn = el("button", "ck-mini-btn", "刷新");
+      const refBtn = el("button", "ck-mini-btn", currentLang === "en" ? "Refresh" : "刷新");
       refBtn.type = "button";
-      refBtn.onclick = () => send({ type: "render_panel", id: p.id });
+      refBtn.onclick = () => requestPluginPanel(p.id);
       bar.appendChild(refBtn);
       pane.appendChild(bar);
       pane.appendChild(el("div", "plugin-pane-body"));
@@ -1470,13 +1488,14 @@ function syncPluginPanels(panels) {
     if (activeInspectorTab === key) {
       btn.classList.add("active");
       pane.classList.add("active");
-      send({ type: "render_panel", id: p.id });
+      requestPluginPanel(p.id);
     }
   });
 }
 
 function renderPluginPanelData(ev) {
-  const key = "plugin:" + (ev.id || "");
+  const pid = ev.id || "";
+  const key = "plugin:" + pid;
   const pane = document.querySelector(`.insp-pane[data-pane="${CSS.escape(key)}"] .plugin-pane-body`);
   if (!pane) return;
   pane.innerHTML = "";
@@ -1484,7 +1503,126 @@ function renderPluginPanelData(ev) {
     pane.appendChild(el("div", "note error", ev.error));
     return;
   }
-  if (Array.isArray(ev.sections)) {
+
+  let renderedAny = false;
+
+  // Optional subtitle / archive path strip
+  if (ev.subtitle || ev.path) {
+    const sub = el("div", "pl-subtitle mono", String(ev.subtitle || ev.path));
+    sub.title = String(ev.path || ev.subtitle || "");
+    pane.appendChild(sub);
+    renderedAny = true;
+  }
+
+  // Interactive selector bar (dropdown + prev/next)
+  if (ev.selector && typeof ev.selector === "object" && Array.isArray(ev.selector.options)) {
+    const selSpec = ev.selector;
+    const paramName = String(selSpec.param || "selected");
+    const opts = selSpec.options.filter((o) => o != null);
+    const curVal = selSpec.selected != null ? String(selSpec.selected) : (opts[0] ? String(opts[0].value ?? opts[0]) : "");
+    if (curVal) {
+      const prev = pluginPanelParams.get(pid) || {};
+      pluginPanelParams.set(pid, { ...prev, [paramName]: curVal });
+    }
+    const bar = el("div", "pl-sel-bar");
+    if (selSpec.label) bar.appendChild(el("span", "pl-sel-lbl", String(selSpec.label)));
+    const sel = document.createElement("select");
+    sel.className = "pl-sel";
+    let activeIdx = -1;
+    opts.forEach((o, i) => {
+      const val = typeof o === "object" ? String(o.value ?? "") : String(o);
+      const lbl = typeof o === "object" ? String(o.label ?? val) : String(o);
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = lbl;
+      if (val === curVal) {
+        opt.selected = true;
+        activeIdx = i;
+      }
+      sel.appendChild(opt);
+    });
+    sel.addEventListener("change", () => requestPluginPanel(pid, { [paramName]: sel.value }));
+    bar.appendChild(sel);
+
+    const prevBtn = el("button", "ck-mini-btn pl-nav-btn", "‹");
+    prevBtn.type = "button";
+    prevBtn.title = currentLang === "en" ? "Previous item" : "上一项";
+    prevBtn.disabled = activeIdx <= 0;
+    prevBtn.onclick = () => {
+      if (activeIdx > 0) {
+        const target = opts[activeIdx - 1];
+        const v = typeof target === "object" ? String(target.value ?? "") : String(target);
+        requestPluginPanel(pid, { [paramName]: v });
+      }
+    };
+    const nextBtn = el("button", "ck-mini-btn pl-nav-btn", "›");
+    nextBtn.type = "button";
+    nextBtn.title = currentLang === "en" ? "Next item" : "下一项";
+    nextBtn.disabled = activeIdx < 0 || activeIdx >= opts.length - 1;
+    nextBtn.onclick = () => {
+      if (activeIdx >= 0 && activeIdx < opts.length - 1) {
+        const target = opts[activeIdx + 1];
+        const v = typeof target === "object" ? String(target.value ?? "") : String(target);
+        requestPluginPanel(pid, { [paramName]: v });
+      }
+    };
+    bar.appendChild(prevBtn);
+    bar.appendChild(nextBtn);
+    pane.appendChild(bar);
+    renderedAny = true;
+  }
+
+  // Clickable index list (e.g. historical report dates)
+  const rawItems = ev.items;
+  const itemsObj = Array.isArray(rawItems)
+    ? { entries: rawItems, param: "selected", title: currentLang === "en" ? "Index" : "索引列表" }
+    : (rawItems && typeof rawItems === "object" && Array.isArray(rawItems.entries) ? rawItems : null);
+  if (itemsObj && itemsObj.entries.length) {
+    const paramName = String(itemsObj.param || "selected");
+    const selectedVal = itemsObj.selected != null
+      ? String(itemsObj.selected)
+      : String((pluginPanelParams.get(pid) || {})[paramName] ?? "");
+    const listWrap = el("div", "pl-idx-list");
+    itemsObj.entries.forEach((it) => {
+      const val = typeof it === "object" ? String(it.value ?? "") : String(it);
+      const lbl = typeof it === "object" ? String(it.label ?? val) : String(it);
+      const btn = el("button", "pl-idx-item" + (val === selectedVal ? " active" : ""));
+      btn.type = "button";
+      btn.appendChild(el("span", "pl-idx-lbl", lbl));
+      if (typeof it === "object" && it.meta) {
+        btn.appendChild(el("span", "pl-idx-meta", String(it.meta)));
+      }
+      if (typeof it === "object" && it.badge) {
+        const bCls = it.badge === "ok" ? " good" : it.badge === "warn" ? " warn" : it.badge === "err" ? " err" : "";
+        btn.appendChild(el("span", "pl-idx-badge" + bCls, String(it.badge_text || it.badge)));
+      }
+      btn.onclick = () => requestPluginPanel(pid, { [paramName]: val });
+      listWrap.appendChild(btn);
+    });
+    const wantCollapsible = itemsObj.collapsible !== undefined
+      ? Boolean(itemsObj.collapsible)
+      : (itemsObj.entries.length > 6 && Boolean(ev.markdown));
+    if (wantCollapsible) {
+      const det = document.createElement("details");
+      det.className = "pl-idx-box";
+      det.open = itemsObj.collapsed === undefined ? !ev.markdown : !itemsObj.collapsed;
+      const sum = document.createElement("summary");
+      sum.className = "pl-idx-sum";
+      sum.textContent = String(itemsObj.title || (currentLang === "en" ? `History (${itemsObj.entries.length})` : `历史索引 (${itemsObj.entries.length})`));
+      det.appendChild(sum);
+      det.appendChild(listWrap);
+      pane.appendChild(det);
+    } else {
+      const card = el("div", "ck-card");
+      if (itemsObj.title) card.appendChild(el("div", "ck-toggle", String(itemsObj.title)));
+      card.appendChild(listWrap);
+      pane.appendChild(card);
+    }
+    renderedAny = true;
+  }
+
+  // Structured KPI / KV sections
+  if (Array.isArray(ev.sections) && ev.sections.length) {
     ev.sections.forEach((sec) => {
       const card = el("div", "ck-card");
       card.appendChild(el("div", "ck-toggle", sec.title || ""));
@@ -1492,22 +1630,46 @@ function renderPluginPanelData(ev) {
       (sec.items || []).forEach((it) => {
         const row = el("div", "kv");
         row.appendChild(el("span", "kv-k", it.label || ""));
-        const val = el("span", "kv-v" + (it.mono ? " mono" : "") + (it.badge === "ok" ? " good" : ""), it.value || "");
+        const bCls = it.badge === "ok" ? " good" : it.badge === "warn" ? " warn" : it.badge === "err" ? " err" : "";
+        const val = el("span", "kv-v" + (it.mono ? " mono" : "") + bCls, it.value || "");
         row.appendChild(val);
         body.appendChild(row);
       });
       card.appendChild(body);
       pane.appendChild(card);
     });
-    return;
+    renderedAny = true;
   }
-  if (ev.markdown) {
-    const box = el("div", "ck-card md");
+
+  // Markdown report body with Copy + Download .md actions
+  if (typeof ev.markdown === "string" && ev.markdown.length > 0) {
+    const wrap = el("div", "ck-card pl-md-card");
+    const tools = el("div", "pl-md-tools");
+    const copyBtn = el("button", "ck-mini-btn", currentLang === "en" ? "Copy" : "复制");
+    copyBtn.type = "button";
+    copyBtn.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(ev.markdown);
+        copyBtn.textContent = currentLang === "en" ? "Copied" : "已复制";
+        setTimeout(() => { copyBtn.textContent = currentLang === "en" ? "Copy" : "复制"; }, 1200);
+      } catch (_) {}
+    };
+    const dlBtn = el("button", "ck-mini-btn", currentLang === "en" ? "Download .md" : "下载 .md");
+    dlBtn.type = "button";
+    dlBtn.onclick = () => downloadMarkdown(ev.filename || `${pid || "report"}.md`, ev.markdown);
+    tools.appendChild(copyBtn);
+    tools.appendChild(dlBtn);
+    wrap.appendChild(tools);
+    const box = el("div", "pl-md-body md");
     box.innerHTML = renderMarkdown(ev.markdown);
-    pane.appendChild(box);
-    return;
+    wrap.appendChild(box);
+    pane.appendChild(wrap);
+    renderedAny = true;
   }
-  pane.appendChild(el("pre", "diff", JSON.stringify(ev, null, 2)));
+
+  if (!renderedAny) {
+    pane.appendChild(el("pre", "diff", JSON.stringify(ev, null, 2)));
+  }
 }
 $("toggle-inspector").addEventListener("click", () => {
   if ($("app").classList.contains("insp-open")) closeInspector();
@@ -2700,10 +2862,212 @@ function appendHistoryItem(m, { container = transcript } = {}) {
   return null;
 }
 
+let historyViewMode = "flat"; // "flat" | "day" | "week"
+let historySessionMeta = { isManaged: false, multiDay: false, totalMessages: 0 };
+const historyBucketCache = new Map();
+let historyBucketsGen = 0;
+
+function preferredHistoryMode(sid, { isManaged = false, multiDay = false } = {}) {
+  if (sid) {
+    try {
+      const saved = localStorage.getItem("codelet_hist_mode_" + sid);
+      if (saved === "flat" || saved === "day" || saved === "week") return saved;
+    } catch (_) {}
+  }
+  return (isManaged || multiDay) ? "day" : "flat";
+}
+
+function saveHistoryMode(sid, mode) {
+  if (!sid) return;
+  try { localStorage.setItem("codelet_hist_mode_" + sid, mode); } catch (_) {}
+}
+
+function formatBucketCounts(b) {
+  const parts = [];
+  if (b.msg_count > 0) {
+    parts.push(currentLang === "en" ? `${b.msg_count} msgs` : `${b.msg_count} 条对话`);
+  }
+  if (b.note_count > 0) {
+    parts.push(currentLang === "en" ? `${b.note_count} notes` : `${b.note_count} 条进度`);
+  }
+  if (!parts.length) {
+    parts.push(currentLang === "en" ? `${b.count} items` : `${b.count} 条`);
+  }
+  return parts.join(" · ");
+}
+
+function renderHistoryModeBar({ bucketCount = null } = {}) {
+  const existing = transcript.querySelector(".hist-mode-bar");
+  if (existing) existing.remove();
+  if (!activeSession || (historySessionMeta.totalMessages <= 0 && !historySessionMeta.isManaged)) return;
+
+  const bar = el("div", "hist-mode-bar");
+  const info = el("span", "hist-mode-info");
+  const total = historySessionMeta.totalMessages || 0;
+  if (historyViewMode === "day" && bucketCount != null) {
+    info.textContent = currentLang === "en"
+      ? `${bucketCount} days · ${total} items`
+      : `按天折叠 · ${bucketCount} 天 / ${total} 条`;
+  } else if (historyViewMode === "week" && bucketCount != null) {
+    info.textContent = currentLang === "en"
+      ? `${bucketCount} weeks · ${total} items`
+      : `按周折叠 · ${bucketCount} 周 / ${total} 条`;
+  } else {
+    info.textContent = currentLang === "en" ? `${total} items` : `共 ${total} 条记录`;
+  }
+  bar.appendChild(info);
+
+  const seg = el("div", "hist-mode-seg");
+  const modes = [
+    ["flat", currentLang === "en" ? "Flat" : "平铺"],
+    ["day", currentLang === "en" ? "By Day" : "按天"],
+    ["week", currentLang === "en" ? "By Week" : "按周"],
+  ];
+  modes.forEach(([m, label]) => {
+    const btn = el("button", "hist-mode-btn" + (historyViewMode === m ? " active" : ""), label);
+    btn.type = "button";
+    btn.onclick = () => setHistoryViewMode(m);
+    seg.appendChild(btn);
+  });
+  bar.appendChild(seg);
+  transcript.prepend(bar);
+}
+
+async function setHistoryViewMode(mode) {
+  if (!activeSession || !["flat", "day", "week"].includes(mode)) return;
+  if (historyViewMode === mode) return;
+  historyViewMode = mode;
+  saveHistoryMode(activeSession, mode);
+  const sid = activeSession;
+  if (mode === "flat") {
+    const gen = ++historyBucketsGen;
+    const data = await safe(`/api/sessions/${encodeURIComponent(sid)}/messages?limit=25`);
+    if (!data || activeSession !== sid || gen !== historyBucketsGen) return;
+    transcript.innerHTML = "";
+    current = null;
+    historyLoadedStart = Number(data.loaded_start || 0);
+    historyHasOlder = Boolean(data.has_older && historyLoadedStart > 0);
+    historyLoadingOlder = false;
+    historySessionMeta.totalMessages = Number(data.total_messages || (data.messages || []).length);
+    (data.messages || []).forEach((m) => appendHistoryItem(m));
+    renderLoadOlderBar();
+    renderHistoryModeBar();
+    toggleEmpty();
+    scroll(true);
+    return;
+  }
+  await loadBucketedHistory(sid, mode);
+}
+
+async function loadBucketedHistory(sid, gran, { tailMessages = null, tailStart = 0, isLiveBusy = false, liveEvents = null } = {}) {
+  const gen = ++historyBucketsGen;
+  const data = await safe(`/api/sessions/${encodeURIComponent(sid)}/buckets?granularity=${encodeURIComponent(gran)}`);
+  if (!data || activeSession !== sid || gen !== historyBucketsGen) return;
+
+  const buckets = Array.isArray(data.buckets) ? data.buckets : [];
+  historySessionMeta.totalMessages = Number(data.total_messages || 0);
+  historySessionMeta.isManaged = Boolean(data.is_managed || historySessionMeta.isManaged);
+  transcript.innerHTML = "";
+  current = null;
+  historyLoadedStart = 0;
+  historyHasOlder = false;
+  historyLoadingOlder = false;
+
+  let lastPlanCandidate = null;
+  const hydrateTasks = [];
+
+  buckets.forEach((b, idx) => {
+    const isLatest = idx === buckets.length - 1;
+    const det = document.createElement("details");
+    det.className = "hist-bucket" + (isLatest ? " latest" : "");
+    det.open = isLatest;
+
+    const sum = document.createElement("summary");
+    sum.className = "hist-bucket-sum";
+    sum.innerHTML = `<svg class="ic hist-bucket-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>`;
+    const labelText = b.key === "undated"
+      ? (currentLang === "en" ? "Earlier" : "更早记录")
+      : String(b.label || b.key || "");
+    sum.appendChild(el("span", "hist-bucket-lbl mono", labelText));
+    sum.appendChild(el("span", "hist-bucket-cnt", formatBucketCounts(b)));
+    if (b.preview) sum.appendChild(el("span", "hist-bucket-prev", b.preview));
+    det.appendChild(sum);
+
+    const body = el("div", "hist-bucket-body");
+    det.appendChild(body);
+    transcript.appendChild(det);
+
+    const cacheKey = `${sid}:${gran}:${b.start_idx}-${b.end_idx}`;
+    let loaded = false;
+    let loading = false;
+
+    const renderList = (items) => {
+      body.innerHTML = "";
+      const frag = document.createDocumentFragment();
+      items.forEach((m) => {
+        const cand = appendHistoryItem(m, { container: frag });
+        if (isLatest && cand) lastPlanCandidate = cand;
+      });
+      body.appendChild(frag);
+      loaded = true;
+    };
+
+    const hydrate = async () => {
+      if (loaded || loading) return;
+      if (Array.isArray(tailMessages) && tailStart <= b.start_idx && b.end_idx <= tailStart + tailMessages.length) {
+        const slice = tailMessages.slice(b.start_idx - tailStart, b.end_idx - tailStart);
+        historyBucketCache.set(cacheKey, slice);
+        renderList(slice);
+        return;
+      }
+      if (historyBucketCache.has(cacheKey)) {
+        renderList(historyBucketCache.get(cacheKey));
+        return;
+      }
+      loading = true;
+      body.innerHTML = "";
+      body.appendChild(el("div", "hist-bucket-loading", currentLang === "en" ? "Loading…" : "正在按需加载…"));
+      try {
+        const res = await safe(`/api/sessions/${encodeURIComponent(sid)}/messages?start=${b.start_idx}&end=${b.end_idx}`);
+        if (!res || activeSession !== sid || gen !== historyBucketsGen) return;
+        const items = Array.isArray(res.messages) ? res.messages : [];
+        historyBucketCache.set(cacheKey, items);
+        renderList(items);
+      } finally {
+        loading = false;
+      }
+    };
+
+    det.addEventListener("toggle", () => {
+      if (det.open && !loaded) hydrate();
+    });
+    if (isLatest) {
+      hydrateTasks.push(hydrate());
+    }
+  });
+
+  renderHistoryModeBar({ bucketCount: buckets.length });
+  if (hydrateTasks.length) await Promise.all(hydrateTasks);
+  if (activeSession !== sid || gen !== historyBucketsGen) return;
+
+  if (isLiveBusy && Array.isArray(liveEvents) && liveEvents.length) {
+    liveEvents.forEach((liveEv) => {
+      if (liveEv && liveEv.type && liveEv.type !== "resumed" && liveEv.type !== "cleared") {
+        render(liveEv);
+      }
+    });
+    if (current) flushAssistantMarkdown(current);
+  } else if (!isLiveBusy && activeMode === "plan" && lastPlanCandidate && typeof attachPlanReview === "function") {
+    attachPlanReview(lastPlanCandidate);
+  }
+  toggleEmpty();
+  scroll(true);
+}
+
 function renderLoadOlderBar() {
   const existing = transcript.querySelector(".load-older-bar");
   if (existing) existing.remove();
-  if (!historyHasOlder || historyLoadedStart <= 0 || !activeSession) return;
+  if (historyViewMode !== "flat" || !historyHasOlder || historyLoadedStart <= 0 || !activeSession) return;
   const bar = el("div", "load-older-bar");
   const btn = el("button", "load-older-btn",
     currentLang === "en"
@@ -2728,6 +3092,7 @@ function renderLoadOlderBar() {
       historyHasOlder = Boolean(data.has_older && historyLoadedStart > 0);
       bar.after(frag);
       renderLoadOlderBar();
+      renderHistoryModeBar();
       if (scrollEl) {
         const delta = scrollEl.scrollHeight - prevHeight;
         if (delta > 0) scrollEl.scrollTop += delta;
@@ -2737,14 +3102,22 @@ function renderLoadOlderBar() {
     }
   };
   bar.appendChild(btn);
-  transcript.prepend(bar);
+  const modeBar = transcript.querySelector(".hist-mode-bar");
+  if (modeBar) modeBar.after(bar);
+  else transcript.prepend(bar);
 }
 
 function onResumed(ev) {
   transcript.innerHTML = ""; current = null;
+  historyBucketsGen += 1;
+  historyBucketCache.clear();
   historyLoadedStart = Number(ev.loaded_start || 0);
   historyHasOlder = Boolean(ev.has_older && historyLoadedStart > 0);
   historyLoadingOlder = false;
+  const isManaged = Boolean(ev.is_managed || ev.managed);
+  const multiDay = Boolean(ev.multi_day);
+  const totalMsgs = Number(ev.total_messages ?? (ev.messages || []).length);
+  historySessionMeta = { isManaged, multiDay, totalMessages: totalMsgs };
   if (typeof resetPlanReviewState === "function") resetPlanReviewState();
   if (ev.id) {
     activeSession = ev.id;
@@ -2752,15 +3125,31 @@ function onResumed(ev) {
   }
   if (Array.isArray(ev.running_sessions)) syncRunningSessions(ev.running_sessions);
   cockpitViewSession = "__live__";
+
+  const isLiveBusy = Boolean(ev.busy);
+  historyViewMode = preferredHistoryMode(activeSession, { isManaged, multiDay });
+  setBusy(isLiveBusy);
+  if (typeof renderPlanPane === "function") renderPlanPane(ev.plan || null);
+  highlight(); renderCockpitToolbar();
+
+  if (historyViewMode !== "flat" && activeSession && totalMsgs > 0) {
+    loadBucketedHistory(activeSession, historyViewMode, {
+      tailMessages: ev.messages || [],
+      tailStart: historyLoadedStart,
+      isLiveBusy,
+      liveEvents: ev.live_events || [],
+    });
+    return;
+  }
+
   let lastPlanCandidate = null;
   (ev.messages || []).forEach((m) => {
     const cand = appendHistoryItem(m);
     if (cand) lastPlanCandidate = cand;
   });
   renderLoadOlderBar();
-  const isLiveBusy = Boolean(ev.busy);
+  renderHistoryModeBar();
   current = null;
-  setBusy(isLiveBusy);
   if (isLiveBusy && Array.isArray(ev.live_events) && ev.live_events.length) {
     // Reconstruct the in-flight assistant turn so live streaming continues seamlessly.
     ev.live_events.forEach((liveEv) => {
@@ -2772,8 +3161,7 @@ function onResumed(ev) {
   } else if (!isLiveBusy && activeMode === "plan" && lastPlanCandidate && typeof attachPlanReview === "function") {
     attachPlanReview(lastPlanCandidate);
   }
-  if (typeof renderPlanPane === "function") renderPlanPane(ev.plan || null);
-  toggleEmpty(); highlight(); renderCockpitToolbar(); scroll(true);
+  toggleEmpty(); scroll(true);
 }
 
 // ---------- confirm & diff modals ----------

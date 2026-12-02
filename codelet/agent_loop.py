@@ -749,13 +749,32 @@ class AgentLoop:
             for p in self._applied_plugins.panels.values()
         ]
 
-    def render_panel(self, panel_id: str) -> dict[str, Any] | None:
-        """Invoke a plugin panel's `render()` callback and return its payload."""
+    def render_panel(self, panel_id: str, params: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """Invoke a plugin panel's `render()` callback and return its payload.
+
+        Supports both legacy zero-arg `render()` callbacks and interactive
+        `render(params: dict)` callbacks transparently.
+        """
         panel = self._applied_plugins.panels.get(panel_id)
         if panel is None:
             return None
         try:
-            data = panel.render()
+            call_params = dict(params) if isinstance(params, dict) else {}
+            accepts_params = False
+            try:
+                sig = inspect.signature(panel.render)
+                for p in sig.parameters.values():
+                    if p.kind in (
+                        inspect.Parameter.POSITIONAL_ONLY,
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        inspect.Parameter.VAR_POSITIONAL,
+                        inspect.Parameter.VAR_KEYWORD,
+                    ):
+                        accepts_params = True
+                        break
+            except (TypeError, ValueError):
+                accepts_params = False
+            data = panel.render(call_params) if accepts_params else panel.render()
             if not isinstance(data, dict):
                 data = {"markdown": str(data)}
             return {

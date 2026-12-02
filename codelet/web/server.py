@@ -949,8 +949,10 @@ class Connection:
             await self._send_cockpit(force_balance=False)
         elif kind == "render_panel":
             pid = str(frame.get("id", "")).strip()
+            raw_params = frame.get("params")
+            params = dict(raw_params) if isinstance(raw_params, dict) else None
             if pid:
-                payload = self.agent.render_panel(pid)
+                payload = self.agent.render_panel(pid, params=params)
                 if payload is not None:
                     self.send({"type": "panel_data", **payload})
         elif kind == "refresh_balance":
@@ -1363,11 +1365,14 @@ class Connection:
         self.busy = False
         self._title_finalized = True
         _save_last_session_id(ms.id)
-        page = _paginate_messages(self._history_transcript(notes=ms.notes))
+        all_ui = self._history_transcript(notes=ms.notes)
+        page = _paginate_messages(all_ui)
         self.send({
             "type": "resumed",
             "id": ms.id,
             **page,
+            "multi_day": _transcript_is_multi_day(all_ui),
+            "is_managed": True,
             "busy": ms.busy,
             "live_events": ms.live_events(),
             "running_sessions": self._running_session_ids(),
@@ -1920,6 +1925,8 @@ class Connection:
                 "type": "resumed",
                 "id": session_id,
                 **page,
+                "multi_day": _transcript_is_multi_day(base_msgs),
+                "is_managed": False,
                 "busy": self.busy,
                 "live_events": live_events,
                 "running_sessions": self._running_session_ids(),
@@ -1973,11 +1980,14 @@ class Connection:
         )
         self._title_finalized = True
         _save_last_session_id(session_id)
-        page = _paginate_messages(self._history_transcript(notes=snapshot.get("plugin_notes")))
+        all_ui = self._history_transcript(notes=snapshot.get("plugin_notes"))
+        page = _paginate_messages(all_ui)
         self.send({
             "type": "resumed",
             "id": session_id,
             **page,
+            "multi_day": _transcript_is_multi_day(all_ui),
+            "is_managed": bool(snapshot.get("owner")),
             "busy": False,
             "live_events": [],
             "running_sessions": self._running_session_ids(),
@@ -1986,6 +1996,7 @@ class Connection:
         self.send({"type": "todos", "todos": self.agent.todos_state()})
         self.send({"type": "telemetry", **self.agent.telemetry.snapshot()})
         self.send({"type": "cockpit", **self._cockpit_snapshot()})
+        self._send_panels()
 
     def reload_settings(self, new_settings: dict[str, Any], *, force_model: str | None = None) -> None:
         """Hot-apply updated profile/API settings without losing current conversation."""
@@ -2352,19 +2363,131 @@ _SUMMARY_TAG_RE = re.compile(r"</?conversation_summary>")
 
 
 def _merge_notes(entries: list[dict[str, Any]], notes: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
-    """Interleave display-only plugin notes into a transcript by timestamp."""
+    """Interleave display-only plugin notes into a transcript by timestamp in O(N + M)."""
     if not notes:
         return entries
-    rows = [{"role": "plugin_note", "text": str(n.get("text") or ""), "level": n.get("level") or "info",
-             "source": n.get("source") or "", "tools": [], "steps": [], "ts": float(n.get("ts") or 0)}
-            for n in notes if isinstance(n, dict)]
-    merged = list(entries)
+    rows = [
+        {
+            "role": "plugin_note",
+            "text": str(n.get("text") or ""),
+            "level": n.get("level") or "info",
+            "source": n.get("source") or "",
+            "tools": [],
+            "steps": [],
+            "ts": float(n.get("ts") or 0),
+        }
+        for n in notes
+        if isinstance(n, dict)
+    ]
+    if not rows:
+        return entries
+    rows.sort(key=lambda r: r["ts"])
+    if not entries:
+        return rows
+    merged: list[dict[str, Any]] = []
+    i = 0
+    n_entries = len(entries)
     for row in rows:
-        idx = len(merged)
-        while idx > 0 and float(merged[idx - 1].get("ts") or 0) > row["ts"]:
-            idx -= 1
-        merged.insert(idx, row)
+        rts = row["ts"]
+        while i < n_entries and float(entries[i].get("ts") or 0) <= rts:
+            merged.append(entries[i])
+            i += 1
+        merged.append(row)
+    if i < n_entries:
+        merged.extend(entries[i:])
     return merged
+
+
+def _transcript_is_multi_day(messages: list[dict[str, Any]]) -> bool:
+    """Return True if the transcript spans 2+ distinct local calendar days."""
+    seen: set[tuple[int, int, int]] = set()
+    for m in messages:
+        ts = float(m.get("ts") or 0)
+        if ts <= 0:
+            continue
+        dt = datetime.fromtimestamp(ts)
+        seen.add((dt.year, dt.month, dt.day))
+        if len(seen) >= 2:
+            return True
+    return False
+
+
+def _bucket_preview(text: str, limit: int = 72) -> str:
+    line = " ".join(str(text or "").strip().split())
+    if not line:
+        return ""
+    return line if len(line) <= limit else line[: limit - 1] + "…"
+
+
+def _group_transcript_buckets(
+    messages: list[dict[str, Any]],
+    granularity: str = "day",
+) -> list[dict[str, Any]]:
+    """Group a chronological UI transcript into contiguous day or ISO-week buckets.
+
+    Each bucket holds only lightweight metadata (`start_idx`, `end_idx`, counts,
+    preview) so the UI can render hundreds of days collapsed and lazy-load any
+    bucket on demand via `GET /api/sessions/{id}/messages?start=S&end=E`.
+    """
+    from datetime import timedelta
+
+    gran = "week" if str(granularity or "").lower() == "week" else "day"
+    buckets: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+
+    for idx, m in enumerate(messages):
+        ts = float(m.get("ts") or 0)
+        if ts > 0:
+            dt = datetime.fromtimestamp(ts)
+            if gran == "week":
+                iso_y, iso_w, iso_wd = dt.isocalendar()
+                mon = dt.date() - timedelta(days=iso_wd - 1)
+                sun = mon + timedelta(days=6)
+                key = f"{iso_y}-W{iso_w:02d}"
+                label = f"{mon.strftime('%Y-%m-%d')} ~ {sun.strftime('%m-%d')} (W{iso_w:02d})"
+            else:
+                key = dt.strftime("%Y-%m-%d")
+                label = key
+        elif cur is not None:
+            # Undated item between timestamped turns stays in the active bucket.
+            key = cur["key"]
+            label = cur["label"]
+        else:
+            key = "undated"
+            label = "undated"
+
+        if cur is None or cur["key"] != key:
+            cur = {
+                "key": key,
+                "label": label,
+                "start_idx": idx,
+                "end_idx": idx + 1,
+                "count": 0,
+                "msg_count": 0,
+                "note_count": 0,
+                "first_ts": ts,
+                "last_ts": ts,
+                "preview": "",
+            }
+            buckets.append(cur)
+
+        cur["end_idx"] = idx + 1
+        cur["count"] += 1
+        role = m.get("role")
+        if role == "plugin_note":
+            cur["note_count"] += 1
+        elif role in ("user", "assistant"):
+            cur["msg_count"] += 1
+        if ts > 0:
+            if not cur["first_ts"]:
+                cur["first_ts"] = ts
+            cur["last_ts"] = ts
+        if not cur["preview"]:
+            if role in ("user", "plugin_note", "assistant"):
+                prev = _bucket_preview(m.get("text") or "")
+                if prev:
+                    cur["preview"] = prev
+    return buckets
 
 
 def _strip_internal_notes(text: str) -> str:
@@ -3559,13 +3682,8 @@ def create_app(
             "last_session_explicit": last_explicit,
         }
 
-    @app.get("/api/sessions/{session_id}/messages")
-    def api_session_messages(
-        session_id: str,
-        before: int | None = None,
-        limit: int = RESUME_PAGE_SIZE,
-    ) -> Any:
-        # Check live managed / connected sessions first, then disk snapshot.
+    def _resolve_session_transcript(session_id: str) -> tuple[list[dict[str, Any]] | None, bool, tuple[int, str] | None]:
+        """Return `(all_ui_messages, is_managed, error_tuple)` for a live or on-disk session."""
         ms = managed.get(session_id)
         if ms is not None:
             msgs, ts = ms.agent.context.display_history()
@@ -3576,12 +3694,11 @@ def create_app(
                 message_costs=costs,
                 tool_timestamps=getattr(ms.agent.context, "tool_timestamps", None),
             ), ms.notes)
-            return _paginate_messages(all_ui, before=before, limit=limit)
+            return all_ui, True, None
 
         for conn in list(connections):
             if conn.store is not None and conn.store.id == session_id and conn.agent is not None:
-                all_ui = conn._history_transcript()
-                return _paginate_messages(all_ui, before=before, limit=limit)
+                return conn._history_transcript(), False, None
             bg = conn._bg_sessions.get(session_id)
             if bg is not None:
                 msgs, ts = bg.agent.context.display_history()
@@ -3592,14 +3709,14 @@ def create_app(
                     message_costs=costs,
                     tool_timestamps=getattr(bg.agent.context, "tool_timestamps", None),
                 )
-                return _paginate_messages(all_ui, before=before, limit=limit)
+                return all_ui, False, None
 
         try:
             snap = load_session(session_id)
         except FileNotFoundError:
-            return JSONResponse({"detail": f"no session: {session_id}"}, status_code=404)
+            return None, False, (404, f"no session: {session_id}")
         except Exception as exc:
-            return JSONResponse({"detail": str(exc)}, status_code=500)
+            return None, False, (500, str(exc))
 
         live_msgs = list(snap.get("messages") or [])
         arch_msgs = list(snap.get("archived_messages") or [])
@@ -3620,7 +3737,50 @@ def create_app(
             message_costs=full_costs,
             tool_timestamps=snap.get("tool_timestamps"),
         ), snap.get("plugin_notes"))
+        return all_ui, bool(snap.get("owner")), None
+
+    @app.get("/api/sessions/{session_id}/messages")
+    def api_session_messages(
+        session_id: str,
+        before: int | None = None,
+        limit: int = RESUME_PAGE_SIZE,
+        start: int | None = None,
+        end: int | None = None,
+    ) -> Any:
+        all_ui, _is_managed, err = _resolve_session_transcript(session_id)
+        if err is not None:
+            return JSONResponse({"detail": err[1]}, status_code=err[0])
+        assert all_ui is not None
+        if start is not None and end is not None:
+            total = len(all_ui)
+            s = max(0, min(total, int(start)))
+            e = max(s, min(total, int(end)))
+            return {
+                "messages": all_ui[s:e],
+                "total_messages": total,
+                "loaded_start": s,
+                "loaded_end": e,
+                "has_older": s > 0,
+            }
         return _paginate_messages(all_ui, before=before, limit=limit)
+
+    @app.get("/api/sessions/{session_id}/buckets")
+    def api_session_buckets(
+        session_id: str,
+        granularity: str = "day",
+    ) -> Any:
+        all_ui, is_managed, err = _resolve_session_transcript(session_id)
+        if err is not None:
+            return JSONResponse({"detail": err[1]}, status_code=err[0])
+        assert all_ui is not None
+        gran = "week" if str(granularity or "").lower() == "week" else "day"
+        return {
+            "session_id": session_id,
+            "granularity": gran,
+            "total_messages": len(all_ui),
+            "is_managed": is_managed,
+            "buckets": _group_transcript_buckets(all_ui, gran),
+        }
 
     @app.get("/api/tools")
     def api_tools() -> list[dict[str, str]]:
@@ -3798,9 +3958,10 @@ def create_app(
         return []
 
     @app.get("/api/panels/{panel_id}")
-    def api_panel_data(panel_id: str) -> dict[str, Any]:
+    def api_panel_data(panel_id: str, request: Request) -> dict[str, Any]:
+        params = dict(request.query_params) if request.query_params else None
         for conn in list(connections):
-            res = conn.agent.render_panel(panel_id)
+            res = conn.agent.render_panel(panel_id, params=params)
             if res is not None:
                 return res
         return {"id": panel_id, "error": "panel not found"}

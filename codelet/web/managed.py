@@ -28,9 +28,16 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .. import workspace as _ws
-from ..persistence.session import SessionStore, _replace_with_retry, load_session, restore_into
-
-MAX_NOTES = 500
+from ..persistence.session import (
+    SessionStore,
+    _replace_with_retry,
+    append_note,
+    load_notes,
+    load_session,
+    notes_path,
+    restore_into,
+    write_notes,
+)
 
 
 def _registry_path() -> Path:
@@ -124,7 +131,11 @@ class ManagedSession:
         # The agent is built after the session (its callbacks point here); the manager
         # fills in `agent` and `sink` right after construction.
         self.sink: FanoutSink = agent._sink if agent is not None else None  # type: ignore[assignment]
-        self.notes: list[dict[str, Any]] = list(store.extra.get("plugin_notes") or [])
+        legacy_inline = list(store.extra.get("plugin_notes") or [])
+        self.notes: list[dict[str, Any]] = load_notes(store.id, store.base_dir, legacy_inline=legacy_inline)
+        if self.notes and not notes_path(store.id, store.base_dir).is_file():
+            with contextlib.suppress(Exception):
+                write_notes(store.id, self.notes, store.base_dir)
         self.busy = False
         self.unread = False
         self._queue: "asyncio.Queue[tuple[str, str, list[dict[str, Any]]]]" = asyncio.Queue()
@@ -169,11 +180,13 @@ class ManagedSession:
     def _note(self, text: str, level: str, source: str) -> None:
         entry = {"ts": time.time(), "text": str(text), "level": level, "source": source}
         self.notes.append(entry)
-        del self.notes[:-MAX_NOTES]
+        try:
+            append_note(self.id, entry, self.store.base_dir)
+        except Exception as exc:                      # never kill the runner, but don't hide it
+            print(f"[session] could not append note for {self.id}: {exc}", file=sys.stderr)
         self.sink.emit({"type": "plugin_note", **entry}, record=False)
         if not self.sink.subscribers:
             self.unread = True
-        self._persist()
         self.manager.changed()
 
     def submit(self, text: str, *, source: str, attachments: list[dict[str, Any]] | None = None) -> None:
@@ -272,7 +285,13 @@ class ManagedSession:
     # ---- persistence / display ---------------------------------------------------
     def _persist(self) -> None:
         self.store.extra["owner"] = self.owner
-        self.store.extra["plugin_notes"] = self.notes
+        self.store.extra["plugin_notes_count"] = len(self.notes)
+        # Keep only a tiny recent tail inline in `{id}.json` for backwards-compatible
+        # direct readers; the complete unlimited log lives in `{id}.notes.jsonl`.
+        self.store.extra["plugin_notes"] = self.notes[-20:]
+        if self.notes and not notes_path(self.id, self.store.base_dir).is_file():
+            with contextlib.suppress(Exception):
+                write_notes(self.id, self.notes, self.store.base_dir)
         try:
             self.store.record(self.agent)
         except Exception as exc:                      # never kill the runner, but don't hide it

@@ -1,0 +1,239 @@
+"""Tests for unlimited plugin_notes JSONL sidecar, day/week history bucketing,
+range message loading, and interactive parameterized plugin panels."""
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from fastapi.testclient import TestClient
+
+from codelet.agent_loop import AgentLoop
+from codelet.config import Config, PermissionMode
+from codelet.llm.base import LLMClient, LLMResponse
+from codelet.persistence.session import (
+    SessionStore,
+    append_note,
+    delete_session,
+    load_notes,
+    load_session,
+    notes_path,
+)
+from codelet.plugins.base import Plugin, PluginContext
+from codelet.web.server import (
+    _group_transcript_buckets,
+    _merge_notes,
+    _transcript_is_multi_day,
+    create_app,
+)
+
+
+class _DummyClient(LLMClient):
+    provider_name = "abstract"
+
+    def chat(self, messages, tools, system, **kwargs) -> LLMResponse:  # type: ignore[override]
+        return LLMResponse(content_blocks=[{"type": "text", "text": "ok"}], stop_reason="end_turn")
+
+
+# ---------------------------------------------------------------------------
+# 1. Unlimited plugin_notes JSONL sidecar
+# ---------------------------------------------------------------------------
+
+def test_notes_sidecar_unlimited_and_delete(tmp_path: Path) -> None:
+    sid = "sess-notes-650"
+    cfg = Config(model="dummy", permission_mode=PermissionMode.AUTO)
+    agent = AgentLoop(config=cfg, client=_DummyClient(), workspace=tmp_path)
+    store = SessionStore(session_id=sid, base_dir=tmp_path)
+    store.extra["owner"] = "quant-ops"
+    store.record(agent)
+
+    # Append 650 notes (well past the old 500 hard cap)
+    for i in range(650):
+        append_note(sid, {"ts": 1700000000.0 + i, "text": f"step {i}", "level": "info", "source": "quant-ops"}, base_dir=tmp_path)
+
+    nfile = notes_path(sid, tmp_path)
+    assert nfile.is_file()
+
+    loaded = load_notes(sid, tmp_path)
+    assert len(loaded) == 650
+    assert loaded[0]["text"] == "step 0"
+    assert loaded[-1]["text"] == "step 649"
+
+    # load_session hydrates plugin_notes from sidecar without bloating {id}.json
+    raw_json = json.loads((tmp_path / f"{sid}.json").read_text(encoding="utf-8"))
+    assert "plugin_notes" not in raw_json
+    snap = load_session(sid, base_dir=tmp_path)
+    assert len(snap["plugin_notes"]) == 650
+
+    # delete_session cleans up {id}.notes.jsonl too
+    delete_session(sid, base_dir=tmp_path)
+    assert not (tmp_path / f"{sid}.json").exists()
+    assert not nfile.exists()
+
+
+def test_notes_sidecar_legacy_inline_fallback(tmp_path: Path) -> None:
+    sid = "sess-legacy-notes"
+    legacy = [{"ts": 1700000001.0, "text": "old note", "level": "info", "source": "ops"}]
+    assert load_notes(sid, tmp_path, legacy_inline=legacy) == legacy
+
+
+def test_merge_notes_linear_preserves_chronological_order() -> None:
+    entries = [
+        {"role": "user", "text": "u0", "ts": 0.0, "tools": [], "steps": []},
+        {"role": "user", "text": "u1", "ts": 100.0, "tools": [], "steps": []},
+        {"role": "assistant", "text": "a1", "ts": 200.0, "tools": [], "steps": []},
+        {"role": "user", "text": "u2", "ts": 500.0, "tools": [], "steps": []},
+    ]
+    notes = [
+        {"ts": 150.0, "text": "n1", "level": "info", "source": "ops"},
+        {"ts": 250.0, "text": "n2", "level": "warn", "source": "ops"},
+        {"ts": 600.0, "text": "n3", "level": "info", "source": "ops"},
+    ]
+    merged = _merge_notes(entries, notes)
+    assert [m["text"] for m in merged] == ["u0", "u1", "n1", "a1", "n2", "u2", "n3"]
+
+
+# ---------------------------------------------------------------------------
+# 2. Day / Week bucketing & range API
+# ---------------------------------------------------------------------------
+
+def test_group_transcript_buckets_day_and_week() -> None:
+    ts_d1 = datetime(2026, 11, 23, 10, 0).timestamp()  # Monday W48
+    ts_d2 = datetime(2026, 11, 24, 15, 0).timestamp()  # Tuesday W48
+    ts_d3 = datetime(2026, 12, 2, 9, 30).timestamp()   # Wednesday W49
+
+    msgs = [
+        {"role": "user", "text": "legacy no-ts", "ts": 0.0},
+        {"role": "user", "text": "day1 hello", "ts": ts_d1},
+        {"role": "plugin_note", "text": "day1 progress", "ts": ts_d1 + 60},
+        {"role": "assistant", "text": "day2 reply", "ts": ts_d2},
+        {"role": "plugin_note", "text": "week2 note", "ts": ts_d3},
+    ]
+    assert _transcript_is_multi_day(msgs) is True
+    assert _transcript_is_multi_day(msgs[:3]) is False
+
+    day_buckets = _group_transcript_buckets(msgs, "day")
+    assert [b["key"] for b in day_buckets] == ["undated", "2026-11-23", "2026-11-24", "2026-12-02"]
+    assert day_buckets[1]["start_idx"] == 1 and day_buckets[1]["end_idx"] == 3
+    assert day_buckets[1]["msg_count"] == 1 and day_buckets[1]["note_count"] == 1
+    assert day_buckets[1]["preview"] == "day1 hello"
+
+    week_buckets = _group_transcript_buckets(msgs, "week")
+    assert [b["key"] for b in week_buckets] == ["undated", "2026-W48", "2026-W49"]
+    assert week_buckets[1]["start_idx"] == 1 and week_buckets[1]["end_idx"] == 4
+    assert week_buckets[1]["count"] == 3
+
+
+def test_buckets_and_range_rest_endpoints(tmp_path: Path, monkeypatch) -> None:
+    import codelet.persistence.session as sess_mod
+
+    monkeypatch.setattr(sess_mod, "SESSION_DIR", tmp_path)
+    sid = "sess-buckets-rest"
+    ts_d1 = datetime(2026, 11, 20, 10, 0).timestamp()
+    ts_d2 = datetime(2026, 11, 21, 10, 0).timestamp()
+
+    snap = {
+        "id": sid,
+        "created_at": "2026-11-20T02:00:00",
+        "updated_at": "2026-11-21T02:00:00",
+        "model": "dummy",
+        "provider": "openai",
+        "summary": "multi-day ops",
+        "workspace": str(tmp_path),
+        "owner": "quant-ops",
+        "messages": [
+            {"role": "user", "content": "check day 1"},
+            {"role": "assistant", "content": "day 1 ok"},
+            {"role": "user", "content": "check day 2"},
+            {"role": "assistant", "content": "day 2 ok"},
+        ],
+        "message_timestamps": [ts_d1, ts_d1 + 10, ts_d2, ts_d2 + 10],
+    }
+    (tmp_path / f"{sid}.json").write_text(json.dumps(snap), encoding="utf-8")
+    append_note(sid, {"ts": ts_d1 + 5, "text": "d1 note", "level": "info", "source": "quant-ops"}, base_dir=tmp_path)
+    append_note(sid, {"ts": ts_d2 + 5, "text": "d2 note", "level": "info", "source": "quant-ops"}, base_dir=tmp_path)
+
+    app = create_app(auto_refresh=False)
+    client = TestClient(app)
+
+    r_buckets = client.get(f"/api/sessions/{sid}/buckets?granularity=day")
+    assert r_buckets.status_code == 200
+    body = r_buckets.json()
+    assert body["is_managed"] is True
+    assert body["total_messages"] == 6
+    assert len(body["buckets"]) == 2
+    b0, b1 = body["buckets"]
+    assert b0["key"] == "2026-11-20" and b0["start_idx"] == 0 and b0["end_idx"] == 3
+    assert b1["key"] == "2026-11-21" and b1["start_idx"] == 3 and b1["end_idx"] == 6
+
+    r_slice = client.get(f"/api/sessions/{sid}/messages?start={b0['start_idx']}&end={b0['end_idx']}")
+    assert r_slice.status_code == 200
+    s_body = r_slice.json()
+    assert len(s_body["messages"]) == 3
+    assert [m["text"] for m in s_body["messages"]] == ["check day 1", "d1 note", "day 1 ok"]
+
+
+# ---------------------------------------------------------------------------
+# 3. Interactive parameterized plugin panels (plus zero-arg compatibility)
+# ---------------------------------------------------------------------------
+
+class _ZeroArgPanelPlugin(Plugin):
+    name = "legacy_panel"
+
+    def setup(self, ctx: PluginContext) -> None:
+        ctx.register_panel("legacy", "Legacy", lambda: {"markdown": "# Legacy OK"})
+
+
+class _InteractivePanelPlugin(Plugin):
+    name = "ops_reports"
+
+    def setup(self, ctx: PluginContext) -> None:
+        def render(params: dict[str, Any]) -> dict[str, Any]:
+            date = (params or {}).get("date") or "2026-12-02"
+            return {
+                "selector": {
+                    "param": "date",
+                    "label": "Date",
+                    "selected": date,
+                    "options": [{"value": "2026-12-02", "label": "2026-12-02"}, {"value": "2026-12-01", "label": "2026-12-01"}],
+                },
+                "items": {
+                    "title": "History",
+                    "param": "date",
+                    "selected": date,
+                    "entries": [{"value": "2026-12-02", "label": "2026-12-02"}, {"value": "2026-12-01", "label": "2026-12-01"}],
+                },
+                "sections": [{"title": "KPI", "items": [{"label": "Date", "value": date}]}],
+                "markdown": f"# Report {date}",
+                "filename": f"report-{date}.md",
+            }
+
+        ctx.register_panel("daily_report", "Daily Report", render)
+
+
+def test_render_panel_zero_arg_and_parameterized(tmp_path: Path) -> None:
+    cfg = Config(model="dummy", permission_mode=PermissionMode.AUTO)
+    agent = AgentLoop(
+        config=cfg,
+        client=_DummyClient(),
+        workspace=tmp_path,
+    )
+    agent._applied_plugins.mount_instance("legacy_panel", _ZeroArgPanelPlugin(), agent.registry, {}, host=agent)
+    agent._applied_plugins.mount_instance("ops_reports", _InteractivePanelPlugin(), agent.registry, {}, host=agent)
+
+    # Zero-arg legacy panel still works even when params dict is passed
+    legacy = agent.render_panel("legacy", params={"date": "2026-12-01"})
+    assert legacy is not None
+    assert legacy["markdown"] == "# Legacy OK"
+
+    # Interactive panel receives default empty params and custom params
+    rep_default = agent.render_panel("daily_report")
+    assert rep_default is not None
+    assert rep_default["markdown"] == "# Report 2026-12-02"
+    assert rep_default["selector"]["selected"] == "2026-12-02"
+
+    rep_old = agent.render_panel("daily_report", params={"date": "2026-12-01"})
+    assert rep_old is not None
+    assert rep_old["markdown"] == "# Report 2026-12-01"
+    assert rep_old["sections"][0]["items"][0]["value"] == "2026-12-01"

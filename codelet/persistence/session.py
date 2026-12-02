@@ -53,11 +53,85 @@ SESSION_DIR = Path.home() / ".codelet" / "sessions"
 PROJECT_REGISTRY_NAME = "sessions.json"
 # In-memory metadata cache for `list_sessions()`: path_str -> (mtime_ns, size, summary_dict).
 _SESSION_META_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
+# In-memory cache for `{id}.notes.jsonl`: path_str -> (mtime_ns, size, notes_list).
+_NOTES_CACHE: dict[str, tuple[int, int, list[dict[str, Any]]]] = {}
 
 
 def archive_path(session_id: str, base_dir: Path | None = None) -> Path:
     """Append-only JSONL sidecar storing compacted-away display history."""
     return (base_dir or SESSION_DIR) / f"{session_id}.archive.jsonl"
+
+
+def notes_path(session_id: str, base_dir: Path | None = None) -> Path:
+    """Append-only JSONL sidecar storing unlimited display-only plugin notes."""
+    return (base_dir or SESSION_DIR) / f"{session_id}.notes.jsonl"
+
+
+def append_note(session_id: str, entry: dict[str, Any], base_dir: Path | None = None) -> Path:
+    """O(1) append one plugin progress note to `{id}.notes.jsonl`."""
+    path = notes_path(session_id, base_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n"
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(line)
+    _NOTES_CACHE.pop(str(path), None)
+    return path
+
+
+def write_notes(session_id: str, notes: list[dict[str, Any]], base_dir: Path | None = None) -> Path:
+    """Atomically write all notes to `{id}.notes.jsonl` (used for legacy migration)."""
+    path = notes_path(session_id, base_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f"{session_id}-notes-", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            for item in notes:
+                if isinstance(item, dict):
+                    fh.write(json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\n")
+        _replace_with_retry(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    _NOTES_CACHE.pop(str(path), None)
+    return path
+
+
+def load_notes(
+    session_id: str,
+    base_dir: Path | None = None,
+    *,
+    legacy_inline: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Load all display-only plugin notes from `{id}.notes.jsonl` (with mtime/size cache),
+    falling back to legacy inline `plugin_notes` if the sidecar does not exist yet."""
+    path = notes_path(session_id, base_dir)
+    key = str(path)
+    if path.is_file():
+        try:
+            st = path.stat()
+            cached = _NOTES_CACHE.get(key)
+            if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                return list(cached[2])
+            rows: list[dict[str, Any]] = []
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(row, dict):
+                        rows.append(row)
+            _NOTES_CACHE[key] = (st.st_mtime_ns, st.st_size, rows)
+            return list(rows)
+        except OSError:
+            pass
+    return [dict(n) for n in (legacy_inline or []) if isinstance(n, dict)]
 
 
 def _load_archive_sidecar(path: Path) -> tuple[list[dict[str, Any]], list[float], list[float]]:
@@ -236,7 +310,8 @@ def save_session(agent: "AgentLoop", store: SessionStore | None = None) -> Sessi
 
 def load_session(session_id: str, base_dir: Path | None = None) -> dict[str, Any]:
     """Read a snapshot dict from disk, hydrating archived display history from
-    `{id}.archive.jsonl` when present (falling back to legacy inline arrays)."""
+    `{id}.archive.jsonl` and plugin notes from `{id}.notes.jsonl` when present
+    (falling back to legacy inline arrays)."""
     base_dir = base_dir or SESSION_DIR
     path = base_dir / f"{session_id}.json"
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -246,6 +321,9 @@ def load_session(session_id: str, base_dir: Path | None = None) -> dict[str, Any
         data["archived_messages"] = msgs
         data["archived_timestamps"] = ts
         data["archived_costs"] = costs
+    n_file = notes_path(session_id, base_dir)
+    if n_file.is_file():
+        data["plugin_notes"] = load_notes(session_id, base_dir)
     return data
 
 
@@ -425,6 +503,12 @@ def delete_session(session_id: str, *, base_dir: Path | None = None,
         archive_path(session_id, base_dir).unlink(missing_ok=True)
     except OSError:
         pass
+    n_path = notes_path(session_id, base_dir)
+    try:
+        n_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    _NOTES_CACHE.pop(str(n_path), None)
     for pdir in _candidate_project_dirs(project_dir, snap_ws):
         reg = _read_registry(pdir)
         if session_id in reg:
