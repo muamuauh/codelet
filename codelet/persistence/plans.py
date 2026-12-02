@@ -19,7 +19,7 @@ from .session import _replace_with_retry
 
 PLANS_DIR = Path.home() / ".codelet" / "plans"
 MAX_PLAN_HISTORY = 10
-VALID_PLAN_STATUS = frozenset({"draft", "approved"})
+VALID_PLAN_STATUS = frozenset({"draft", "approved", "completed"})
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 

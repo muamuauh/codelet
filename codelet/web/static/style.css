@@ -1549,6 +1549,7 @@ sup.plan-hl-tag.submitted {
   background: var(--accent); margin-left: 4px; vertical-align: middle;
 }
 .tab-dot.approved { background: var(--ok); }
+.tab-dot.completed { background: var(--muted); }
 .plan-pane { display: none; flex-direction: column; padding: 0; overflow: hidden; }
 .plan-pane.active { display: flex; }
 .plan-pane-empty {
@@ -1568,6 +1569,21 @@ sup.plan-hl-tag.submitted {
 }
 .plan-pane-status.draft { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
 .plan-pane-status.approved { background: color-mix(in srgb, var(--ok) 16%, transparent); color: var(--ok); }
+.plan-pane-status.completed { background: color-mix(in srgb, var(--muted) 18%, transparent); color: var(--muted); }
+.plan-collapsed-card {
+  margin: 12px; padding: 11px 12px; border-radius: 10px;
+  border: 1px solid var(--border); background: var(--bg-soft);
+  cursor: pointer; transition: border-color .15s, background .15s;
+}
+.plan-collapsed-card:hover { border-color: var(--accent); background: var(--panel); }
+.plan-collapsed-row { display: flex; align-items: flex-start; gap: 8px; }
+.plan-collapsed-chev { width: 14px; height: 14px; margin-top: 2px; color: var(--muted); flex-shrink: 0; }
+.plan-collapsed-text { flex: 1; min-width: 0; }
+.plan-collapsed-title {
+  font-size: 13px; font-weight: 600; color: var(--text);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.plan-collapsed-sub { font-size: 11.5px; color: var(--muted); margin-top: 3px; }
 .plan-ver-sel { max-width: 96px; font-size: 11px; padding: 2px 6px; height: 24px; }
 .plan-pane-tools { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 .plan-pane-path {

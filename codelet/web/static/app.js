@@ -259,6 +259,11 @@ const I18N = {
     "plan.pane_enter_mode": "切换到 Plan 模式",
     "plan.pane_draft": "草稿",
     "plan.pane_approved": "已批准",
+    "plan.pane_completed": "已完成",
+    "plan.pane_collapse": "折叠",
+    "plan.pane_expand": "展开",
+    "plan.pane_mark_done": "标记完成",
+    "plan.pane_collapsed_hint": "已折叠 · 点击展开查看完整计划",
     "plan.pane_copy": "复制",
     "plan.pane_copied": "已复制",
     "plan.pane_download": "下载 .md",
@@ -441,6 +446,11 @@ const I18N = {
     "plan.pane_enter_mode": "Switch to Plan mode",
     "plan.pane_draft": "Draft",
     "plan.pane_approved": "Approved",
+    "plan.pane_completed": "Completed",
+    "plan.pane_collapse": "Collapse",
+    "plan.pane_expand": "Expand",
+    "plan.pane_mark_done": "Mark done",
+    "plan.pane_collapsed_hint": "Collapsed · click to expand full plan",
     "plan.pane_copy": "Copy",
     "plan.pane_copied": "Copied",
     "plan.pane_download": "Download .md",
@@ -6262,6 +6272,28 @@ function getDisplayedPlanEntry() {
   return vers[0];
 }
 
+function planCollapseStorageKey(ver) {
+  return `codelet_plan_collapsed_${activeSession || "live"}_v${ver || 1}`;
+}
+
+function isPlanCollapsed(cur) {
+  if (!cur) return false;
+  const st = cur.status || "draft";
+  if (st !== "approved" && st !== "completed") return false;
+  try {
+    const saved = localStorage.getItem(planCollapseStorageKey(cur.version));
+    if (saved === "1") return true;
+    if (saved === "0") return false;
+  } catch (_) {}
+  return st === "completed";
+}
+
+function setPlanCollapsed(ver, collapsed) {
+  try {
+    localStorage.setItem(planCollapseStorageKey(ver), collapsed ? "1" : "0");
+  } catch (_) {}
+}
+
 function renderPlanPane(plan) {
   activePlan = plan && typeof plan === "object" && plan.content ? plan : null;
   const dot = $("tab-plan-dot");
@@ -6271,7 +6303,7 @@ function renderPlanPane(plan) {
 
   if (!activePlan) {
     selectedPlanVer = null;
-    if (dot) { dot.classList.add("hidden"); dot.classList.remove("approved"); }
+    if (dot) { dot.classList.add("hidden"); dot.classList.remove("approved", "completed"); }
     emptyEl.classList.remove("hidden");
     activeEl.classList.add("hidden");
     return;
@@ -6282,19 +6314,37 @@ function renderPlanPane(plan) {
     selectedPlanVer = vers[0].version;
   }
   const cur = getDisplayedPlanEntry() || vers[0];
-  const isApproved = (activePlan.status || "draft") === "approved";
+  const latestStatus = activePlan.status || "draft";
+  const curStatus = cur.status || "draft";
+  const isApproved = latestStatus === "approved" || latestStatus === "completed";
+  const canCollapse = curStatus === "approved" || curStatus === "completed";
+  const collapsed = canCollapse && isPlanCollapsed(cur);
 
   if (dot) {
     dot.classList.remove("hidden");
-    dot.classList.toggle("approved", isApproved);
+    dot.classList.toggle("approved", latestStatus === "approved");
+    dot.classList.toggle("completed", latestStatus === "completed");
   }
   emptyEl.classList.add("hidden");
   activeEl.classList.remove("hidden");
 
   const stEl = $("plan-pane-status");
   if (stEl) {
-    stEl.className = "plan-pane-status " + (cur.status === "approved" ? "approved" : "draft");
-    stEl.textContent = (cur.status === "approved" ? t("plan.pane_approved") : t("plan.pane_draft")) + ` · v${cur.version}`;
+    const cls = curStatus === "completed" ? "completed" : (curStatus === "approved" ? "approved" : "draft");
+    const lbl = curStatus === "completed" ? t("plan.pane_completed") : (curStatus === "approved" ? t("plan.pane_approved") : t("plan.pane_draft"));
+    stEl.className = "plan-pane-status " + cls;
+    stEl.textContent = `${lbl} · v${cur.version}`;
+  }
+
+  const collapseBtn = $("plan-collapse-btn");
+  if (collapseBtn) {
+    collapseBtn.classList.toggle("hidden", !canCollapse);
+    collapseBtn.textContent = collapsed ? t("plan.pane_expand") : t("plan.pane_collapse");
+  }
+
+  const completeBtn = $("plan-complete-btn");
+  if (completeBtn) {
+    completeBtn.classList.toggle("hidden", !(curStatus === "approved" && cur.isLatest));
   }
 
   const sel = $("plan-ver-select");
@@ -6312,7 +6362,7 @@ function renderPlanPane(plan) {
 
   const pathEl = $("plan-pane-path");
   if (pathEl) {
-    if (activePlan.path) {
+    if (activePlan.path && !collapsed) {
       pathEl.textContent = activePlan.path;
       pathEl.title = activePlan.path;
       pathEl.classList.remove("hidden");
@@ -6321,10 +6371,30 @@ function renderPlanPane(plan) {
     }
   }
 
+  const collapsedEl = $("plan-pane-collapsed");
   const bodyEl = $("plan-pane-body");
-  if (bodyEl) {
-    bodyEl.innerHTML = renderMarkdown(cur.content || "");
-    wireCodeCopies(bodyEl);
+  if (collapsedEl && bodyEl) {
+    if (collapsed) {
+      bodyEl.classList.add("hidden");
+      collapsedEl.classList.remove("hidden");
+      collapsedEl.innerHTML = "";
+      const row = el("div", "plan-collapsed-row");
+      row.innerHTML = `<svg class="ic plan-collapsed-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>`;
+      const textWrap = el("div", "plan-collapsed-text");
+      textWrap.appendChild(el("div", "plan-collapsed-title", cur.title || "Plan"));
+      const lines = (cur.content || "").split(/\r?\n/).filter((l) => l.trim()).length;
+      const meta = currentLang === "en"
+        ? `${lines} lines · ${t("plan.pane_collapsed_hint")}`
+        : `共 ${lines} 行 · ${t("plan.pane_collapsed_hint")}`;
+      textWrap.appendChild(el("div", "plan-collapsed-sub", meta));
+      row.appendChild(textWrap);
+      collapsedEl.appendChild(row);
+    } else {
+      collapsedEl.classList.add("hidden");
+      bodyEl.classList.remove("hidden");
+      bodyEl.innerHTML = renderMarkdown(cur.content || "");
+      wireCodeCopies(bodyEl);
+    }
   }
 
   const footEl = $("plan-pane-foot");
@@ -6360,6 +6430,34 @@ if ($("plan-enter-mode")) {
     send({ type: "set_mode", mode: "plan" });
     updateModeUI("plan");
     $("input")?.focus();
+  });
+}
+if ($("plan-collapse-btn")) {
+  $("plan-collapse-btn").addEventListener("click", () => {
+    const cur = getDisplayedPlanEntry();
+    if (!cur) return;
+    setPlanCollapsed(cur.version, !isPlanCollapsed(cur));
+    renderPlanPane(activePlan);
+  });
+}
+if ($("plan-pane-collapsed")) {
+  const expandFromCard = () => {
+    const cur = getDisplayedPlanEntry();
+    if (!cur) return;
+    setPlanCollapsed(cur.version, false);
+    renderPlanPane(activePlan);
+  };
+  $("plan-pane-collapsed").addEventListener("click", expandFromCard);
+  $("plan-pane-collapsed").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); expandFromCard(); }
+  });
+}
+if ($("plan-complete-btn")) {
+  $("plan-complete-btn").addEventListener("click", () => {
+    const cur = getDisplayedPlanEntry();
+    if (!activePlan || !cur) return;
+    setPlanCollapsed(cur.version, true);
+    send({ type: "set_plan_status", status: "completed" });
   });
 }
 if ($("plan-copy-btn")) {

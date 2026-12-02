@@ -543,6 +543,8 @@
               <select id="plan-ver-select" class="ck-tb-sel plan-ver-sel" title="版本历史"></select>
             </div>
             <div class="plan-pane-tools">
+              <button id="plan-collapse-btn" class="ck-mini-btn hidden" type="button" data-i18n="plan.pane_collapse">折叠</button>
+              <button id="plan-complete-btn" class="ck-mini-btn hidden" type="button" data-i18n="plan.pane_mark_done">标记完成</button>
               <button id="plan-copy-btn" class="ck-mini-btn" type="button" data-i18n="plan.pane_copy">复制</button>
               <button id="plan-dl-btn" class="ck-mini-btn" type="button" data-i18n="plan.pane_download">下载 .md</button>
               <button id="plan-export-ws-btn" class="ck-mini-btn" type="button" data-i18n="plan.pane_export_ws">存到工作区</button>
@@ -550,6 +552,7 @@
             </div>
           </div>
           <div id="plan-pane-path" class="plan-pane-path mono hidden"></div>
+          <div id="plan-pane-collapsed" class="plan-collapsed-card hidden" role="button" tabindex="0"></div>
           <div id="plan-pane-body" class="plan-pane-body md"></div>
           <div id="plan-pane-foot" class="plan-pane-foot hidden">
             <button id="plan-pane-approve" class="plan-btn primary" type="button" data-i18n="plan.approve_btn">批准并执行</button>
