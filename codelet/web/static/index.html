@@ -7,6 +7,19 @@
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
+  <header id="desktop-titlebar" class="desktop-titlebar hidden" aria-label="Window title bar">
+    <div class="dt-left">
+      <span class="dt-brand">
+        <span class="dt-logo">◆</span>
+        <span id="dt-app-name" class="dt-app-name">codelet</span>
+      </span>
+      <span id="dt-sep" class="dt-sep hidden">/</span>
+      <button id="dt-ws-chip" class="dt-ws-chip hidden" type="button" title="切换工作区">
+        <svg class="ic dt-ws-ic" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+        <span id="dt-ws-name"></span>
+      </button>
+    </div>
+  </header>
   <div id="app">
     <!-- ───────────── left sidebar ───────────── -->
     <aside id="sidebar">

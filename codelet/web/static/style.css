@@ -53,6 +53,77 @@ button, select, input, textarea { font: inherit; color: inherit; }
 ::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--faint) 35%, transparent); border-radius: 999px; }
 ::-webkit-scrollbar-thumb:hover { background: color-mix(in srgb, var(--faint) 65%, transparent); }
 
+/* Custom frameless desktop titlebar (only visible in Electron desktop app) */
+.desktop-titlebar {
+  display: none;
+}
+:root.is-desktop .desktop-titlebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 34px;
+  padding: 0 144px 0 12px;
+  background: var(--sidebar);
+  border-bottom: 1px solid var(--border);
+  font-size: 12.5px;
+  color: var(--muted);
+  user-select: none;
+  -webkit-app-region: drag;
+}
+:root.is-desktop.is-mac .desktop-titlebar {
+  padding: 0 14px 0 78px;
+}
+.dt-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.dt-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: var(--text);
+  flex-shrink: 0;
+}
+.dt-logo {
+  color: var(--accent);
+  font-size: 13px;
+  line-height: 1;
+}
+.dt-sep {
+  color: var(--border-strong);
+  font-weight: 500;
+}
+.dt-ws-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 320px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+  transition: background .14s, color .14s, border-color .14s;
+}
+.dt-ws-chip:hover {
+  background: var(--panel);
+  border-color: var(--border);
+  color: var(--text);
+}
+.dt-ws-ic { width: 13px; height: 13px; opacity: .8; }
+#dt-ws-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* 3-pane workbench grid with draggable resizers */
 #app {
   --side-w: 284px;
@@ -64,6 +135,7 @@ button, select, input, textarea { font: inherit; color: inherit; }
   overflow: hidden;
   transition: grid-template-columns .18s ease;
 }
+:root.is-desktop #app { height: calc(100vh - 34px); }
 #app.insp-open { grid-template-columns: var(--side-w) 5px minmax(0, 1fr) 5px var(--insp-w); }
 #app.side-collapsed { grid-template-columns: 0px 0px minmax(0, 1fr) 0px 0px; }
 #app.side-collapsed.insp-open { grid-template-columns: 0px 0px minmax(0, 1fr) 5px var(--insp-w); }

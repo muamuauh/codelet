@@ -248,6 +248,23 @@ function registerIpc() {
     }
   });
 
+  ipcMain.on("desktop:set-theme", (_event, theme) => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    const isDark = String(theme || "").toLowerCase() !== "light";
+    try {
+      if (process.platform !== "darwin" && typeof mainWindow.setTitleBarOverlay === "function") {
+        mainWindow.setTitleBarOverlay({
+          color: isDark ? "#131418" : "#f7f7f9",
+          symbolColor: isDark ? "#b0b2be" : "#52525b",
+          height: 34,
+        });
+      }
+      if (typeof mainWindow.setBackgroundColor === "function") {
+        mainWindow.setBackgroundColor(isDark ? "#131418" : "#f7f7f9");
+      }
+    } catch (_) {}
+  });
+
   ipcMain.on("desktop:workspace-changed", (_event, cwd) => {
     if (cwd && typeof cwd === "string") {
       currentWorkspace = cwd;
@@ -313,7 +330,17 @@ function createWindow() {
     show: false,
     title: "codelet",
     icon: resolveAsset(iconFile),
-    backgroundColor: "#0f172a",
+    backgroundColor: "#131418",
+    titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "hidden",
+    ...(process.platform !== "darwin"
+      ? {
+          titleBarOverlay: {
+            color: "#131418",
+            symbolColor: "#b0b2be",
+            height: 34,
+          },
+        }
+      : {}),
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),

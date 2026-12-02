@@ -6,12 +6,12 @@
   <title>codelet</title>
   <style>
     :root {
-      --bg: #0f172a;
-      --card: #1e293b;
-      --border: #334155;
-      --fg: #f8fafc;
-      --muted: #94a3b8;
-      --accent: #10b981;
+      --bg: #131418;
+      --card: #1e2026;
+      --border: #31333c;
+      --fg: #f2f2f6;
+      --muted: #b0b2be;
+      --accent: #22c19b;
       --danger: #f87171;
     }
     @media (prefers-color-scheme: light) {
@@ -34,7 +34,9 @@
       display: grid;
       place-items: center;
       user-select: none;
+      -webkit-app-region: drag;
     }
+    button { -webkit-app-region: no-drag; }
     .wrap {
       display: flex;
       flex-direction: column;

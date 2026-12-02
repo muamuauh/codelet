@@ -1337,8 +1337,8 @@ function applyUiOverrides(ev, { persist = true } = {}) {
     brandEl.appendChild(lg);
     brandEl.appendChild(document.createTextNode(" " + brand.app_name));
   }
-  document.querySelectorAll(".empty-logo, .st-about-logo").forEach((n) => setLogo(n));
-  document.querySelectorAll(".empty-title, .st-about-name").forEach((n) => { n.textContent = brand.app_name; });
+  document.querySelectorAll(".empty-logo, .st-about-logo, .dt-logo").forEach((n) => setLogo(n));
+  document.querySelectorAll(".empty-title, .st-about-name, #dt-app-name").forEach((n) => { n.textContent = brand.app_name; });
   document.querySelectorAll(".msg.assistant .avatar").forEach((n) => setLogo(n));
   document.querySelectorAll(".msg.assistant .who").forEach((n) => { n.textContent = assistantName(); });
   document.title = windowTitle();
@@ -2735,6 +2735,12 @@ function onWorkspace(ev) {
     loadSessions();
   }
   lastWorkspaceName = name || "";
+  if ($("dt-ws-name")) {
+    $("dt-ws-name").textContent = lastWorkspaceName;
+    $("dt-ws-chip")?.classList.toggle("hidden", !lastWorkspaceName);
+    $("dt-sep")?.classList.toggle("hidden", !lastWorkspaceName);
+    if ($("dt-ws-chip") && ev.cwd) $("dt-ws-chip").title = ev.cwd;
+  }
   document.title = windowTitle();
   const api = desktopApi();
   if (api) {
@@ -3245,7 +3251,23 @@ function applyTheme(theme) {
   $("theme-toggle").title = isDark ? "Switch to light theme" : "Switch to dark theme";
   const genTheme = $("st-gen-theme");
   if (genTheme) genTheme.value = (theme === "dark" || theme === "light") ? theme : "system";
+  const dApi = desktopApi();
+  if (dApi && typeof dApi.setTheme === "function") {
+    dApi.setTheme(isDark ? "dark" : "light");
+  }
 }
+if (desktopApi()?.isDesktop) {
+  document.documentElement.classList.add("is-desktop");
+  if (desktopApi().platform === "darwin") document.documentElement.classList.add("is-mac");
+  $("desktop-titlebar")?.classList.remove("hidden");
+  $("dt-ws-chip")?.addEventListener("click", () => $("ws-chip")?.click());
+}
+try {
+  window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
+    const saved = document.documentElement.getAttribute("data-theme");
+    if (!saved) applyTheme(null);
+  });
+} catch (_) {}
 $("theme-toggle").addEventListener("click", () => {
   const cur = document.documentElement.getAttribute("data-theme");
   const isDark = cur === "dark" || (!cur && window.matchMedia("(prefers-color-scheme: dark)").matches);
