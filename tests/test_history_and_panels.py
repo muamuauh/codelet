@@ -309,3 +309,31 @@ def test_queued_message_behavior_general_setting(tmp_path: Path, monkeypatch) ->
     assert r_bad.status_code == 400
 
 
+def test_question_expired_and_rest_answer_fallback() -> None:
+    app = create_app(auto_refresh=False)
+    client = TestClient(app)
+
+    # REST fallback returns 404 expired when req_id does not exist
+    r404 = client.post("/api/questions/nonexistent/answer", json={"skipped": False, "answers": {}})
+    assert r404.status_code == 404
+    assert r404.json()["expired"] is True
+
+    # WS ping -> pong keepalive and unknown answer_question -> question_expired (never hangs silently)
+    with client.websocket_connect("/ws") as ws:
+        ws.send_json({"type": "ping", "ts": 123})
+        ws.send_json({"type": "answer_question", "id": "missing-id", "skipped": False, "answers": {}})
+        got_pong = False
+        got_expired = False
+        for _ in range(30):
+            f = ws.receive_json()
+            if f.get("type") == "pong" and f.get("ts") == 123:
+                got_pong = True
+            if f.get("type") == "question_expired" and f.get("id") == "missing-id":
+                got_expired = True
+            if got_pong and got_expired:
+                break
+        assert got_pong is True
+        assert got_expired is True
+
+
+

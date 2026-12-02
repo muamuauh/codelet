@@ -28,6 +28,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .. import workspace as _ws
+from ..config import PermissionMode
+from ..persistence.plans import update_plan_state
 from ..persistence.session import (
     SessionStore,
     _replace_with_retry,
@@ -220,9 +222,23 @@ class ManagedSession:
         self.sink.start_turn()
         error = None
         cancelled = False
+        plan_updated = False
         try:
             images = self.manager.images_for(attachments)
-            await self.agent.run_async(prompt, images=images or None)
+            final_text = await self.agent.run_async(prompt, images=images or None)
+            is_plan_turn = (
+                self.agent.config.permission_mode == PermissionMode.PLAN
+                or getattr(getattr(self.agent, "_turn", None), "label", "") == "plan"
+            )
+            if is_plan_turn and isinstance(final_text, str) and final_text.strip():
+                with contextlib.suppress(Exception):
+                    self.agent.plan_state = update_plan_state(
+                        getattr(self.agent, "plan_state", None),
+                        session_id=self.id,
+                        content=final_text,
+                        status="draft",
+                    )
+                    plan_updated = True
         except asyncio.CancelledError:
             cancelled = True
         except Exception as exc:                                    # never kill the runner
@@ -233,6 +249,8 @@ class ManagedSession:
             # another tab) must find the finished turn on disk.
             self._persist()
             self.busy = False
+            if plan_updated:
+                self.sink.emit({"type": "plan", "plan": self.agent.plan_state}, record=False)
             if cancelled:
                 self.sink.emit({"type": "turn_cancelled"}, record=False)
             elif error:

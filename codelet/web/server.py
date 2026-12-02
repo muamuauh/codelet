@@ -501,11 +501,13 @@ class Connection:
         settings: dict[str, Any],
         catalog: ModelCatalog | None = None,
         managed: "ManagedSessionManager | None" = None,
+        all_connections: "set[Connection] | None" = None,
     ) -> None:
         self.ws = ws
         # App-level managed sessions (plugin-owned, run without a viewer) and the one
         # this connection is currently looking at, if any.
         self.managed_mgr = managed
+        self._all_connections = all_connections
         self.managed: "ManagedSession | None" = None
         self.settings = dict(settings)
         raw_plugins = settings.get("plugins") or {}
@@ -818,6 +820,29 @@ class Connection:
                 "id": req_id,
             })
 
+    def _resolve_question(self, req_id: str, answer: dict[str, Any]) -> bool:
+        """Resolve a pending `ask_user_question` across this connection, sibling
+        connections, or any app-level managed session."""
+        if not req_id:
+            return False
+        fut = self.pending_questions.get(req_id)
+        if fut is not None and not fut.done():
+            fut.set_result(answer)
+            return True
+        if self._all_connections is not None:
+            for other in list(self._all_connections):
+                if other is self:
+                    continue
+                ofut = other.pending_questions.get(req_id)
+                if ofut is not None and not ofut.done():
+                    ofut.set_result(answer)
+                    return True
+        if self.managed_mgr is not None:
+            for ms in list(self.managed_mgr.sessions.values()):
+                if ms.resolve(req_id, answer):
+                    return True
+        return False
+
     # ---- outbound pump ----
 
     async def sender(self) -> None:
@@ -874,17 +899,18 @@ class Connection:
                 for ms in list(self.managed_mgr.sessions.values()):
                     if ms.resolve(str(frame.get("id")), kind == "approve"):
                         break
+        elif kind == "ping":
+            self.send({"type": "pong", "ts": frame.get("ts")})
         elif kind == "answer_question":
-            fut = self.pending_questions.get(str(frame.get("id")))
+            req_id = str(frame.get("id") or "")
             raw_ans = frame.get("answers")
             answer = {"skipped": bool(frame.get("skipped", False)),
                       "answers": raw_ans if isinstance(raw_ans, dict) else {}}
-            if fut is not None and not fut.done():
-                fut.set_result(answer)
-            elif self.managed_mgr is not None:
-                for ms in list(self.managed_mgr.sessions.values()):
-                    if ms.resolve(str(frame.get("id")), answer):
-                        break
+            resolved = self._resolve_question(req_id, answer)
+            if not resolved:
+                # Never silently leave the client stuck in `running` if the turn was
+                # already cancelled or the WebSocket reconnected while the user was choosing.
+                self.send({"type": "question_expired", "id": req_id})
         elif kind == "set_mode":
             self._set_mode(str(frame.get("mode", "")))
         elif kind == "set_effort":
@@ -1232,11 +1258,11 @@ class Connection:
         try:
             final_text = await run_agent.run_async(prompt, images=images or None)
             plan_updated = False
-            if (
+            is_plan_turn = (
                 run_agent.config.permission_mode == PermissionMode.PLAN
-                and isinstance(final_text, str)
-                and final_text.strip()
-            ):
+                or getattr(getattr(run_agent, "_turn", None), "label", "") == "plan"
+            )
+            if is_plan_turn and isinstance(final_text, str) and final_text.strip():
                 with contextlib.suppress(Exception):
                     run_agent.plan_state = update_plan_state(
                         getattr(run_agent, "plan_state", None),
@@ -1377,6 +1403,7 @@ class Connection:
             "live_events": ms.live_events(),
             "running_sessions": self._running_session_ids(),
             "managed": ms.info(),
+            "plan": getattr(self.agent, "plan_state", None),
         })
         ms.attach(self.outbound)                      # re-sends any approval waiting for an answer
         self.send({"type": "workspace", **self._workspace_data()})
@@ -3976,6 +4003,27 @@ def create_app(
                 return res
         return {"id": panel_id, "error": "panel not found"}
 
+    @app.post("/api/questions/{req_id}/answer")
+    async def api_answer_question(req_id: str, request: Request) -> Any:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "Body must be an object"}, status_code=400)
+        raw_ans = body.get("answers")
+        answer = {
+            "skipped": bool(body.get("skipped", False)),
+            "answers": raw_ans if isinstance(raw_ans, dict) else {},
+        }
+        for conn in list(connections):
+            if conn._resolve_question(req_id, answer):
+                return {"ok": True, "resolved": True}
+        for ms in list(managed.sessions.values()):
+            if ms.resolve(req_id, answer):
+                return {"ok": True, "resolved": True}
+        return JSONResponse({"ok": False, "resolved": False, "expired": True}, status_code=404)
+
     @app.websocket("/ws")
     async def ws(websocket: WebSocket) -> None:
         if token:
@@ -3988,7 +4036,7 @@ def create_app(
                 await websocket.close(code=1008)
                 return
         await websocket.accept()
-        conn = Connection(websocket, settings, catalog=model_catalog, managed=managed)
+        conn = Connection(websocket, settings, catalog=model_catalog, managed=managed, all_connections=connections)
         connections.add(conn)
         conn.send({"type": "profile", **conn._profile_data()})
         conn.send({"type": "workspace", **conn._workspace_data()})
@@ -4023,7 +4071,11 @@ def create_app(
                     tasks.add(t)
                     t.add_done_callback(tasks.discard)
                 else:
-                    await conn.handle(frame)
+                    try:
+                        await conn.handle(frame)
+                    except Exception as exc:
+                        print(f"[ws] handler error for {frame.get('type')}: {exc}", file=sys.stderr)
+                        conn.send({"type": "error", "message": f"internal error: {exc}"})
         except WebSocketDisconnect:
             pass
         finally:

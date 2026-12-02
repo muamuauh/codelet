@@ -1144,6 +1144,8 @@ function render(ev) {
     case "permission_request": return showDiff(ev);
     case "user_question": return showUserQuestion(ev);
     case "user_question_resolved": return onUserQuestionResolved(ev);
+    case "question_expired": return onQuestionExpired(ev);
+    case "pong": return;
     case "telemetry": return onTelemetry(ev);
     case "turn_cancelled":
     case "turn_done": {
@@ -3234,13 +3236,38 @@ function setConnState(state) {
   dot.className = "dot" + (state === "on" ? " on" : state === "err" ? " err" : "");
   dot.title = state === "on" ? "Connected" : state === "err" ? "Disconnected" : "Reconnecting…";
 }
-function send(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
+let wsPingTimer = null;
+let wsEverConnected = false;
+function send(o) {
+  if (ws && ws.readyState === 1) {
+    ws.send(JSON.stringify(o));
+    return true;
+  }
+  return false;
+}
 function connect() {
   setConnState("wait");
+  if (wsPingTimer) { clearInterval(wsPingTimer); wsPingTimer = null; }
   const proto = location.protocol === "https:" ? "wss" : "ws";
   ws = new WebSocket(`${proto}://${location.host}/ws`);
-  ws.onopen = () => setConnState("on");
-  ws.onclose = () => { setConnState("wait"); setTimeout(connect, 1500); };
+  ws.onopen = () => {
+    setConnState("on");
+    const isReconnect = wsEverConnected;
+    wsEverConnected = true;
+    wsPingTimer = setInterval(() => {
+      if (ws && ws.readyState === 1) send({ type: "ping", ts: Date.now() });
+    }, 25000);
+    if (isReconnect && activeSession && busy) {
+      // Resync with backend after a transient disconnect so the UI never stays
+      // stuck in `running` if the previous connection's turn was interrupted.
+      send({ type: "resume", id: activeSession });
+    }
+  };
+  ws.onclose = () => {
+    setConnState("wait");
+    if (wsPingTimer) { clearInterval(wsPingTimer); wsPingTimer = null; }
+    setTimeout(connect, 1500);
+  };
   ws.onerror = () => setConnState("err");
   ws.onmessage = (e) => render(JSON.parse(e.data));
 }
@@ -6027,7 +6054,13 @@ function attachPlanReview(entry) {
   const badge = el("span", "plan-badge");
   const openSideBtn = el("button", "plan-open-side", t("plan.open_side"));
   openSideBtn.type = "button";
-  openSideBtn.onclick = () => openInspector("plan");
+  openSideBtn.onclick = () => {
+    if (!activePlan && entry.text && entry.text.trim()) {
+      const st = entry.planUi && entry.planUi.approved ? "approved" : "draft";
+      send({ type: "save_plan", content: entry.text, status: st });
+    }
+    openInspector("plan");
+  };
   const copyBtn = entry.head.querySelector(".msg-copy");
   if (copyBtn) {
     entry.head.insertBefore(badge, copyBtn);
@@ -6347,7 +6380,20 @@ function showUserQuestion(ev) {
     }
     renderResolved(skipped, answers);
     activeQuestionCards.delete(reqId);
-    send({ type: "answer_question", id: reqId, skipped: Boolean(skipped), answers });
+    const payload = { type: "answer_question", id: reqId, skipped: Boolean(skipped), answers };
+    const sent = send(payload);
+    if (!sent) {
+      // Fallback over HTTP POST when WebSocket is transiently reconnecting.
+      fetch(`/api/questions/${encodeURIComponent(reqId)}/answer`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ skipped: Boolean(skipped), answers }),
+      })
+        .then((r) => {
+          if (r.status === 404) onQuestionExpired({ id: reqId });
+        })
+        .catch(() => onQuestionExpired({ id: reqId }));
+    }
     if (atBottom()) scroll();
   }
 
@@ -6491,6 +6537,31 @@ function onUserQuestionResolved(ev) {
     entry.resolveUI();
     activeQuestionCards.delete(String(ev.id || ""));
   }
+}
+
+function onQuestionExpired(ev) {
+  const reqId = String((ev && ev.id) || "");
+  activeQuestionCards.delete(reqId);
+  if (current) {
+    const scope = current.traceSteps || current.body;
+    const card = [...scope.querySelectorAll(".tool")].reverse().find((c) => c._name === "ask_user_question" && !c._done);
+    if (card) {
+      card._done = true;
+      card.classList.remove("is-running");
+      const badge = card.querySelector(".badge");
+      if (badge) { badge.className = "badge err"; badge.textContent = "expired"; }
+    }
+    flushAssistantMarkdown(current);
+    finalizeAssistantTurn(current, { cancelled: true });
+    current = null;
+  }
+  setBusy(false);
+  pushNotice(
+    currentLang === "en"
+      ? "Connection was interrupted while waiting for your selection; the previous turn ended. Please resend to continue."
+      : "等待选择期间连接曾断开，原等待中的提问已失效。请重新发送或继续对话。",
+    "warn"
+  );
 }
 
 // ---------- Right Inspector: persistent Plan tab ----------
