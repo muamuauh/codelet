@@ -2971,9 +2971,12 @@ def create_app(
         close_behavior = cb_raw if cb_raw in ("ask", "tray", "quit") else "ask"
         lang_raw = str(settings.get("language") or "zh").strip().lower()
         language = lang_raw if lang_raw in ("zh", "en") else "zh"
+        qmb_raw = str(settings.get("queued_message_behavior") or "queue").strip().lower()
+        queued_message_behavior = qmb_raw if qmb_raw in ("queue", "immediate") else "queue"
         general_view = {
             "language": language,
             "close_behavior": close_behavior,
+            "queued_message_behavior": queued_message_behavior,
             "max_turns": int(settings.get("max_turns") or c.max_turns),
             "auto_continue": bool(settings.get("auto_continue"))
             if isinstance(settings.get("auto_continue"), bool) else bool(c.auto_continue),
@@ -3090,6 +3093,13 @@ def create_app(
             if lang_val not in ("zh", "en"):
                 return JSONResponse({"ok": False, "error": f"Invalid language: {lang_val}"}, status_code=400)
             user_raw["language"] = lang_val
+        if "queued_message_behavior" in body and body["queued_message_behavior"] not in (None, ""):
+            qmb_val = str(body["queued_message_behavior"]).strip().lower()
+            if qmb_val not in ("queue", "immediate"):
+                return JSONResponse(
+                    {"ok": False, "error": f"Invalid queued_message_behavior: {qmb_val}"}, status_code=400
+                )
+            user_raw["queued_message_behavior"] = qmb_val
         for model_key in ("compact_model", "subagent_model", "aux_model"):
             if model_key in body:
                 mv = str(body.get(model_key) or "").strip()

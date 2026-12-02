@@ -176,6 +176,10 @@ const I18N = {
     "st.gen.close_ask": "每次询问（推荐）",
     "st.gen.close_tray": "最小化到系统托盘",
     "st.gen.close_quit": "直接退出应用",
+    "st.gen.queue_title": "运行中发送消息",
+    "st.gen.queue_desc": "配置 Agent 回复期间按 Enter 发送后续消息时的行为（Ctrl+Enter 可临时切换）",
+    "st.gen.queue_mode_queue": "排队",
+    "st.gen.queue_mode_immediate": "立即发送",
     "st.gen.agent_sec": "Agent 与上下文运行参数",
     "st.gen.max_turns": "单轮最大工具步数 (max_turns)",
     "st.gen.max_tokens": "单次最大输出 Token (max_tokens)",
@@ -363,6 +367,10 @@ const I18N = {
     "st.gen.close_ask": "Ask every time (Recommended)",
     "st.gen.close_tray": "Minimize to system tray",
     "st.gen.close_quit": "Quit immediately",
+    "st.gen.queue_title": "Queued messages",
+    "st.gen.queue_desc": "Configure when follow-up messages are sent while busy (Ctrl+Enter toggles temporarily)",
+    "st.gen.queue_mode_queue": "Queue",
+    "st.gen.queue_mode_immediate": "Send Immediately",
     "st.gen.agent_sec": "Agent & Context Parameters",
     "st.gen.max_turns": "Max tool steps per turn (max_turns)",
     "st.gen.max_tokens": "Max output tokens (max_tokens)",
@@ -1016,6 +1024,7 @@ function render(ev) {
       if (Array.isArray(ev.running_sessions)) syncRunningSessions(ev.running_sessions);
       if (typeof resetPlanReviewState === "function") resetPlanReviewState();
       if (typeof renderPlanPane === "function") renderPlanPane(ev.plan || null);
+      if (typeof renderQueueTray === "function") renderQueueTray();
       toggleEmpty(); highlight(); renderCockpitToolbar();
       return;
     case "plan": return onPlanFrame(ev);
@@ -1155,6 +1164,9 @@ function render(ev) {
         appendPauseBanner(ev);
       }
       if (atBottom()) scroll();
+      if (typeof handleTurnFinishedQueue === "function") {
+        handleTurnFinishedQueue(ev.type === "turn_cancelled");
+      }
       return;
     }
     case "resumed": return onResumed(ev);
@@ -3146,6 +3158,7 @@ function onResumed(ev) {
   historyViewMode = preferredHistoryMode(activeSession, { isManaged, multiDay });
   setBusy(isLiveBusy);
   if (typeof renderPlanPane === "function") renderPlanPane(ev.plan || null);
+  if (typeof renderQueueTray === "function") renderQueueTray();
   highlight(); renderCockpitToolbar();
 
   if (historyViewMode !== "flat" && activeSession && totalMsgs > 0) {
@@ -3236,9 +3249,10 @@ function setBusy(b) {
   const btn = $("send");
   btn.classList.toggle("stop", b);
   btn.innerHTML = b ? SVG_STOP : SVG_SEND;
-  btn.title = b ? "Stop current turn" : "Send";
+  btn.title = b ? (currentLang === "en" ? "Stop current turn" : "停止当前回复") : (currentLang === "en" ? "Send (Enter)" : "发送 (Enter)");
   if (b && typeof hidePlanOverlays === "function") hidePlanOverlays();
   if (typeof refreshAllPlanCardsI18n === "function") refreshAllPlanCardsI18n();
+  if (typeof updateQueueSendBtn === "function") updateQueueSendBtn();
 }
 
 // ---------- theme & sidebar ----------
@@ -3379,6 +3393,7 @@ function renderAttachments() {
     const x = el("span", "x", "×"); x.onclick = () => { attachments.splice(idx, 1); renderAttachments(); };
     chip.appendChild(x); box.appendChild(chip);
   });
+  if (typeof updateQueueSendBtn === "function") updateQueueSendBtn();
 }
 function extractClipboardFiles(e) {
   const cd = e.clipboardData;
@@ -3442,11 +3457,199 @@ function renderSlashMenu() {
   menu.classList.remove("hidden");
 }
 
-// ---------- composer ----------
-function submit() {
-  if (busy) { send({ type: "cancel" }); return; }
+// ---------- queued messages & composer ----------
+const SVG_BOLT = `<svg class="ic" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`;
+let queuedMessageBehavior = (() => {
+  try {
+    const v = localStorage.getItem("codelet_queue_mode");
+    return v === "immediate" ? "immediate" : "queue";
+  } catch (_) {
+    return "queue";
+  }
+})();
+const sessionQueues = new Map();
+let pendingImmediate = null;
+let queueSeq = 0;
+
+function currentQueueKey() {
+  return activeSession || "__new__";
+}
+function getActiveQueue() {
+  const k = currentQueueKey();
+  let arr = sessionQueues.get(k);
+  if (!arr) { arr = []; sessionQueues.set(k, arr); }
+  return arr;
+}
+function applyQueueBehaviorUI(mode) {
+  const norm = mode === "immediate" ? "immediate" : "queue";
+  queuedMessageBehavior = norm;
+  try { localStorage.setItem("codelet_queue_mode", norm); } catch (_) {}
+  document.querySelectorAll("#st-gen-queue-seg .st-seg-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.queueMode === norm);
+  });
+  updateQueueSendBtn();
+}
+function updateQueueSendBtn() {
+  const btn = $("queue-send");
+  if (!btn) return;
+  const hasDraft = Boolean(($("input")?.value || "").trim() || attachments.length);
+  const show = Boolean(busy && hasDraft);
+  btn.classList.toggle("hidden", !show);
+  if (!show) return;
+  const isImm = queuedMessageBehavior === "immediate";
+  btn.classList.toggle("immediate", isImm);
+  btn.innerHTML = isImm ? SVG_BOLT : SVG_SEND;
+  btn.title = isImm
+    ? (currentLang === "en" ? "Interrupt & send immediately (Enter) · Ctrl+Enter to queue" : "打断并立即发送 (Enter) · Ctrl+Enter 改为排队")
+    : (currentLang === "en" ? "Add to queue (Enter) · Ctrl+Enter to send immediately" : "加入发送队列 (Enter) · Ctrl+Enter 立即发送");
+}
+function renderQueueTray() {
+  const tray = $("queue-tray");
+  if (!tray) return;
+  const q = getActiveQueue();
+  if (!q.length) {
+    tray.classList.add("hidden");
+    tray.innerHTML = "";
+    return;
+  }
+  tray.classList.remove("hidden");
+  tray.innerHTML = "";
+
+  const head = el("div", "queue-head");
+  const headL = el("div", "queue-head-l");
+  headL.appendChild(el("span", "", currentLang === "en" ? "Queued messages" : "待发送队列"));
+  headL.appendChild(el("span", "queue-badge", String(q.length)));
+  head.appendChild(headL);
+
+  const clrBtn = el("button", "queue-act-btn danger", currentLang === "en" ? "Clear" : "清空");
+  clrBtn.type = "button";
+  clrBtn.onclick = () => { q.length = 0; renderQueueTray(); };
+  head.appendChild(clrBtn);
+  tray.appendChild(head);
+
+  const list = el("div", "queue-list");
+  q.forEach((item, idx) => {
+    const row = el("div", "queue-item");
+    row.appendChild(el("span", "queue-idx", `#${idx + 1}`));
+    row.appendChild(el("span", "queue-text", item.text || (currentLang === "en" ? "(attachments)" : "(附件消息)")));
+    if (item.attachments && item.attachments.length) {
+      row.appendChild(el("span", "queue-att", `📎 ${item.attachments.length}`));
+    }
+    const acts = el("div", "queue-acts");
+
+    const nowBtn = el("button", "queue-act-btn", currentLang === "en" ? "Send now" : "立即发送");
+    nowBtn.type = "button";
+    nowBtn.title = currentLang === "en" ? "Cancel current turn and send now" : "打断当前回复并立即发送";
+    nowBtn.onclick = () => {
+      const i = q.findIndex((x) => x.id === item.id);
+      if (i >= 0) q.splice(i, 1);
+      renderQueueTray();
+      if (busy) triggerImmediateSend(item);
+      else dispatchPayloadNow(item);
+    };
+
+    const editBtn = el("button", "queue-act-btn", currentLang === "en" ? "Edit" : "编辑");
+    editBtn.type = "button";
+    editBtn.onclick = () => {
+      const i = q.findIndex((x) => x.id === item.id);
+      if (i >= 0) q.splice(i, 1);
+      $("input").value = item.text || "";
+      $("input").style.height = "auto";
+      $("input").style.height = Math.min($("input").scrollHeight, 200) + "px";
+      attachments = Array.isArray(item.attachments) ? item.attachments.slice() : [];
+      renderAttachments();
+      renderQueueTray();
+      updateQueueSendBtn();
+      $("input").focus();
+    };
+
+    const delBtn = el("button", "queue-act-btn danger", "×");
+    delBtn.type = "button";
+    delBtn.title = currentLang === "en" ? "Remove" : "移除";
+    delBtn.onclick = () => {
+      const i = q.findIndex((x) => x.id === item.id);
+      if (i >= 0) q.splice(i, 1);
+      renderQueueTray();
+    };
+
+    acts.appendChild(nowBtn);
+    acts.appendChild(editBtn);
+    acts.appendChild(delBtn);
+    row.appendChild(acts);
+    list.appendChild(row);
+  });
+  tray.appendChild(list);
+}
+function dispatchPayloadNow({ text, attachments: atts = [] }) {
+  const cleanText = String(text || "").trim();
+  const list = Array.isArray(atts) ? atts : [];
+  if (!cleanText && !list.length) return;
+  const isSlash = cleanText.startsWith("/") && !list.length;
+  if (!isSlash) {
+    const b = addMessage("user");
+    b.text = cleanText || "(sent attachments)";
+    b.bubble.textContent = b.text;
+    if (list.length) {
+      const box = el("div", "att");
+      list.forEach((a) => {
+        if (a.is_image && a.url) { const im = document.createElement("img"); im.src = a.url; box.appendChild(im); }
+        else box.appendChild(el("span", "file", a.name));
+      });
+      b.body.appendChild(box);
+    }
+  }
+  current = null;
+  if (isSlash) {
+    send({ type: "slash", line: cleanText });
+  } else {
+    setBusy(true);
+    send({ type: "prompt", text: cleanText, attachments: list.map((a) => ({ name: a.name, path: a.path, is_image: a.is_image })) });
+  }
+  scroll(true);
+}
+function triggerImmediateSend(item) {
+  pendingImmediate = {
+    sessionKey: currentQueueKey(),
+    text: item.text || "",
+    attachments: Array.isArray(item.attachments) ? item.attachments.slice() : [],
+  };
+  send({ type: "cancel" });
+}
+function handleTurnFinishedQueue(wasCancelled) {
+  if (pendingImmediate && pendingImmediate.sessionKey === currentQueueKey()) {
+    const next = pendingImmediate;
+    pendingImmediate = null;
+    setTimeout(() => {
+      if (!busy && currentQueueKey() === next.sessionKey) dispatchPayloadNow(next);
+    }, 30);
+    return;
+  }
+  pendingImmediate = null;
+  if (wasCancelled) {
+    renderQueueTray();
+    return;
+  }
+  const q = getActiveQueue();
+  if (q.length) {
+    const next = q.shift();
+    renderQueueTray();
+    setTimeout(() => {
+      if (!busy) dispatchPayloadNow(next);
+    }, 40);
+  }
+}
+
+function submit({ modeOverride = null, fromStopButton = false } = {}) {
+  if (busy && fromStopButton) {
+    pendingImmediate = null;
+    send({ type: "cancel" });
+    return;
+  }
   const text = $("input").value.trim();
-  if (!text && !attachments.length) return;
+  if (!text && !attachments.length) {
+    if (busy) { pendingImmediate = null; send({ type: "cancel" }); }
+    return;
+  }
   hideSlashMenu();
 
   // `/btw` runs in the isolated Side panel without polluting main transcript or busy lock.
@@ -3455,37 +3658,35 @@ function submit() {
     const atts = attachments.slice();
     $("input").value = ""; $("input").style.height = "auto";
     attachments = []; renderAttachments();
+    updateQueueSendBtn();
     openInspector("btw");
     if (q || atts.length) sendBtwQuestion(q, atts);
     return;
   }
 
   const atts = attachments.slice();
-  const isSlash = text.startsWith("/") && !atts.length;
-  if (!isSlash) {
-    const b = addMessage("user");
-    b.text = text || "(sent attachments)";
-    b.bubble.textContent = b.text;
-    if (atts.length) {
-      const box = el("div", "att");
-      atts.forEach((a) => {
-        if (a.is_image && a.url) { const im = document.createElement("img"); im.src = a.url; box.appendChild(im); }
-        else box.appendChild(el("span", "file", a.name));
-      });
-      b.body.appendChild(box);
-    }
-  }
   $("input").value = ""; $("input").style.height = "auto"; attachments = []; renderAttachments();
-  current = null;
-  if (isSlash) {
-    send({ type: "slash", line: text });
-  } else {
-    setBusy(true);
-    send({ type: "prompt", text, attachments: atts.map((a) => ({ name: a.name, path: a.path, is_image: a.is_image })) });
+  updateQueueSendBtn();
+
+  if (busy) {
+    const effMode = modeOverride || queuedMessageBehavior;
+    if (effMode === "immediate") {
+      triggerImmediateSend({ text, attachments: atts });
+    } else {
+      getActiveQueue().push({ id: ++queueSeq, text, attachments: atts });
+      renderQueueTray();
+    }
+    return;
   }
-  scroll(true);
+  dispatchPayloadNow({ text, attachments: atts });
 }
-$("composer").addEventListener("submit", (e) => { e.preventDefault(); submit(); });
+$("composer").addEventListener("submit", (e) => {
+  e.preventDefault();
+  submit({ fromStopButton: busy });
+});
+$("queue-send")?.addEventListener("click", () => {
+  if (busy) submit();
+});
 $("input").addEventListener("keydown", (e) => {
   if (e.isComposing || e.keyCode === 229) return;
   const menuOpen = !$("slash-menu").classList.contains("hidden");
@@ -3500,13 +3701,21 @@ $("input").addEventListener("keydown", (e) => {
   }
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
-    if (!busy) submit();
+    if (busy) {
+      const override = (e.ctrlKey || e.metaKey)
+        ? (queuedMessageBehavior === "queue" ? "immediate" : "queue")
+        : null;
+      submit({ modeOverride: override });
+    } else {
+      submit();
+    }
   }
 });
 $("input").addEventListener("input", (e) => {
   e.target.style.height = "auto";
   e.target.style.height = Math.min(e.target.scrollHeight, 200) + "px";
   slashIdx = 0; renderSlashMenu();
+  updateQueueSendBtn();
 });
 
 document.querySelectorAll(".starter").forEach((btn) => {
@@ -4441,6 +4650,11 @@ function populateGeneralSettings(gen) {
   }
   if ($("st-gen-lang")) $("st-gen-lang").value = currentLang;
   if ($("st-gen-close") && g.close_behavior) $("st-gen-close").value = g.close_behavior;
+  if (g.queued_message_behavior === "queue" || g.queued_message_behavior === "immediate") {
+    applyQueueBehaviorUI(g.queued_message_behavior);
+  } else {
+    applyQueueBehaviorUI(queuedMessageBehavior);
+  }
   if ($("st-gen-max-turns")) $("st-gen-max-turns").value = g.max_turns ?? 60;
   if ($("st-gen-max-tokens")) $("st-gen-max-tokens").value = g.max_tokens ?? 8192;
   if ($("st-gen-ctx-win")) $("st-gen-ctx-win").value = g.context_window ?? 200000;
@@ -4976,6 +5190,28 @@ $("st-gen-lang")?.addEventListener("change", async () => {
   } catch (_) {}
 });
 
+$("st-gen-queue-seg")?.addEventListener("click", async (e) => {
+  const btn = e.target.closest(".st-seg-btn[data-queue-mode]");
+  if (!btn) return;
+  const val = btn.dataset.queueMode === "immediate" ? "immediate" : "queue";
+  applyQueueBehaviorUI(val);
+  try {
+    const r = await (await fetch("/api/settings/general", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ queued_message_behavior: val }),
+    })).json();
+    if (r && r.ok) {
+      settingsState = r;
+      setGeneralFeedback(
+        currentLang === "en" ? "✓ Queued message behavior updated" : "✓ 已更新运行中发送消息行为",
+        "ok"
+      );
+    }
+  } catch (_) {}
+});
+applyQueueBehaviorUI(queuedMessageBehavior);
+
 $("st-gen-close")?.addEventListener("change", async () => {
   const val = $("st-gen-close").value;
   try {
@@ -5043,6 +5279,7 @@ $("st-gen-save")?.addEventListener("click", async () => {
     const payload = {
       language: langVal,
       close_behavior: closeVal,
+      queued_message_behavior: queuedMessageBehavior,
       max_turns: Number($("st-gen-max-turns").value),
       max_tokens: Number($("st-gen-max-tokens").value),
       context_window: Number($("st-gen-ctx-win").value),

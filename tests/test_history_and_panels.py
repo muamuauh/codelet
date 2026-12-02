@@ -287,3 +287,25 @@ def test_plan_completed_status(tmp_path: Path) -> None:
     st = set_plan_status(st, "completed")
     assert st is not None and st["status"] == "completed"
 
+
+def test_queued_message_behavior_general_setting(tmp_path: Path, monkeypatch) -> None:
+    import codelet.web.server as srv_mod
+
+    settings_file = tmp_path / "settings.json"
+    monkeypatch.setattr(srv_mod, "_user_settings_file", lambda: settings_file)
+    app = create_app(auto_refresh=False)
+    client = TestClient(app)
+
+    r0 = client.get("/api/settings")
+    assert r0.status_code == 200
+    assert r0.json()["general"]["queued_message_behavior"] == "queue"
+
+    r1 = client.post("/api/settings/general", json={"queued_message_behavior": "immediate"})
+    assert r1.status_code == 200
+    assert r1.json()["ok"] is True
+    assert r1.json()["general"]["queued_message_behavior"] == "immediate"
+
+    r_bad = client.post("/api/settings/general", json={"queued_message_behavior": "invalid"})
+    assert r_bad.status_code == 400
+
+

@@ -189,6 +189,8 @@
           </button>
         </div>
 
+        <div id="queue-tray" class="queue-tray hidden" aria-label="Queued messages"></div>
+
         <form id="composer">
           <div id="slash-menu" class="slash-menu hidden" role="listbox"></div>
           <div class="composer-inner">
@@ -284,6 +286,9 @@
                     </button>
                   </div>
                 </div>
+                <button id="queue-send" type="button" class="queue-send hidden" title="加入发送队列 (Enter)">
+                  <svg class="ic" viewBox="0 0 24 24"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+                </button>
                 <button id="send" type="submit" class="send" title="Send (Enter)">
                   <svg class="ic" viewBox="0 0 24 24"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
                 </button>
@@ -737,6 +742,16 @@
                   <option value="tray" data-i18n="st.gen.close_tray">最小化到系统托盘</option>
                   <option value="quit" data-i18n="st.gen.close_quit">直接退出应用</option>
                 </select>
+              </div>
+              <div class="st-opt-row">
+                <div class="st-opt-info">
+                  <b data-i18n="st.gen.queue_title">运行中发送消息</b>
+                  <small data-i18n="st.gen.queue_desc">配置 Agent 回复期间按 Enter 发送后续消息时的行为（Ctrl+Enter 可临时切换）</small>
+                </div>
+                <div id="st-gen-queue-seg" class="st-seg" role="radiogroup" aria-label="Queued messages behavior">
+                  <button type="button" class="st-seg-btn active" data-queue-mode="queue" data-i18n="st.gen.queue_mode_queue">排队</button>
+                  <button type="button" class="st-seg-btn" data-queue-mode="immediate" data-i18n="st.gen.queue_mode_immediate">立即发送</button>
+                </div>
               </div>
               </div>
             </details>
