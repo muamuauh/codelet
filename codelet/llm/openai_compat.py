@@ -334,6 +334,9 @@ class OpenAICompatClient(LLMClient):
         tool_calls: list[ToolCall] = []
         raw: list[dict[str, Any]] = []
 
+        if reasoning:
+            raw.append({"type": "reasoning", "reasoning": reasoning})
+
         if text:
             text_blocks.append(text)
             raw.append({"type": "text", "text": text})
@@ -388,6 +391,12 @@ class OpenAICompatClient(LLMClient):
 
     @classmethod
     def _to_openai_messages(cls, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        has_any_reasoning = any(
+            isinstance(m.get("content"), list)
+            and any(isinstance(b, dict) and b.get("type") in ("reasoning", "thinking") for b in m["content"])
+            for m in messages
+            if m.get("role") == "assistant"
+        )
         out: list[dict[str, Any]] = []
         for msg in messages:
             role = msg.get("role", "user")
@@ -400,6 +409,7 @@ class OpenAICompatClient(LLMClient):
 
             if role == "assistant":
                 text_parts: list[str] = []
+                reasoning_parts: list[str] = []
                 tool_calls: list[dict[str, Any]] = []
                 for block in content:
                     if not isinstance(block, dict):
@@ -407,6 +417,10 @@ class OpenAICompatClient(LLMClient):
                     btype = block.get("type")
                     if btype == "text":
                         text_parts.append(block.get("text", ""))
+                    elif btype in ("reasoning", "thinking"):
+                        rtxt = block.get("reasoning") or block.get("thinking") or block.get("text") or ""
+                        if isinstance(rtxt, str) and rtxt:
+                            reasoning_parts.append(rtxt)
                     elif btype == "tool_use":
                         tool_calls.append({
                             "id": block.get("id", ""),
@@ -417,11 +431,16 @@ class OpenAICompatClient(LLMClient):
                             },
                         })
                 merged_text = "\n".join(t for t in text_parts if t)
+                merged_reasoning = "\n".join(reasoning_parts)
                 # OpenAI requires content=None (not "") when only tool_calls are present.
                 msg_out: dict[str, Any] = {
                     "role": "assistant",
                     "content": merged_text or None,
                 }
+                if merged_reasoning:
+                    msg_out["reasoning_content"] = merged_reasoning
+                elif tool_calls and has_any_reasoning:
+                    msg_out["reasoning_content"] = ""
                 if tool_calls:
                     msg_out["tool_calls"] = tool_calls
                 out.append(msg_out)
@@ -491,6 +510,7 @@ class OpenAICompatClient(LLMClient):
             reasoning = getattr(message, "reasoning_content", None) or getattr(message, "reasoning", None)
             if isinstance(reasoning, str) and reasoning:
                 reasoning_blocks.append(reasoning)
+                raw.append({"type": "reasoning", "reasoning": reasoning})
             content = getattr(message, "content", None)
             if content:
                 text_blocks.append(content)

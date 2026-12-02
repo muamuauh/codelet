@@ -237,3 +237,53 @@ def test_render_panel_zero_arg_and_parameterized(tmp_path: Path) -> None:
     assert rep_old is not None
     assert rep_old["markdown"] == "# Report 2026-12-01"
     assert rep_old["sections"][0]["items"][0]["value"] == "2026-12-01"
+
+
+# ---------------------------------------------------------------------------
+# 4. OpenAI-compat reasoning_content round-trip & Plan completed status
+# ---------------------------------------------------------------------------
+
+def test_openai_compat_reasoning_content_roundtrip() -> None:
+    from codelet.llm.anthropic_client import AnthropicClient
+    from codelet.llm.openai_compat import OpenAICompatClient
+
+    # Streamed response stores reasoning in raw_content
+    resp = OpenAICompatClient._assemble_streamed(
+        text="",
+        tool_acc={0: {"id": "call_1", "name": "read_file", "args": '{"path":"a.py"}'}},
+        usage={},
+        finish="tool_calls",
+        reasoning="check a.py first",
+    )
+    assert any(b.get("type") == "reasoning" and b.get("reasoning") == "check a.py first" for b in resp.raw_content)
+
+    # Outbound conversion passes reasoning_content back to the API
+    oa_msgs = OpenAICompatClient._to_openai_messages([
+        {"role": "user", "content": "audit keys"},
+        {"role": "assistant", "content": resp.raw_content},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "ok"}]},
+    ])
+    asst = [m for m in oa_msgs if m["role"] == "assistant"][0]
+    assert asst["reasoning_content"] == "check a.py first"
+    assert asst["tool_calls"][0]["id"] == "call_1"
+
+    # Non-reasoning conversations do not emit reasoning_content
+    plain = OpenAICompatClient._to_openai_messages([
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "ls", "input": {}}]},
+    ])
+    assert "reasoning_content" not in plain[0]
+
+    # Switching mid-session to Anthropic safely strips OpenAI-only reasoning blocks
+    sanitized = AnthropicClient._sanitize_messages([{"role": "assistant", "content": resp.raw_content}])
+    assert not any(b.get("type") == "reasoning" for b in sanitized[0]["content"])
+
+
+def test_plan_completed_status(tmp_path: Path) -> None:
+    from codelet.persistence.plans import set_plan_status, update_plan_state
+
+    st = update_plan_state(None, session_id="s1", content="# My Plan\n- step 1", status="draft", base_dir=tmp_path)
+    st = set_plan_status(st, "approved")
+    assert st is not None and st["status"] == "approved"
+    st = set_plan_status(st, "completed")
+    assert st is not None and st["status"] == "completed"
+

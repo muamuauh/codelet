@@ -35,7 +35,7 @@ class AnthropicClient(LLMClient):
         kwargs: dict[str, Any] = {
             "model": model,
             "max_tokens": max_tokens,
-            "messages": messages,
+            "messages": self._sanitize_messages(messages),
         }
         if system:
             kwargs["system"] = system
@@ -87,6 +87,21 @@ class AnthropicClient(LLMClient):
                 return out_res
 
         return self._stream_with_fallback(_run_stream, cached_kwargs, kwargs, max_tokens=max_tokens)
+
+    @staticmethod
+    def _sanitize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Drop OpenAI-compat-only `reasoning` blocks when switching to Anthropic."""
+        out: list[dict[str, Any]] = []
+        for m in messages:
+            content = m.get("content")
+            if isinstance(content, list) and any(
+                isinstance(b, dict) and b.get("type") == "reasoning" for b in content
+            ):
+                filtered = [b for b in content if not (isinstance(b, dict) and b.get("type") == "reasoning")]
+                out.append({**m, "content": filtered})
+            else:
+                out.append(m)
+        return out
 
     @staticmethod
     def _with_cache_control(kwargs: dict[str, Any]) -> dict[str, Any]:
