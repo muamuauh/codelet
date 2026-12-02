@@ -181,7 +181,10 @@ class BashTool(Tool):
                  "sh": ""}[kind]
         return (
             "Execute a shell command. Use for running scripts, installing packages, "
-            "git operations, and any shell task. Commands run in the current working directory."
+            "git operations, and CLI queries. Commands run in the current working directory. "
+            "Prefer dedicated read-only tools (grep, glob, read_file) instead of running "
+            "rg/grep/Select-String/cat in bash, and keep independent CLI checks in separate "
+            "commands rather than chaining them."
             + where
         )
 
