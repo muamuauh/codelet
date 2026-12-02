@@ -1,7 +1,7 @@
 {
   "name": "codelet-desktop",
   "productName": "codelet",
-  "version": "0.1.18",
+  "version": "0.1.19",
   "author": "gjq00",
   "description": "codelet Desktop — Local AI Coding Workbench",
   "main": "main.js",
