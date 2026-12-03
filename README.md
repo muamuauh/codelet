@@ -4,7 +4,7 @@
 
 <h1>codelet</h1>
 
-<p><strong>轻量、透明、可扩展的 AI 编码助手框架、三栏 Web 工作台与 Windows 桌面客户端</strong></p>
+<p><strong>轻量、透明、可扩展的 AI 编码助手框架 · 支持 CLI 终端模式、三栏 Web 工作台与 Windows 桌面客户端</strong></p>
 
 <p>
   异步并行 Agent Loop · 原生 Cockpit 监控驾驶舱 · 四档权限与 Plan 交互澄清/划线审阅 · /btw 多模态侧栏问答 · 两层能力集（Plugin API v4 后台值守与加密密钥）· Windows 桌面版（DPAPI 加密 / 自动更新 / 右键打开）
@@ -54,7 +54,8 @@
 | :--- | :--- |
 | **异步并行 Agent Loop** | 原生 `asyncio` 驱动，单轮多 `tool_use` 经 `asyncio.gather` 并发执行并严格按原始顺序回填（同文件并发写自动串行防覆盖），单个工具异常自动隔离；支持 `edit_file` 批量 `edits`/`replace_all`、实时 Token / 推理链流式输出、随时 **Stop** 中断，以及 `AUTO` 模式下未完成 todo 自动续跑（带 `auto_continue_max` 与暂停原因提示）。 |
 | **原生 Cockpit 驾驶舱** | 内置 `cockpit` 插件（默认启用）：顶部支持按项目筛选、历史会话检视与 3s 级自动刷新；SVG 上下文环形仪表盘 + 5 段悬浮构成明细 + 一键 `/compact`；精确解析缓存读写（含 `cacheCreationInputTokens` / `ephemeral_*`）与中转站实付 `cost`（支持按 profile 切换计费来源），将摘要/标题/`/btw`/router 等辅助调用独立记账；TTFT / 均值 / P95 延迟与 `tok/s` 近 24 轮趋势图及跨会话今日 / 7 日消费统计。 |
-| **桌面客户端与三栏工作台** | 提供 **Windows 独立桌面版**（Electron + 内置 PyInstaller 后端，零 Python 环境开箱即用）：支持关闭窗口询问（托盘 / 退出）、右键 **Open with codelet**、`electron-updater` 实时进度自动更新与 CI 门禁发布；每个会话拥有独立工作目录（多会话后台运行互不窜目录）与消息/工具时间戳；左下角四分区 **设置中心（通用 / 模型与接口 / 插件 / 关于）**，支持中英双语即时切换、Agent/上下文/SubAgent 参数调优、Windows DPAPI 加密存储 API Key 与插件密钥、自定义模型目录与 AI 读文档发现模型。 |
+| **CLI 终端模式（Rich REPL & 单次执行）** | 零浏览器依赖的终端交互模式（`codelet` 或 `python -m codelet`），支持交互式 REPL 与单次命令行任务（`codelet "任务描述"`），完整复用核心 `AgentLoop`、流式输出、diff 审批、`--mode` / `--effort` / `--profile` / `--resume` / `--trace` 及绝大多数 `/slash` 命令，适合 SSH 远程开发、纯终端工作流与脚本集成；与 Web / 桌面端共享 `~/.codelet/` 配置、会话与定时任务列表。 |
+| **桌面客户端与三栏工作台** | 提供 **Windows 独立桌面版**（Electron + 内置 PyInstaller 后端，零 Python 环境开箱即用）：支持关闭窗口询问（托盘 / 退出）、开机静默自启（`--hidden` 托盘常驻）、可选 Windows 定时唤醒（`CodeletAutoWake`）、右键 **Open with codelet**、`electron-updater` 实时进度自动更新与 CI 门禁发布；支持用户级通用定时任务（Cron / 固定间隔 / 一次性提醒 + 错点补跑宽限与右侧 `Schedules` 卡片面板）；每个会话拥有独立工作目录与消息/工具时间戳；左下角四分区 **设置中心（通用 / 模型与接口 / 插件 / 关于）**，支持启动视图（恢复上次会话 / 空白主界面）、中英双语即时切换、Agent/上下文/SubAgent 参数调优、Windows DPAPI 加密存储 API Key 与插件密钥。 |
 | **`/btw` 隔离侧栏问答** | 独立上下文旁路提问面板（Web 右侧 `Side /btw` Tab + CLI `/btw`），支持直接粘贴、选择或拖入图片与文本文件，可附带主对话只读快照但**绝不污染主上下文**，即使主回合正在运行中也可以并发提问。 |
 | **动态模型目录与多 Provider** | 自动从 OpenAI 兼容端点（`GET /v1/models`）拉取最新模型目录并本地 TTL 缓存（默认 24h），带搜索、厂商分组、上下文窗口 / 价格 / Vision / Reasoning 能力标签与一键刷新；定价与上下文上限自动同步到遥测与压缩预算。 |
 | **四层上下文压缩与 SubAgent** | L0 超长输出落盘 → L1 保留区防震荡零 LLM 清理旧工具结果 → L2 七节结构化滚动摘要（归档完整 UI 历史、对话页折叠展示不丢前文，保留 todo 与最新任务）→ L3 保持 `tool_use/tool_result` 配对的硬上限（默认 400 条）；`task` 并行子代理支持在通用设置调整步数/深度/摘要上限，耗尽步数时自动触发无工具汇总防止空返回。 |
@@ -160,22 +161,28 @@ LLM_MODEL=deepseek-chat
 
 > Shell 导出的环境变量优先级高于 `.env`；也可在 [`.codelet/settings.json`](./.codelet/settings.json) 中配置多套命名 `profiles` 并通过 `--profile <name>` 切换。解析优先级：`CLI 参数 > --profile > settings.json > .env (LLM_*) > anthropic`。
 
-### 3. 启动 Web 工作台或 CLI
+### 3. 启动 CLI 终端模式或 Web 工作台
+
+codelet 同时提供 **CLI 终端模式** 与 **本地三栏 Web 工作台**，两者共用同一套核心引擎、`.env` / `settings.json` 配置与会话存档（在 CLI 里跑的会话可以直接在 Web / 桌面端继续，反之亦然）：
 
 ```bash
-# 启动本地三栏 Web 工作台（自动打开浏览器；加 --no-open 禁用自动打开）
-python -m codelet.web
-# 或一键脚本：./run-web.ps1 (Windows) / ./run-web.sh (macOS/Linux)
-
-# 启动终端交互式 REPL
+# ① CLI 终端交互式 REPL（已安装可编辑包后也可直接输入 `codelet`）
 python -m codelet
 
-# 一次性任务 / 指定模式与思考强度
+# ② CLI 单次执行（跑完即退出，适合脚本或快速提问）
 python -m codelet --mode normal --effort medium "在当前目录找出所有 TODO 注释"
 
-# 恢复历史会话
-python -m codelet --resume <session-id>
+# ③ CLI 常用参数：切换 profile / 恢复会话 / 关闭流式 / 记录轨迹
+python -m codelet --profile deepseek --resume <session-id>
+python -m codelet --no-stream --no-telemetry "列出所有测试文件"
+python -m codelet --help
+
+# ④ 启动本地三栏 Web 工作台（自动打开浏览器；加 --no-open 禁用自动打开）
+python -m codelet.web
+# 或一键脚本：./run-web.ps1 (Windows) / ./run-web.sh (macOS/Linux)
 ```
+
+> **提示**：CLI 模式支持通过内置 `schedule_task` 工具增删改查定时任务（`~/.codelet/schedules.json`）；如需定时任务自动到点触发，请在 Web 工作台或桌面客户端（支持开机静默托盘常驻）中运行。
 
 ### 常用内置 Slash 命令（Web & CLI 通用）
 
@@ -187,6 +194,7 @@ python -m codelet --resume <session-id>
 | `/btw <question>` | 在隔离侧栏发起旁路提问（不污染主上下文） |
 | `/compact [focus]` · `/clear` | 手动压缩上下文（可指定保留重点）/ 清空新开会话 |
 | `/install <github-url> [--global] [--plugin <pack>]` | 从 GitHub 拉取并安全审计、热安装 Skill |
+| `/schedule` | 打开右侧 `Schedules` 定时任务面板（Web / 桌面端；CLI 可直接对话调用 `schedule_task`） |
 | `/cockpit [refresh]` · `/cost` · `/usage` | 打开 Cockpit 监控面板 / 查看会话与 7 日消费统计 |
 | `/diff` · `/todos` · `/export` | 查看 Git 变更 / 任务清单 / 导出对话为 Markdown |
 | `/tools` · `/skills` · `/commands` · `/sessions` · `/resume <id>` | 查看能力集与会话管理 |

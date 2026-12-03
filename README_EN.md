@@ -4,7 +4,7 @@
 
 <h1>codelet</h1>
 
-<p><strong>Lightweight, Transparent, Extensible AI Coding Agent Framework, 3-Pane Web Workbench &amp; Windows Desktop App</strong></p>
+<p><strong>Lightweight, Transparent, Extensible AI Coding Agent Framework — CLI Terminal Mode, 3-Pane Web Workbench &amp; Windows Desktop App</strong></p>
 
 <p>
   Async Parallel Agent Loop · Native Cockpit Telemetry · 4 Modes with Interactive Plan Clarification · Multimodal /btw Side Q&amp;A · 2-Layer Capabilities (Plugin API v4 Background Sessions &amp; Encrypted Secrets) · Windows Desktop (DPAPI Vault / Auto-Update / Explorer Context Menu)
@@ -53,7 +53,8 @@
 | :--- | :--- |
 | **Async Parallel Agent Loop** | Native `asyncio` loop dispatching multiple tool calls concurrently via `asyncio.gather` while preserving exact `tool_use` order (serializing concurrent writes to the same file) and isolating per-tool errors; supports batched `edit_file` (`edits`/`replace_all`), live text & reasoning streaming with instant **Stop** cancellation, and `AUTO`-mode auto-continue while todo items remain open. |
 | **Native Cockpit Plugin** | Default-enabled `cockpit` plugin featuring project/session selector & 3s live refresh, SVG context ring + 5-segment hover breakdown + one-click `/compact`, accurate cache-write & relay-billed cost accounting (`auto` / `estimate` / `provider` per profile, auxiliary calls tracked separately), TTFT/Avg/P95 latency & `tok/s` 24-turn trend charts, and cross-session today / 7-day spend charts. |
-| **Windows Desktop & 3-Pane Workbench** | Standalone **Windows Desktop App** (Electron + bundled PyInstaller FastAPI sidecar — zero Python setup) with close-to-tray prompt, Explorer right-click **"Open with codelet"**, `electron-updater` live download progress toast, and CI-guarded releases; per-session workspace isolation, plugin-owned background sessions with cross-workspace approval toasts, message/tool timestamps, and bottom-left 4-section **Settings Center** (**General / Models & API / Plugins / About**) with bilingual UI, Agent/Context/SubAgent tuning, DPAPI encrypted API keys & plugin secrets, and per-plugin `settings_schema` forms. |
+| **CLI Terminal Mode (Rich REPL & One-Shot)** | Full-featured terminal workflow (`codelet` or `python -m codelet`) with zero browser overhead: supports interactive REPL and one-shot commands (`codelet "prompt"`), sharing the exact same `AgentLoop`, streaming output, diff approvals, `--mode` / `--effort` / `--profile` / `--resume` / `--trace`, and `/slash` commands — ideal for SSH sessions, headless servers, and shell scripting. Shares `~/.codelet/` config and sessions seamlessly with Web & Desktop. |
+| **Windows Desktop & 3-Pane Workbench** | Standalone **Windows Desktop App** (Electron + bundled PyInstaller FastAPI sidecar — zero Python setup) with close-to-tray prompt, silent start-at-login (`--hidden`), optional Windows Task Scheduler wake (`CodeletAutoWake`), Explorer right-click **"Open with codelet"**, `electron-updater` live download progress toast, and CI-guarded releases; built-in user-level **Scheduled Tasks** (5-field Cron / fixed interval / one-shot reminders with missed-run grace catch-up and `Schedules` panel); per-session workspace isolation, startup view preference (`last_session` / `home`), and bottom-left 4-section **Settings Center** (**General / Models & API / Plugins / About**) with bilingual UI and DPAPI encrypted API keys & plugin secrets. |
 | **Isolated `/btw` Side Q&A** | Dedicated side-panel Q&A (`Side /btw` tab & CLI `/btw`) supporting pasted, attached, or dropped images and text files with optional read-only main-context snapshot — **never mutates main conversation messages** and runs concurrently even while a main turn is busy. |
 | **Dynamic Model Catalog** | Periodically fetches models from OpenAI-compatible endpoints (`GET /v1/models`) with local TTL disk cache, searchable picker, vendor tabs, context length / pricing / vision / reasoning badges, and automatic pricing + context-window sync. |
 | **4-Layer Compaction & SubAgents** | L0 large-output spill → L1 hysteresis-free zero-LLM old tool output clearing → L2 7-section structured rolling summary (archiving full UI history so prior messages stay readable, preserving todos & latest request) → L3 pair-safe hard ceiling (default 400 msgs); parallel isolated `task` subagents with configurable turn/depth/summary caps and tool-less synthesis fallback if step cap is hit. |
@@ -111,15 +112,20 @@ cp .env.example .env
 ```
 
 ```bash
-# Launch local 3-pane Web Workbench
-python -m codelet.web
-
-# Launch interactive CLI REPL
+# 1. Interactive CLI REPL (or simply `codelet` when installed in PATH)
 python -m codelet
 
-# One-shot prompt with mode & thinking effort
+# 2. One-shot CLI prompt with mode & thinking effort
 python -m codelet --mode normal --effort medium "Audit TODOs across this repo"
+
+# 3. Resume a saved session or switch profile from CLI
+python -m codelet --profile deepseek --resume <session-id>
+
+# 4. Launch local 3-pane Web Workbench
+python -m codelet.web
 ```
+
+> CLI mode shares the same `~/.codelet/` config, sessions, and `schedule_task` store as Web & Desktop. Background 15-second schedule polling runs in the Web / Desktop server process.
 
 ---
 

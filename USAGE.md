@@ -1,6 +1,6 @@
-# codelet 使用说明
+# codelet 使用说明（CLI 终端模式 & 本地 Web）
 
-> Windows + miniconda 环境下的实操指南。环境配置见 [README.md](README.md)。
+> Windows + miniconda 环境下的实操指南，重点介绍 **CLI 终端模式**（交互式 REPL 与单次命令）及本地 Web 启动方式。codelet 的 CLI、Web 与 Windows 桌面客户端共用同一套核心引擎、`~/.codelet/` 配置与会话存档。桌面端安装包与完整特性见 [README.md](README.md)。
 
 ## 1. 启动前（每次开新终端）
 
@@ -12,18 +12,28 @@ $env:PYTHONUTF8="1"                # 防中文乱码，建议加到系统环境�
 > 想省事可把 `$env:PYTHONUTF8="1"` 写进 PowerShell profile
 > （`C:\Users\<你>\Documents\PowerShell\profile.ps1`），开终端自动设好。
 
-## 2. 三种运行方式
+## 2. CLI 与 Web 启动方式
+
+安装可编辑包后，既可以用 `python -m codelet`，也可以直接运行 `codelet` 命令：
 
 ```powershell
-# 交互式 REPL（最常用，可连续对话）
+# 交互式 CLI REPL（最常用，可连续对话）
 python -m codelet
 
-# 一次性提问（问完即退出）
+# 一次性 CLI 提问（问完即退出，适合脚本或快速查询）
 python -m codelet "在当前目录找出所有 TODO 注释"
 
-# 恢复历史会话
+# 恢复历史会话（与 Web / 桌面端会话互通）
 python -m codelet --resume <session-id>
+
+# 查看全部 CLI 启动参数
+python -m codelet --help
+
+# 启动本地三栏 Web 工作台
+python -m codelet.web
 ```
+
+常用 CLI 参数：`--profile <name>`、`--provider <anthropic|openai>`、`--model <id>`、`--base-url <url>`、`--mode <normal|ask|plan|auto>`、`--effort <auto|off|low|medium|high>`、`--max-turns <n>`、`--no-stream`、`--no-telemetry`、`--no-persist`、`--resume <id>`、`--trace`。
 
 ## 3. 权限模式与思考强度（核心概念）
 
@@ -58,6 +68,7 @@ python -m codelet.web   # 启动本地三栏 Web 工作台
 /plan [task]                        切入只读规划模式
 /diff                               查看工作区 Git 变更与 Diff
 /cockpit [refresh]                  打开 Cockpit 监控 / 刷新 ZenMux 余额
+/schedule                           打开定时任务面板（Web/桌面端；CLI 可直接对话调用 schedule_task）
 /install <github-url> [--global]    从 GitHub 安装 Skill 并立即热重载
 /export                             导出当前对话为 Markdown
 /usage  /cost                       当前会话及跨会话 token / 成本统计

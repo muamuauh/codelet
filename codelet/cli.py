@@ -11,6 +11,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from . import __version__
 from .agent_loop import AgentLoop, PromptBlocked
 from .config import Config, LLMProvider, PermissionMode
 from .llm.models import ModelCatalog, resolve_ttl_seconds
@@ -26,7 +27,7 @@ from .slash.loader import SlashCommandIndex, expand_command, load_commands
 from .tools.base import ToolRegistry
 from .trajectory import Trajectory
 
-BANNER = """[bold cyan]codelet[/bold cyan] [dim]v0.1.0 (P5)[/dim]
+BANNER = f"""[bold cyan]codelet[/bold cyan] [dim]v{__version__} (CLI)[/dim]
 Enhanced fork: subagent + parallel + skill + hooks + telemetry + multi-provider.
 
 Built-in commands:
