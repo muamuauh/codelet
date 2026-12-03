@@ -566,21 +566,45 @@ const fmtMs = (ms) => {
   return ms >= 1000 ? (ms / 1000).toFixed(2) + "s" : Math.round(ms) + "ms";
 };
 const fmtUsd = (v) => (v == null ? "n/a" : "$" + Number(v).toFixed(v >= 1 ? 2 : 4));
-const atBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 90;
+const atBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 24;
 let autoFollow = true;
 let scrollRaf = 0;
+let _lastScrollTop = 0;
+let _userScrollLockUntil = 0;
+let _programmaticScroll = false;
+
+function _cancelScrollRaf() {
+  if (scrollRaf) {
+    cancelAnimationFrame(scrollRaf);
+    scrollRaf = 0;
+  }
+}
+
+function _pauseAutoFollow(lockMs = 450) {
+  autoFollow = false;
+  _userScrollLockUntil = Math.max(_userScrollLockUntil, Date.now() + lockMs);
+  _cancelScrollRaf();
+}
+
 function scroll(force = false) {
-  if (force) autoFollow = true;
-  if (!autoFollow) return;
+  if (force) {
+    autoFollow = true;
+    _userScrollLockUntil = 0;
+  }
+  if (!autoFollow || (!force && Date.now() < _userScrollLockUntil)) return;
   const apply = () => {
+    if (!autoFollow || (!force && Date.now() < _userScrollLockUntil)) return;
+    _programmaticScroll = true;
     scroller.scrollTop = scroller.scrollHeight;
+    _lastScrollTop = scroller.scrollTop;
     $("scroll-bottom")?.classList.add("hidden");
+    requestAnimationFrame(() => { _programmaticScroll = false; });
   };
   apply();
   if (!scrollRaf) {
     scrollRaf = requestAnimationFrame(() => {
       scrollRaf = 0;
-      if (autoFollow) apply();
+      if (autoFollow && (force || Date.now() >= _userScrollLockUntil)) apply();
     });
   }
 }
@@ -3494,19 +3518,46 @@ wireResizer("resizer-right", { side: "right", varName: "--insp-w", storageKey: "
     }
   });
 });
+// Any upward wheel / touch scroll immediately releases auto-follow so the
+// first notch of the scroll wheel never twitches back to the bottom.
+scroller.addEventListener("wheel", (e) => {
+  if (e.deltaY < 0) _pauseAutoFollow(600);
+}, { passive: true });
+let _touchStartY = null;
+scroller.addEventListener("touchstart", (e) => {
+  if (e.touches && e.touches.length) _touchStartY = e.touches[0].clientY;
+}, { passive: true });
+scroller.addEventListener("touchmove", (e) => {
+  if (_touchStartY != null && e.touches && e.touches.length) {
+    if (e.touches[0].clientY > _touchStartY + 4) _pauseAutoFollow(600);
+  }
+}, { passive: true });
 scroller.addEventListener("scroll", () => {
-  const dist = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-  autoFollow = dist < 80;
+  const curTop = scroller.scrollTop;
+  const dist = scroller.scrollHeight - curTop - scroller.clientHeight;
+  if (!_programmaticScroll) {
+    if (curTop < _lastScrollTop - 1) {
+      // User scrolled upward (wheel, scrollbar drag, PageUp/ArrowUp)
+      _pauseAutoFollow(450);
+    } else if (dist <= 16 && Date.now() >= _userScrollLockUntil) {
+      // User intentionally returned all the way to the bottom -> re-enable follow
+      autoFollow = true;
+    } else if (dist > 24) {
+      autoFollow = false;
+    }
+  }
+  _lastScrollTop = curTop;
   $("scroll-bottom").classList.toggle("hidden", dist <= 120);
 }, { passive: true });
 $("scroll-bottom").addEventListener("click", () => {
   autoFollow = true;
+  _userScrollLockUntil = 0;
   scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
   $("scroll-bottom").classList.add("hidden");
 });
 if (typeof ResizeObserver === "function") {
   new ResizeObserver(() => {
-    if (autoFollow) scroll();
+    if (autoFollow && Date.now() >= _userScrollLockUntil) scroll();
   }).observe(transcript);
 }
 
