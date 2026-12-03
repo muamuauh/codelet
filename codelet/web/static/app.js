@@ -1056,6 +1056,7 @@ function render(ev) {
       historyViewMode = "flat";
       resetHistoryDays();
       historySessionMeta = { isManaged: false, multiDay: false, totalMessages: 0 };
+      renderHistoryModeBar();
       historyBucketCache.clear();
       historyBucketsGen += 1;
       rememberLastSession(null);
@@ -3141,9 +3142,10 @@ function appendLiveHistory(node, ts, kind, role = null) {
 }
 
 function renderHistoryModeBar({ bucketCount = null } = {}) {
-  const existing = transcript.querySelector(".hist-mode-bar");
+  const host = typeof $ === "function" ? $("hist-mode-bar") : null;
+  if (!host) return;
   if (!activeSession || (historySessionMeta.totalMessages <= 0 && !historySessionMeta.isManaged)) {
-    if (existing) existing.remove();
+    host.classList.add("hidden");
     return;
   }
 
@@ -3161,33 +3163,71 @@ function renderHistoryModeBar({ bucketCount = null } = {}) {
     infoText = currentLang === "en" ? `${total} items` : `共 ${total} 条记录`;
   }
 
-  if (existing) {
-    const infoEl = existing.querySelector(".hist-mode-info");
-    if (infoEl) infoEl.textContent = infoText;
-    existing.querySelectorAll(".hist-mode-btn").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.mode === historyViewMode);
+  const isBucketed = historyViewMode === "day" || historyViewMode === "week";
+  host.classList.remove("hidden");
+
+  let inner = host.querySelector(".hist-mode-inner");
+  if (!inner) {
+    inner = el("div", "hist-mode-inner");
+    inner.appendChild(el("span", "hist-mode-info", infoText));
+
+    const acts = el("div", "hist-mode-actions");
+
+    const searchBtn = el("button", "hist-mode-act-btn", currentLang === "en" ? "Search" : "搜索");
+    searchBtn.type = "button";
+    searchBtn.dataset.act = "search";
+    searchBtn.title = currentLang === "en" ? "Search conversation (Ctrl+Shift+F)" : "搜索当前会话 (Ctrl+Shift+F)";
+    searchBtn.onclick = () => { if (typeof openChatSearch === "function") openChatSearch(); };
+    acts.appendChild(searchBtn);
+
+    const foldBtn = el("button", "hist-mode-act-btn", currentLang === "en" ? "Collapse All" : "全部收起");
+    foldBtn.type = "button";
+    foldBtn.dataset.act = "fold-toggle";
+    foldBtn.onclick = () => {
+      const buckets = [...document.querySelectorAll(".hist-bucket")];
+      if (!buckets.length) return;
+      const anyOpen = buckets.some((b) => b.open);
+      buckets.forEach((b) => { b.open = !anyOpen; });
+      foldBtn.textContent = anyOpen
+        ? (currentLang === "en" ? "Expand All" : "全部展开")
+        : (currentLang === "en" ? "Collapse All" : "全部收起");
+    };
+    acts.appendChild(foldBtn);
+
+    const seg = el("div", "hist-mode-seg");
+    const modes = [
+      ["flat", currentLang === "en" ? "Flat" : "平铺"],
+      ["day", currentLang === "en" ? "By Day" : "按天"],
+      ["week", currentLang === "en" ? "By Week" : "按周"],
+    ];
+    modes.forEach(([m, label]) => {
+      const btn = el("button", "hist-mode-btn" + (historyViewMode === m ? " active" : ""), label);
+      btn.type = "button";
+      btn.dataset.mode = m;
+      btn.onclick = () => setHistoryViewMode(m);
+      seg.appendChild(btn);
     });
-    return;
+    acts.appendChild(seg);
+    inner.appendChild(acts);
+    host.appendChild(inner);
   }
 
-  const bar = el("div", "hist-mode-bar");
-  bar.appendChild(el("span", "hist-mode-info", infoText));
-
-  const seg = el("div", "hist-mode-seg");
-  const modes = [
-    ["flat", currentLang === "en" ? "Flat" : "平铺"],
-    ["day", currentLang === "en" ? "By Day" : "按天"],
-    ["week", currentLang === "en" ? "By Week" : "按周"],
-  ];
-  modes.forEach(([m, label]) => {
-    const btn = el("button", "hist-mode-btn" + (historyViewMode === m ? " active" : ""), label);
-    btn.type = "button";
-    btn.dataset.mode = m;
-    btn.onclick = () => setHistoryViewMode(m);
-    seg.appendChild(btn);
+  const infoEl = inner.querySelector(".hist-mode-info");
+  if (infoEl) infoEl.textContent = infoText;
+  const foldBtn = inner.querySelector('[data-act="fold-toggle"]');
+  if (foldBtn) {
+    foldBtn.classList.toggle("hidden", !isBucketed);
+    if (isBucketed) {
+      const buckets = [...document.querySelectorAll(".hist-bucket")];
+      const anyOpen = buckets.some((b) => b.open);
+      foldBtn.textContent = anyOpen
+        ? (currentLang === "en" ? "Collapse All" : "全部收起")
+        : (currentLang === "en" ? "Expand All" : "全部展开");
+    }
+  }
+  inner.querySelectorAll(".hist-mode-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.mode === historyViewMode);
   });
-  bar.appendChild(seg);
-  transcript.prepend(bar);
 }
 
 async function setHistoryViewMode(mode) {
