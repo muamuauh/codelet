@@ -288,11 +288,11 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
 .mr-fg { fill: none; stroke: var(--ok); stroke-width: 3; stroke-linecap: round; transition: stroke-dashoffset .3s, stroke .2s; }
 
 .tel-wrap { position: relative; display: inline-flex; align-items: center; min-width: 0; flex: 0 1 auto; }
-.tel-pill { height: 30px; display: inline-flex; align-items: center; gap: 7px; padding: 0 9px;
-  border-radius: 999px; border: 1px solid transparent; background: transparent; color: var(--muted);
+.tel-pill { height: 30px; display: inline-flex; align-items: center; gap: 7px; padding: 0 11px;
+  border-radius: 999px; border: 1px solid var(--border); background: var(--panel-2); color: var(--muted);
   font-size: 12.8px; cursor: pointer; white-space: nowrap; min-width: 0; max-width: 100%;
   transition: background .14s, border-color .14s, color .14s; }
-.tel-pill:hover, .tel-pill[aria-expanded="true"] { background: var(--panel-2); border-color: var(--border); color: var(--text); }
+.tel-pill:hover, .tel-pill[aria-expanded="true"] { background: var(--panel-2); border-color: var(--border-strong); color: var(--text); }
 .tel { display: inline-flex; align-items: baseline; gap: 3px; white-space: nowrap; font-size: 12.8px; }
 .tel-short-tok { display: inline-flex; align-items: baseline; gap: 3px; }
 .tel .tl { font-weight: 700; text-transform: uppercase; letter-spacing: .04em; font-size: 11px; color: var(--faint); margin-right: 2px; }
@@ -319,7 +319,6 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
 /* Progressive responsive collapsing inside #topbar so nothing ever clips or disappears */
 @container topbar (max-width: 960px) {
   .tel-turn, .tel-sep { display: none; }
-  .tel-pill { border-color: var(--border); background: var(--panel-2); }
 }
 @container topbar (max-width: 720px) {
   .tel-sess { display: none; }
