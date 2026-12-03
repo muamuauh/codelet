@@ -820,17 +820,23 @@
               <div class="st-opt-row">
                 <div class="st-opt-info"><b>启动时显示</b><small>打开 codelet 时自动恢复上次对话，还是停留在空白主界面</small></div>
                 <select id="st-gen-startup-view" class="st-input st-opt-ctl">
-                  <option value="last_session">恢复上次会话（推荐）</option>
+                  <option value="last_session">恢复上次会话</option>
                   <option value="home">显示空白主界面</option>
                 </select>
               </div>
               <div id="st-gen-autologin-row" class="st-opt-row">
                 <div class="st-opt-info"><b>开机自动静默启动</b><small>开机后自动启动并驻留系统托盘（不弹主窗口），保障定时任务准点触发</small></div>
-                <label class="st-check" style="margin:0;"><input id="st-gen-open-at-login" type="checkbox" /><span>开启</span></label>
+                <label class="toggle-switch" title="开机自动静默启动">
+                  <input id="st-gen-open-at-login" type="checkbox" aria-label="开机自动静默启动" />
+                  <span class="toggle-track"></span>
+                </label>
               </div>
               <div class="st-opt-row">
                 <div class="st-opt-info"><b>系统级唤醒（Windows 任务计划）</b><small>即使彻底退出 codelet，系统也会按计划静默拉起到托盘执行到期定时任务（无需管理员权限）</small></div>
-                <label class="st-check" style="margin:0;"><input id="st-gen-windows-wake" type="checkbox" /><span>开启</span></label>
+                <label class="toggle-switch" title="系统级唤醒（Windows 任务计划）">
+                  <input id="st-gen-windows-wake" type="checkbox" aria-label="系统级唤醒（Windows 任务计划）" />
+                  <span class="toggle-track"></span>
+                </label>
               </div>
               <div class="st-opt-row">
                 <div class="st-opt-info">
