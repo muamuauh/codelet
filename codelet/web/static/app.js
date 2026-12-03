@@ -836,7 +836,86 @@ function addMessage(role, { ts = null, container = null } = {}) {
   return entry;
 }
 function ensureAssistant() { return current || (current = addMessage("assistant")); }
-function clearThinking(a) { const t = a.body.querySelector(".thinking"); if (t) t.remove(); }
+function fmtLiveTokens(n) {
+  const v = Math.max(0, Math.round(Number(n) || 0));
+  if (v < 1000) return String(v);
+  if (v < 100_000) return (v / 1000).toFixed(1).replace(/\.0$/, "") + "k";
+  if (v < 1_000_000) return Math.round(v / 1000) + "k";
+  return (v / 1_000_000).toFixed(1).replace(/\.0$/, "") + "M";
+}
+
+function estimateDeltaTokens(text) {
+  if (!text) return 0;
+  let cjk = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0x2e80 && code <= 0x9fff) cjk++;
+  }
+  return cjk * 0.75 + (text.length - cjk) * 0.25;
+}
+
+function _bumpLiveTokens(a, text) {
+  if (!a || !text) return;
+  a.liveOutTokensFloat = (a.liveOutTokensFloat || 0) + estimateDeltaTokens(text);
+  a.lastTokenAt = Date.now();
+  _refreshLiveThinkingStats(a);
+}
+
+function _liveStatsText(a) {
+  if (!a) return "";
+  const parts = [];
+  const baseTs = a.startedAt || a._thinkStartedAt || 0;
+  if (baseTs) parts.push(fmtLiveElapsed(baseTs));
+  const estOut = Math.round(a.liveOutTokensFloat || 0);
+  const outTok = Math.max(estOut, Number(a.liveOutTokensReal || 0));
+  const inTok = Number(a.liveInTokensReal || 0);
+  if (outTok > 0) {
+    parts.push(`↓ ${fmtLiveTokens(outTok)} tok`);
+  } else if (inTok > 0) {
+    parts.push(`${fmtLiveTokens(inTok)} tok`);
+  }
+  // If waiting on upstream with no new tokens for >15s while thinking, show a subtle hint.
+  const quietMs = a.lastTokenAt ? (Date.now() - a.lastTokenAt) : (baseTs ? Date.now() - baseTs : 0);
+  if (quietMs >= 15000 && a.body && a.body.querySelector(".thinking")) {
+    parts.push(currentLang === "en" ? "waiting…" : "等待响应…");
+  }
+  return parts.join(" · ");
+}
+
+function _refreshLiveThinkingStats(a) {
+  if (!a) return;
+  const stats = _liveStatsText(a);
+  const thinkSpan = a.body?.querySelector(".thinking-stats");
+  if (thinkSpan) thinkSpan.textContent = stats ? ` ${stats}` : "";
+  if (a.traceEl && a.traceEl.classList.contains("running") && a.traceMeta) {
+    a.traceMeta.textContent = stats;
+  }
+}
+
+function _ensureLiveThinkTicker(a) {
+  if (!a || a._thinkTimer) return;
+  if (!a._thinkStartedAt) a._thinkStartedAt = Date.now();
+  a._thinkTimer = setInterval(() => {
+    if (!a || a.finalized || current !== a) {
+      clearInterval(a._thinkTimer);
+      a._thinkTimer = 0;
+      return;
+    }
+    _refreshLiveThinkingStats(a);
+  }, 500);
+}
+
+function _stopLiveThinkTicker(a) {
+  if (a && a._thinkTimer) {
+    clearInterval(a._thinkTimer);
+    a._thinkTimer = 0;
+  }
+}
+
+function clearThinking(a) {
+  const t = a.body.querySelector(".thinking");
+  if (t) t.remove();
+}
 
 function ensureTrace(a, { open = true, running = true } = {}) {
   if (a.traceEl) return a.traceEl;
@@ -888,9 +967,11 @@ function updateTraceSummary(a, { done = false, cancelled = false, showDuration =
       parts.push("执行中…");
     }
     a.traceLabel.textContent = parts.join(" ");
-    a.traceMeta.textContent = fmtLiveElapsed(a.startedAt);
+    a.traceMeta.textContent = _liveStatsText(a) || fmtLiveElapsed(a.startedAt);
+    _ensureLiveThinkTicker(a);
     return;
   }
+  _stopLiveThinkTicker(a);
 
   if (a.thinkCount > 0 && a.toolCount > 0) {
     parts.push(`已完成思考 · 调用 ${a.toolCount} 个工具`);
@@ -1110,6 +1191,7 @@ function render(ev) {
     case "thinking": return onThinking(ev.on);
     case "reasoning_delta": {
       const a = ensureAssistant(); clearThinking(a);
+      _bumpLiveTokens(a, ev.text || "");
       appendTraceThinking(a, ev.text || "", { streaming: true });
       updateTraceSummary(a, { done: false });
       if (atBottom()) scroll();
@@ -1117,6 +1199,7 @@ function render(ev) {
     }
     case "text_delta": {
       const a = ensureAssistant(); clearThinking(a);
+      _bumpLiveTokens(a, ev.text || "");
       a.activeThinkBody = null;
       a.text += ev.text;
       a.bubble.classList.remove("empty-bubble");
@@ -1317,11 +1400,34 @@ function appendCostLimitBanner(turnCost, limitUsd) {
 
 function onThinking(on) {
   const a = ensureAssistant();
-  if (on && !a.body.querySelector(".thinking")) a.body.appendChild(el("div", "thinking", "thinking"));
-  else if (!on) clearThinking(a);
+  if (on) {
+    if (!a.startedAt) a.startedAt = Date.now();
+    let row = a.body.querySelector(".thinking");
+    if (!row) {
+      row = el("div", "thinking");
+      row.appendChild(el("span", "thinking-lbl", "thinking"));
+      row.appendChild(el("span", "thinking-stats mono", ""));
+      a.body.appendChild(row);
+    }
+    _ensureLiveThinkTicker(a);
+    _refreshLiveThinkingStats(a);
+  } else {
+    clearThinking(a);
+  }
 }
 function onTelemetry(ev) {
   const t = ev.turn || {}, s = ev.session || {};
+  if (current && !current.finalized) {
+    if (Number(t.output_tokens || 0) > 0) {
+      current.liveOutTokensReal = Math.max(Number(current.liveOutTokensReal || 0), Number(t.output_tokens || 0));
+      current.liveOutTokensFloat = Math.max(current.liveOutTokensFloat || 0, current.liveOutTokensReal);
+      current.lastTokenAt = Date.now();
+    }
+    if (Number(t.input_tokens || 0) > 0) {
+      current.liveInTokensReal = Number(t.input_tokens || 0);
+    }
+    _refreshLiveThinkingStats(current);
+  }
   const costText = fmtCostWithBasis(s.cost_usd, s.cost_basis);
   const totSessTok = (s.input_tokens || 0) + (s.output_tokens || 0);
   // Compact inline numbers in topbar so narrow panes never clip
