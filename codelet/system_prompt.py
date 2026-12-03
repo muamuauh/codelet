@@ -117,6 +117,20 @@ def environment_section(cwd: str | Path | None = None, shell: str | None = None)
             f"- Working directory: `{here}` ({repo}).\n")
 
 
+def format_mode_notice(permission_mode: str) -> str:
+    """Lightweight runtime mode directive injected into the trailing user turn
+    when permission_mode changes mid-session, so the static system prompt prefix
+    stays immutable and preserves the provider's prompt KV cache."""
+    mode = (permission_mode or "ask").strip().lower()
+    desc = MODE_DESCRIPTIONS.get(mode, "")
+    return (
+        f"<mode_change>\n"
+        f"Permission mode is now **{mode.upper()}** (superseding any earlier mode in the system prompt).\n"
+        f"{desc}\n"
+        f"</mode_change>"
+    )
+
+
 def build_system_prompt(
     registry: ToolRegistry,
     permission_mode: str = "ask",
@@ -127,7 +141,8 @@ def build_system_prompt(
     disabled_skills: "set[str] | None" = None,
 ) -> str:
     tool_list = "\n".join(
-        f"- **{t.name}**: {t.description}" for t in registry.all_tools()
+        f"- **{t.name}**: {t.description}"
+        for t in sorted(registry.all_tools(), key=lambda t: t.name)
     )
 
     # Tell the model which model is serving it, so "what model are you?" gets a

@@ -57,16 +57,28 @@ _PWSH_PRELUDE = ("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
 _PWSH_EPILOGUE = "\nif (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }"
 
 
+_SHELL_CACHE: dict[tuple[str, str, str], tuple[str, str | None]] = {}
+
+
 def resolve_shell() -> tuple[str, str | None]:
     """(kind, executable) for running commands: ("pwsh", path) / ("cmd", None) / ("sh", None)."""
     choice = os.environ.get("CODELET_SHELL", "auto").strip().lower()
+    cache_key = (choice, os.name, os.environ.get("PATH", ""))
+    cached = _SHELL_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     if choice == "pwsh" or (choice == "auto" and os.name == "nt"):
         exe = shutil.which("pwsh")
         if exe:
-            return "pwsh", exe
+            res: tuple[str, str | None] = ("pwsh", exe)
+            _SHELL_CACHE[cache_key] = res
+            return res
     if choice == "sh" or os.name != "nt":
-        return "sh", None
-    return "cmd", None
+        res = ("sh", None)
+    else:
+        res = ("cmd", None)
+    _SHELL_CACHE[cache_key] = res
+    return res
 
 
 def _pwsh_argv(exe: str, command: str) -> list[str]:

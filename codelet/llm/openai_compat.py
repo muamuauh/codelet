@@ -90,6 +90,10 @@ class OpenAICompatClient(LLMClient):
         if base_url:
             kwargs["base_url"] = base_url
         self._client = OpenAI(**kwargs)
+        # Remember per-client unsupported optional hints so we never pay a
+        # failed 400 round-trip more than once per endpoint.
+        self._prompt_cache_key_unsupported = False
+        self._cache_control_unsupported = False
 
     def chat(
         self,
@@ -102,11 +106,21 @@ class OpenAICompatClient(LLMClient):
         on_text: "Callable[[str], None] | None" = None,
         on_reasoning: "Callable[[str], None] | None" = None,
         reasoning_effort: str | None = None,
+        prompt_cache_key: str | None = None,
     ) -> LLMResponse:
         oa_messages: list[dict[str, Any]] = []
         if system:
             oa_messages.append({"role": "system", "content": system})
         oa_messages.extend(self._to_openai_messages(messages))
+
+        use_cc = (
+            not self._cache_control_unsupported
+            and "claude" in (model or "").lower()
+            and bool(oa_messages)
+        )
+        raw_oa_messages = oa_messages
+        if use_cc:
+            oa_messages = self._with_cache_control(oa_messages)
 
         kwargs: dict[str, Any] = {
             "model": model,
@@ -121,6 +135,17 @@ class OpenAICompatClient(LLMClient):
             kwargs["reasoning_effort"] = "none"
         elif eff in ("none", "minimal", "low", "medium", "high", "xhigh"):
             kwargs["reasoning_effort"] = eff
+
+        if prompt_cache_key and not self._prompt_cache_key_unsupported:
+            kwargs["prompt_cache_key"] = prompt_cache_key
+
+        def _strip_optional(kw: dict[str, Any], *, drop_effort: bool = False) -> dict[str, Any]:
+            cleaned = {k: v for k, v in kw.items() if k != "prompt_cache_key"}
+            if use_cc:
+                cleaned["messages"] = raw_oa_messages
+            if drop_effort:
+                cleaned.pop("reasoning_effort", None)
+            return cleaned
 
         if on_text is not None:
             emitted_any = False
@@ -145,9 +170,22 @@ class OpenAICompatClient(LLMClient):
                 # freeze mid-sentence and duplicate output).
                 if emitted_any:
                     raise
-                # Retry streaming without `reasoning_effort` if the model rejected it.
+                # Retry streaming without cache hints if the relay rejected them.
+                if "prompt_cache_key" in kwargs or use_cc:
+                    no_cache_kw = _strip_optional(kwargs, drop_effort=False)
+                    try:
+                        res = self._chat_streaming(no_cache_kw, _tracked_text, on_reasoning=r_cb)
+                        if "prompt_cache_key" in kwargs:
+                            self._prompt_cache_key_unsupported = True
+                        if use_cc:
+                            self._cache_control_unsupported = True
+                        return res
+                    except Exception:
+                        if emitted_any:
+                            raise
+                # Retry streaming without `reasoning_effort` (and cache hints) if rejected.
                 if "reasoning_effort" in kwargs:
-                    fallback_kw = {k: v for k, v in kwargs.items() if k != "reasoning_effort"}
+                    fallback_kw = _strip_optional(kwargs, drop_effort=True)
                     try:
                         return self._chat_streaming(fallback_kw, _tracked_text, on_reasoning=r_cb)
                     except Exception:
@@ -157,7 +195,10 @@ class OpenAICompatClient(LLMClient):
                 # streaming without it before dropping to non-streaming.
                 try:
                     return self._chat_streaming(
-                        kwargs, _tracked_text, on_reasoning=r_cb, include_usage=False
+                        _strip_optional(kwargs, drop_effort=False),
+                        _tracked_text,
+                        on_reasoning=r_cb,
+                        include_usage=False,
                     )
                 except Exception:
                     if emitted_any:
@@ -169,10 +210,21 @@ class OpenAICompatClient(LLMClient):
         try:
             response = self._client.chat.completions.create(**kwargs)
         except Exception:
-            if "reasoning_effort" not in kwargs:
+            if "prompt_cache_key" in kwargs or use_cc:
+                try:
+                    response = self._client.chat.completions.create(**_strip_optional(kwargs, drop_effort=False))
+                    if "prompt_cache_key" in kwargs:
+                        self._prompt_cache_key_unsupported = True
+                    if use_cc:
+                        self._cache_control_unsupported = True
+                except Exception:
+                    if "reasoning_effort" not in kwargs:
+                        raise
+                    response = self._client.chat.completions.create(**_strip_optional(kwargs, drop_effort=True))
+            elif "reasoning_effort" in kwargs:
+                response = self._client.chat.completions.create(**_strip_optional(kwargs, drop_effort=True))
+            else:
                 raise
-            fallback_kw = {k: v for k, v in kwargs.items() if k != "reasoning_effort"}
-            response = self._client.chat.completions.create(**fallback_kw)
         latency_ms = round((time.perf_counter() - started) * 1000.0, 1)
         out = self._to_internal_response(response)
         out.usage["latency_ms"] = latency_ms
@@ -389,16 +441,66 @@ class OpenAICompatClient(LLMClient):
             for t in tools
         ]
 
+    @staticmethod
+    def _with_cache_control(oa_messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Attach Anthropic-style `cache_control: {"type": "ephemeral"}` breakpoints
+        for Claude models routed through OpenAI-compatible gateways (e.g. ZenMux /
+        OpenRouter). Marks the system prompt and the second-to-last message so the
+        prefix stays cached across turns without mutating the original list."""
+        if not oa_messages:
+            return oa_messages
+        out = [dict(m) for m in oa_messages]
+        cc = {"type": "ephemeral"}
+
+        def _mark(idx: int) -> None:
+            msg = out[idx]
+            content = msg.get("content")
+            if isinstance(content, str) and content:
+                msg["content"] = [{"type": "text", "text": content, "cache_control": cc}]
+            elif isinstance(content, list) and content:
+                blocks = [dict(b) if isinstance(b, dict) else b for b in content]
+                for i in range(len(blocks) - 1, -1, -1):
+                    if isinstance(blocks[i], dict) and blocks[i].get("type") == "text":
+                        blocks[i]["cache_control"] = cc
+                        break
+                msg["content"] = blocks
+
+        if out[0].get("role") == "system":
+            _mark(0)
+        # Mark a trailing breakpoint on the penultimate message when present.
+        if len(out) >= 3:
+            _mark(len(out) - 2)
+        return out
+
     @classmethod
     def _to_openai_messages(cls, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        has_any_reasoning = any(
-            isinstance(m.get("content"), list)
+        # Only replay `reasoning_content` for assistant messages in the CURRENT
+        # turn (after the latest real user prompt). Stripping historical turns'
+        # reasoning_content follows DeepSeek/Kimi best practices and avoids
+        # re-sending tens of thousands of stale thinking tokens on long chats.
+        last_real_user_idx = -1
+        for i, m in enumerate(messages):
+            if m.get("role") != "user":
+                continue
+            c = m.get("content")
+            if isinstance(c, str):
+                last_real_user_idx = i
+            elif isinstance(c, list):
+                is_only_tool_results = bool(c) and all(
+                    isinstance(b, dict) and b.get("type") == "tool_result" for b in c
+                )
+                if not is_only_tool_results:
+                    last_real_user_idx = i
+
+        has_current_turn_reasoning = any(
+            idx > last_real_user_idx
+            and m.get("role") == "assistant"
+            and isinstance(m.get("content"), list)
             and any(isinstance(b, dict) and b.get("type") in ("reasoning", "thinking") for b in m["content"])
-            for m in messages
-            if m.get("role") == "assistant"
+            for idx, m in enumerate(messages)
         )
         out: list[dict[str, Any]] = []
-        for msg in messages:
+        for idx, msg in enumerate(messages):
             role = msg.get("role", "user")
             content = msg.get("content")
             if isinstance(content, str):
@@ -411,6 +513,7 @@ class OpenAICompatClient(LLMClient):
                 text_parts: list[str] = []
                 reasoning_parts: list[str] = []
                 tool_calls: list[dict[str, Any]] = []
+                keep_reasoning = idx > last_real_user_idx
                 for block in content:
                     if not isinstance(block, dict):
                         continue
@@ -418,9 +521,10 @@ class OpenAICompatClient(LLMClient):
                     if btype == "text":
                         text_parts.append(block.get("text", ""))
                     elif btype in ("reasoning", "thinking"):
-                        rtxt = block.get("reasoning") or block.get("thinking") or block.get("text") or ""
-                        if isinstance(rtxt, str) and rtxt:
-                            reasoning_parts.append(rtxt)
+                        if keep_reasoning:
+                            rtxt = block.get("reasoning") or block.get("thinking") or block.get("text") or ""
+                            if isinstance(rtxt, str) and rtxt:
+                                reasoning_parts.append(rtxt)
                     elif btype == "tool_use":
                         tool_calls.append({
                             "id": block.get("id", ""),
@@ -437,10 +541,11 @@ class OpenAICompatClient(LLMClient):
                     "role": "assistant",
                     "content": merged_text or None,
                 }
-                if merged_reasoning:
-                    msg_out["reasoning_content"] = merged_reasoning
-                elif tool_calls and has_any_reasoning:
-                    msg_out["reasoning_content"] = ""
+                if keep_reasoning:
+                    if merged_reasoning:
+                        msg_out["reasoning_content"] = merged_reasoning
+                    elif tool_calls and has_current_turn_reasoning:
+                        msg_out["reasoning_content"] = ""
                 if tool_calls:
                     msg_out["tool_calls"] = tool_calls
                 out.append(msg_out)

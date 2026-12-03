@@ -115,6 +115,7 @@ class ConversationContext:
     archived_messages: list[dict[str, Any]] = field(default_factory=list)
     archived_timestamps: list[float] = field(default_factory=list)
     archived_costs: list[float] = field(default_factory=list)
+    _has_explicit_cache: bool = False
     # Receives (model, usage) for LLM calls the context makes itself (L2 summaries),
     # so they show up in telemetry / spend. Wired by AgentLoop.
     usage_sink: "Callable[[str, dict[str, Any]], Any] | None" = None
@@ -262,8 +263,12 @@ class ConversationContext:
         if heuristic >= 500 and total_in < int(heuristic * 0.2):
             return
         self._anchor = (total_in, len(self.messages))
+        # Record timestamp for every successful LLM call (not only when explicit
+        # cache_read/cache_write counters are present) so providers with implicit
+        # prefix caching also benefit from cache-hot L1 deferral.
+        self._last_llm_call_ts = time.time()
         if cache_read > 0 or cache_write > 0:
-            self._last_llm_call_ts = time.time()
+            self._has_explicit_cache = True
 
     def sanitize_tool_pairs(self) -> int:
         """Drop orphaned `tool_result` blocks (whose `tool_use_id` is absent in the
@@ -508,6 +513,11 @@ class ConversationContext:
         cache_hot = ttl > 0 and self._last_llm_call_ts > 0 and (time.time() - self._last_llm_call_ts) < ttl
         if cache_hot:
             hot_clear_at = int(self.config.context_window * min(max(hot_ratio, 0.30), ratio))
+            # Respect an explicit `compact_clear_max_tokens` cap when the provider
+            # has not reported active cache reads/writes (prevents silent deferral
+            # from overriding a 1M-window token cap on uncached calls).
+            if not self._has_explicit_cache and max_cap > 0:
+                hot_clear_at = min(hot_clear_at, max_cap)
             effective_clear_at = max(clear_at, hot_clear_at)
         else:
             effective_clear_at = clear_at

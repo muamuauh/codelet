@@ -29,6 +29,7 @@ import os
 import random
 import re
 import time
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterator, Union
@@ -291,6 +292,17 @@ class AgentLoop:
         # system-prompt index.
         self._disabled_tools: set[str] = set()
         self._disabled_skills: set[str] = set()
+        # Stable prompt-cache routing key (bound to session_id when persisted)
+        # and the permission mode baked into the current static system prompt.
+        self._cache_key: str = uuid.uuid4().hex[:16]
+        self._prompt_mode: str = self.config.permission_mode.value
+        # Optional System-1 fast decision client (e.g. TypeSafe Jev).
+        self.decision_client: Any = None
+        self._turn_effort_override: str | None = None
+        # Duplicate read_file dedup cache: (resolved_path, offset, limit) -> (mtime_ns, size, snippet_len)
+        self._read_file_cache: dict[tuple[str, int, int], tuple[int, int, str]] = {}
+        if not _is_subagent:
+            self.reload_decision_client()
         # Plugin API v2 host wiring. The UI layer (web Connection) sets
         # `prompt_submitter(text, source)` and `plugin_event_sink(frame)`; the CLI
         # leaves them None, so `ctx.submit_prompt` reports False there. Plugin
@@ -389,6 +401,34 @@ class AgentLoop:
         self.last_stop_reason = "done"
         self.last_open_todos = 0
         self.last_auto_continues = 0
+
+        # Optional System-1 (Jev) dynamic reasoning_effort routing for this turn
+        # (never switches the main model mid-session, preserving KV cache).
+        self._turn_effort_override = None
+        dc = self.decision_client
+        if (
+            dc is not None
+            and dc.feature_enabled("dynamic_effort")
+            and (getattr(self.config, "reasoning_effort", "auto") or "auto").lower() == "auto"
+        ):
+            try:
+                res = await asyncio.to_thread(
+                    dc.choose,
+                    f"User task:\n{user_message[:1500]}",
+                    "Estimate the reasoning depth required to handle this request well.",
+                    {
+                        "simple": "Direct Q&A, tiny lookup, typo fix, or one-line explanation",
+                        "standard": "Normal single-file edit, routine feature, or standard debugging",
+                        "deep": "Multi-file architecture design, complex bug hunt, or large refactor",
+                    },
+                )
+                if res is not None and res.confidence >= float(getattr(dc, "confidence_threshold", 0.80)):
+                    if res.value == "simple":
+                        self._turn_effort_override = "low"
+                    elif res.value == "deep":
+                        self._turn_effort_override = "high"
+            except Exception:
+                pass
 
         for _turn in range(self.config.max_turns):
             if self.trajectory is not None:
@@ -868,10 +908,41 @@ class AgentLoop:
         self._tool_middleware = list(parent._tool_middleware)
         self._plugin_commands = dict(parent._plugin_commands)
 
+    def reload_decision_client(self, settings_data: dict[str, Any] | None = None) -> None:
+        """Load or refresh the optional System-1 decision client (Jev)."""
+        try:
+            from .llm.decision import DecisionClient
+            from .settings import load_settings
+            data = settings_data if settings_data is not None else load_settings(self.workspace)
+            self.decision_client = DecisionClient.from_settings(data)
+        except Exception:
+            self.decision_client = None
+        if hasattr(self, "permission_gate") and self.permission_gate is not None:
+            self.permission_gate.decision_client = self.decision_client
+
+    def set_cache_key(self, key: str | None) -> None:
+        """Bind a stable prompt-cache routing key (typically the session id)."""
+        clean = (key or "").strip()
+        if clean:
+            self._cache_key = clean[:64]
+
+    def set_permission_mode(self, mode: PermissionMode | str) -> None:
+        """Switch permission mode while preserving the prompt KV cache.
+
+        When the conversation is still empty, rebuild the static system prompt
+        directly. Once turns exist, keep the static system prompt prefix intact
+        and rely on `_with_mode_notice()` to deliver the mode change in the
+        trailing user message so the cached prefix is not invalidated.
+        """
+        self.config.permission_mode = mode if isinstance(mode, PermissionMode) else PermissionMode(str(mode).lower())
+        if not self.context.messages:
+            self.rebuild_system_prompt()
+
     @_in_workspace
     def rebuild_system_prompt(self) -> None:
         """(Re)build the system prompt from the current registry/mode/model, plus
         any plugin-contributed sections. Callers use this after a runtime switch."""
+        self._prompt_mode = self.config.permission_mode.value
         self.context.set_system_prompt(build_system_prompt(
             self.registry,
             permission_mode=self.config.permission_mode.value,
@@ -1087,10 +1158,89 @@ class AgentLoop:
             self._disabled_skills.add(name)
         self.rebuild_system_prompt()  # skills live in the system prompt index
 
+    def _read_cache_key(self, tool_input: dict[str, Any]) -> tuple[str, int, int] | None:
+        raw_path = str(tool_input.get("path") or "").strip()
+        if not raw_path:
+            return None
+        try:
+            p = Path(raw_path)
+            if not p.is_absolute():
+                p = (self.workspace / p).resolve()
+            else:
+                p = p.resolve()
+        except OSError:
+            return None
+        offset = int(tool_input.get("offset") or 1)
+        limit = int(tool_input.get("limit") or 0)
+        return (str(p), offset, limit)
+
+    def _is_read_still_in_context(self, marker: str) -> bool:
+        """Return True iff the earlier read's content is still present (not cleared by L1)."""
+        if not marker:
+            return False
+        for m in reversed(self.context.messages):
+            if m.get("role") != "user" or not isinstance(m.get("content"), list):
+                continue
+            for blk in m["content"]:
+                if isinstance(blk, dict) and blk.get("type") == "tool_result":
+                    text = str(blk.get("content") or "")
+                    if marker in text and not text.startswith("[cleared"):
+                        return True
+        return False
+
+    def _invalidate_read_cache(self, path_str: str) -> None:
+        if not path_str or not self._read_file_cache:
+            return
+        try:
+            p = Path(path_str)
+            resolved = str((self.workspace / p).resolve() if not p.is_absolute() else p.resolve())
+        except OSError:
+            resolved = path_str
+        for k in [k for k in self._read_file_cache if k[0] == resolved]:
+            self._read_file_cache.pop(k, None)
+
     async def _exec_with_middleware(self, name: str, tool: Any, tool_input: dict[str, Any]) -> ToolResult:
         """Run tool.aexecute through the plugin `wrap_tool` middleware chain."""
         async def base() -> ToolResult:
-            return await tool.aexecute(tool_input)
+            if name == "read_file":
+                key = self._read_cache_key(tool_input)
+                if key is not None and key in self._read_file_cache:
+                    cached_mtime, cached_size, marker = self._read_file_cache[key]
+                    try:
+                        st = Path(key[0]).stat()
+                        if (
+                            st.st_mtime_ns == cached_mtime
+                            and st.st_size == cached_size
+                            and self._is_read_still_in_context(marker)
+                        ):
+                            return ToolResult(
+                                output=(
+                                    f"[unchanged since earlier read in this session — "
+                                    f"content of `{tool_input.get('path')}` (offset={key[1]}, limit={key[2] or 'default'}) "
+                                    "is already in context above]"
+                                )
+                            )
+                    except OSError:
+                        self._read_file_cache.pop(key, None)
+
+            res = await tool.aexecute(tool_input)
+
+            if name == "read_file" and not res.is_error:
+                key = self._read_cache_key(tool_input)
+                if key is not None and len(res.output or "") >= 200:
+                    try:
+                        st = Path(key[0]).stat()
+                        # Pick a distinctive snippet from the read output to detect L1 clearing.
+                        marker = (res.output or "")[:80]
+                        self._read_file_cache[key] = (st.st_mtime_ns, st.st_size, marker)
+                        if len(self._read_file_cache) > 128:
+                            oldest = next(iter(self._read_file_cache))
+                            self._read_file_cache.pop(oldest, None)
+                    except OSError:
+                        pass
+            elif name in ("write_file", "edit_file") and not res.is_error:
+                self._invalidate_read_cache(str(tool_input.get("path") or ""))
+            return res
 
         call_next = base
         for mw in reversed(self._tool_middleware):
@@ -1223,15 +1373,41 @@ class AgentLoop:
             out[-1] = {**last, "content": [*content, {"type": "text", "text": reminder}]}
         return out
 
+    def _with_mode_notice(self, api_messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """When permission_mode changed mid-session without rebuilding the static
+        system prompt, attach a lightweight `<mode_change>` directive to the
+        trailing user message so the cached prefix stays valid."""
+        current = self.config.permission_mode.value
+        if current == self._prompt_mode or not api_messages:
+            return api_messages
+        last = api_messages[-1]
+        if last.get("role") != "user":
+            return api_messages
+        from .system_prompt import format_mode_notice
+        notice = format_mode_notice(current)
+        out = list(api_messages)
+        content = last.get("content")
+        if isinstance(content, str):
+            out[-1] = {**last, "content": f"{content}\n\n{notice}"}
+        elif isinstance(content, list):
+            out[-1] = {**last, "content": [*content, {"type": "text", "text": notice}]}
+        return out
+
     def _chat_blocking(
         self,
         on_text: "Callable[[str], None] | None" = None,
         on_reasoning: "Callable[[str], None] | None" = None,
     ) -> LLMResponse:
-        schemas = [s for s in self.registry.api_schemas()
-                   if s.get("name") not in self._disabled_tools]
+        schemas = sorted(
+            (s for s in self.registry.api_schemas()
+             if s.get("name") not in self._disabled_tools),
+            key=lambda s: str(s.get("name") or ""),
+        )
+        api_msgs = self._with_mode_notice(
+            self._with_todo_reminder(self.context.get_api_messages())
+        )
         kwargs: dict[str, Any] = {
-            "messages": self._with_todo_reminder(self.context.get_api_messages()),
+            "messages": api_msgs,
             "system": self.context.system_prompt,
             "tools": schemas,
             "model": self.config.model,
@@ -1244,9 +1420,11 @@ class AgentLoop:
             has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
             if on_reasoning is not None and ("on_reasoning" in sig.parameters or has_varkw):
                 kwargs["on_reasoning"] = on_reasoning
-            effort = getattr(self.config, "reasoning_effort", "auto")
+            effort = self._turn_effort_override or getattr(self.config, "reasoning_effort", "auto")
             if effort and effort != "auto" and ("reasoning_effort" in sig.parameters or has_varkw):
                 kwargs["reasoning_effort"] = effort
+            if self._cache_key and ("prompt_cache_key" in sig.parameters or has_varkw):
+                kwargs["prompt_cache_key"] = self._cache_key
         except (TypeError, ValueError):
             pass
         return self.client.chat(**kwargs)
