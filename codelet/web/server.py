@@ -1264,7 +1264,7 @@ class Connection:
         # if the turn changed them (`create_tool`, `create_plugin_pack`, `install_skill`, `skill-creator`).
         tools_before = set(run_agent.registry.names())
         skills_before = {(s["name"], s["source"], s.get("category", "")) for s in run_agent.skills_state()}
-        panels_before = [p["id"] for p in run_agent.panels_state()]
+        panels_before = run_agent.panels_state()
         plugins_before = [p["name"] for p in run_agent.plugins_state() if p["enabled"]]
         bg_error: str | None = None
         bg_cancelled = False
@@ -1342,7 +1342,7 @@ class Connection:
                     self.send(self._plugins_frame(run_agent, plugins_after))
                     self.send({"type": "commands", "commands": self._commands_data()})
                 panels_after = run_agent.panels_state()
-                if [p["id"] for p in panels_after] != panels_before:
+                if panels_after != panels_before:
                     self.send({"type": "panels", "panels": panels_after})
                 self.send({"type": "cockpit", **self._cockpit_snapshot()})
                 self.send({
@@ -3926,6 +3926,7 @@ def create_app(
         user_scheduler.load()
         return {
             "jobs": user_scheduler.list_jobs(),
+            "plugin_jobs": app_plugins.collect_schedule_views(),
             "windows_wake": bool(settings.get("windows_wake", False)),
         }
 

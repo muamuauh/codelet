@@ -73,6 +73,7 @@ class PluginPanel:
     render: Callable[[], dict[str, Any]]
     plugin: str = ""
     description: str = ""
+    auto_refresh_seconds: int | None = None
 
 
 PromptMiddleware = Callable[[str], str]
@@ -302,8 +303,17 @@ class PluginContext:
         render: Callable[[], dict[str, Any]],
         *,
         description: str = "",
+        auto_refresh_seconds: int | None = None,
     ) -> None:
-        """Register a dynamic Inspector panel for the Web workbench."""
+        """Register a dynamic Inspector panel for the Web workbench.
+
+        A positive auto_refresh_seconds opts into visible-only, user-adjustable
+        polling instead of plugin-driven pushes. Keep ordinary renders read-only.
+        """
+        if auto_refresh_seconds is not None and (
+            type(auto_refresh_seconds) is not int or auto_refresh_seconds < 1
+        ):
+            raise ValueError("auto_refresh_seconds must be a positive integer")
         pid = panel_id.strip()
         if not pid:
             raise ValueError("panel_id must not be empty")
@@ -314,6 +324,7 @@ class PluginContext:
                 render=render,
                 plugin=self.plugin_name,
                 description=description.strip(),
+                auto_refresh_seconds=auto_refresh_seconds,
             )
         )
 

@@ -44,6 +44,8 @@ CAPABILITIES: frozenset[str] = frozenset({
     "secrets",         # settings_schema type "secret" + ctx.secret(key) / ctx.secret_env({...})
     # v4
     "app_scope",       # setup_app(app): one instance per backend (schedulers, watchers)
+    "app_schedule_view",  # app.register_schedule_view(): read-only schedule metadata
+    "panel_auto_refresh",  # ctx.register_panel(..., auto_refresh_seconds=...)
     "sessions",        # app.session(key, workspace=...): a plugin-owned managed conversation
 })
 

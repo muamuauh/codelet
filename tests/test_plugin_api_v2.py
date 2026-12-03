@@ -200,6 +200,30 @@ def test_refresh_panel_pushes_panel_data():
     assert frames and frames[0]["type"] == "panel_data" and frames[0]["markdown"] == "**hi**"
 
 
+def test_polling_panel_advertises_policy_and_skips_push_render():
+    frames = []
+    calls = []
+
+    class Pn:
+        name = "polling"
+
+        def setup(self, ctx: PluginContext) -> None:
+            def render(params):
+                calls.append(params)
+                return {"markdown": "status"}
+
+            ctx.register_panel("poll", "Status", render, auto_refresh_seconds=60)
+
+    agent = _loop_with(Pn())
+    agent.plugin_event_sink = frames.append
+    assert agent.panels_state()[0]["auto_refresh_seconds"] == 60
+    agent.plugin_refresh_panel("poll")
+    assert calls == frames == []
+    assert agent.render_panel("poll", {"action": "example"})["markdown"] == "status"
+    assert agent.render_panel("poll")["markdown"] == "status"
+    assert calls == [{"action": "example"}, {}]
+
+
 def test_data_dir_is_per_plugin(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
     ctx = PluginContext(ToolRegistry(), plugin_name="my plugin/../x")

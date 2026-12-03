@@ -891,9 +891,15 @@ function _refreshLiveThinkingStats(a) {
   if (!a) return;
   const stats = _liveStatsText(a);
   const thinkSpan = a.body?.querySelector(".thinking-stats");
-  if (thinkSpan) thinkSpan.textContent = stats ? ` ${stats}` : "";
+  const nextThink = stats ? ` ${stats}` : "";
+  if (thinkSpan && thinkSpan.textContent !== nextThink) {
+    thinkSpan.textContent = nextThink;
+  }
   if (a.traceEl && a.traceEl.classList.contains("running") && a.traceMeta) {
-    a.traceMeta.textContent = stats;
+    const nextMeta = stats || fmtLiveElapsed(a.startedAt);
+    if (a.traceMeta.textContent !== nextMeta) {
+      a.traceMeta.textContent = nextMeta;
+    }
   }
 }
 
@@ -1181,8 +1187,8 @@ function render(ev) {
     case "panel_data": return renderPluginPanelData(ev);
     case "panel_refresh": {
       const pid = String(ev.id || "").trim();
-      if (!pid) return;
-      if (isInspectorTabVisible("plugin:" + pid)) {
+      if (!pid || pluginPanelRefreshDefault(pid)) return;
+      if (!document.hidden && isInspectorTabVisible("plugin:" + pid)) {
         requestPluginPanel(pid);
       } else {
         // Sleep while tab is closed/backgrounded; hydrate lazily on next view.
@@ -1810,10 +1816,12 @@ function closeInspector() {
   $("app").classList.remove("insp-open");
   $("toggle-inspector").classList.remove("active");
   closeInspectorAddMenu();
+  stopPluginPanelRefresh();
   try { localStorage.setItem("codelet_insp_open", "0"); } catch (_) {}
 }
 function switchInspectorTab(tab) {
   if (!tab) return;
+  stopPluginPanelRefresh();
   ensureInspectorTabOpen(tab);
   activeInspectorTab = tab;
   try { localStorage.setItem("codelet_insp_tab", tab); } catch (_) {}
@@ -1841,9 +1849,57 @@ function switchInspectorTab(tab) {
 
 // ---------- Dynamic plugin UI panels ----------
 const pluginPanelParams = new Map();
+const pluginPanelRefreshChoices = [0, 15, 30, 60, 120, 300];
+const pluginPanelRefreshPrefs = new Map();
+let pluginPanelRefreshTimer = null;
+
+function pluginPanelRefreshDefault(id) {
+  const seconds = pluginPanelsMeta.find((p) => p.id === id)?.auto_refresh_seconds;
+  return Number.isInteger(seconds) && seconds > 0 ? seconds : 0;
+}
+
+function pluginPanelRefreshDelay(id) {
+  const fallback = pluginPanelRefreshDefault(id);
+  if (!fallback) return 0;
+  let stored = pluginPanelRefreshPrefs.get(id);
+  if (stored === undefined) {
+    try { stored = localStorage.getItem(`codelet_panel_refresh:${id}`); } catch (_) {}
+  }
+  const value = Number(stored);
+  return stored != null && (pluginPanelRefreshChoices.includes(value) || value === fallback) ? value : fallback;
+}
+
+function stopPluginPanelRefresh() {
+  clearTimeout(pluginPanelRefreshTimer);
+  pluginPanelRefreshTimer = null;
+}
+
+function schedulePluginPanelRefresh() {
+  stopPluginPanelRefresh();
+  const id = activeInspectorTab.startsWith("plugin:") ? activeInspectorTab.slice(7) : "";
+  const delay = pluginPanelRefreshDelay(id);
+  if (!delay || document.hidden || !isInspectorTabVisible("plugin:" + id) || ws?.readyState !== 1) return;
+  pluginPanelRefreshTimer = setTimeout(() => {
+    pluginPanelRefreshTimer = null;
+    requestPluginPanel(id);
+  }, Math.min(delay * 1000, 2147483647));
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && activeInspectorTab.startsWith("plugin:")) {
+    const id = activeInspectorTab.slice(7);
+    const pane = document.querySelector(`.insp-pane[data-pane="${CSS.escape(activeInspectorTab)}"] .plugin-pane-body`);
+    if (pane && (!pane.hasChildNodes() || dirtyPluginPanels.has(id))) {
+      if (requestPluginPanel(id)) dirtyPluginPanels.delete(id);
+    }
+  }
+  schedulePluginPanelRefresh();
+});
+window.addEventListener("pagehide", stopPluginPanelRefresh);
+window.addEventListener("pageshow", schedulePluginPanelRefresh);
 
 function requestPluginPanel(panelId, paramsPatch = null, { ephemeral = false } = {}) {
-  if (!panelId) return;
+  if (!panelId || document.hidden || !isInspectorTabVisible("plugin:" + panelId)) return false;
   let cur = pluginPanelParams.get(panelId) || {};
   let sendParams = cur;
   if (paramsPatch && typeof paramsPatch === "object") {
@@ -1854,7 +1910,9 @@ function requestPluginPanel(panelId, paramsPatch = null, { ephemeral = false } =
   }
   const frame = { type: "render_panel", id: panelId };
   if (Object.keys(sendParams).length) frame.params = sendParams;
-  send(frame);
+  const sent = send(frame);
+  schedulePluginPanelRefresh();
+  return sent;
 }
 
 function syncPluginPanels(panels) {
@@ -1916,12 +1974,36 @@ function syncPluginPanels(panels) {
       pane.appendChild(el("div", "plugin-pane-body"));
       insp.appendChild(pane);
     }
+    renderPluginPanelRefreshControl(p.id, pane.querySelector(".changes-bar"));
     if (isInspectorTabVisible(key)) {
       pane.classList.add("active");
       requestPluginPanel(p.id);
     }
   });
   syncInspectorTabsDOM();
+  schedulePluginPanelRefresh();
+}
+
+function renderPluginPanelRefreshControl(id, bar) {
+  bar.querySelector(".plugin-panel-refresh-rate")?.remove();
+  const fallback = pluginPanelRefreshDefault(id);
+  if (!fallback) return;
+  const select = el("select", "pl-sel plugin-panel-refresh-rate");
+  select.setAttribute("aria-label", currentLang === "en" ? "Auto-refresh interval" : "自动刷新间隔");
+  select.title = select.getAttribute("aria-label");
+  [...new Set([...pluginPanelRefreshChoices, fallback])].sort((a, b) => a - b).forEach((seconds) => {
+    const label = seconds ? (currentLang === "en" ? `${seconds}s` : `${seconds} 秒`) : (currentLang === "en" ? "Off" : "关闭");
+    const option = el("option", null, label);
+    option.value = String(seconds);
+    select.appendChild(option);
+  });
+  select.value = String(pluginPanelRefreshDelay(id));
+  select.onchange = () => {
+    pluginPanelRefreshPrefs.set(id, select.value);
+    try { localStorage.setItem(`codelet_panel_refresh:${id}`, select.value); } catch (_) {}
+    schedulePluginPanelRefresh();
+  };
+  bar.insertBefore(select, bar.querySelector("button"));
 }
 
 function renderPluginPanelData(ev) {
@@ -1968,8 +2050,7 @@ function renderPluginPanelData(ev) {
           });
           if (!ok) return;
         }
-        btn.disabled = true;
-        requestPluginPanel(pid, act.params || {}, { ephemeral: true });
+        if (requestPluginPanel(pid, act.params || {}, { ephemeral: true })) btn.disabled = true;
       };
       actBar.appendChild(btn);
     });
@@ -3202,7 +3283,7 @@ setInterval(() => {
     });
   }
   if (current && !current.finalized && current.traceMeta) {
-    current.traceMeta.textContent = fmtLiveElapsed(current.startedAt);
+    _refreshLiveThinkingStats(current);
   }
 }, 1000);
 function modelMetaText() {
@@ -4014,6 +4095,7 @@ function connect() {
     }
   };
   ws.onclose = () => {
+    stopPluginPanelRefresh();
     setConnState("wait");
     if (wsPingTimer) { clearInterval(wsPingTimer); wsPingTimer = null; }
     setTimeout(connect, 1500);
@@ -4931,6 +5013,7 @@ async function triggerQuitApp() {
   const ok = await askConfirm({ title: brandText("停止 codelet 服务？"), message: "将关闭本地后端服务并断开当前页面连接。", okText: "停止服务", danger: true });
   if (!ok) return;
   try { await fetch("/api/shutdown", { method: "POST" }); } catch (_) {}
+  stopPluginPanelRefresh();
   if (ws) { ws.onclose = null; ws.close(); }
   setConnState("err");
   document.body.innerHTML = '<div style="display:grid;place-items:center;height:100vh;font:15px system-ui;color:#888;background:#18191c">codelet server stopped — you can close this tab.</div>';
@@ -8016,10 +8099,10 @@ document.querySelectorAll(".st-cp-preset").forEach((btn) => {
 });
 
 // ═══════════════════════════════════════════════════════════
-// User-level Scheduled Tasks (Cron / Interval / One-shot)
+// Scheduled Tasks (user schedules and read-only plugin views)
 // ═══════════════════════════════════════════════════════════
 function _fmtSchedTime(ts) {
-  if (!ts) return "—";
+  if (ts == null) return "—";
   try {
     const d = new Date(ts * 1000);
     const pad = (n) => String(n).padStart(2, "0");
@@ -8045,12 +8128,13 @@ function _schedExprSummary(job) {
 async function loadSchedules() {
   const data = await safe("/api/schedules");
   const jobs = (data && Array.isArray(data.jobs)) ? data.jobs : [];
-  renderSchedulesList(jobs);
+  const pluginJobs = (data && Array.isArray(data.plugin_jobs)) ? data.plugin_jobs : [];
+  renderSchedulesList(jobs, pluginJobs);
 }
 
-function renderSchedulesList(jobs) {
+function renderSchedulesList(jobs, pluginJobs = []) {
   const cntEl = $("tab-schedules-cnt");
-  const activeCnt = jobs.filter((j) => j && j.enabled).length;
+  const activeCnt = [...jobs, ...pluginJobs].filter((j) => j && j.enabled).length;
   if (cntEl) {
     cntEl.textContent = String(activeCnt);
     cntEl.classList.toggle("hidden", activeCnt === 0);
@@ -8058,7 +8142,7 @@ function renderSchedulesList(jobs) {
   const list = $("sched-list");
   if (!list) return;
   list.innerHTML = "";
-  if (!jobs.length) {
+  if (!jobs.length && !pluginJobs.length) {
     const empty = document.createElement("div");
     empty.className = "muted";
     empty.style.padding = "18px 8px";
@@ -8068,7 +8152,8 @@ function renderSchedulesList(jobs) {
     return;
   }
 
-  for (const job of jobs) {
+  const rows = [...jobs.map((job) => [job, false]), ...pluginJobs.map((job) => [job, true])];
+  for (const [job, pluginOwned] of rows) {
     const card = document.createElement("div");
     card.className = "sched-card" + (job.enabled ? "" : " disabled");
 
@@ -8079,22 +8164,31 @@ function renderSchedulesList(jobs) {
     title.textContent = job.name || job.id;
     const badge = document.createElement("span");
     badge.className = "sched-badge mono";
-    badge.textContent = `${job.mode || "auto"} · ${_schedExprSummary(job)}`;
+    badge.textContent = pluginOwned ? `Plugin: ${job.owner} · ${job.expr}` : `${job.mode || "auto"} · ${_schedExprSummary(job)}`;
     top.appendChild(title);
     top.appendChild(badge);
     card.appendChild(top);
 
-    const promptEl = document.createElement("div");
-    promptEl.className = "sched-prompt";
-    promptEl.textContent = job.prompt || "";
-    card.appendChild(promptEl);
+    if (!pluginOwned) {
+      const promptEl = document.createElement("div");
+      promptEl.className = "sched-prompt";
+      promptEl.textContent = job.prompt || "";
+      card.appendChild(promptEl);
+    }
 
     const meta = document.createElement("div");
     meta.className = "sched-meta mono";
     const nextTxt = job.enabled ? _fmtSchedTime(job.next_run_at) : "已暂停";
-    const lastTxt = job.last_run_at ? `${_fmtSchedTime(job.last_run_at)} (${job.last_status || "ok"})` : "尚未运行";
+    const status = job.last_status || (pluginOwned ? "" : "ok");
+    const hasLast = pluginOwned ? job.last_run_at != null || Boolean(status) : Boolean(job.last_run_at);
+    const lastTxt = hasLast ? `${_fmtSchedTime(job.last_run_at)}${status ? ` (${status})` : ""}` : "尚未运行";
     meta.textContent = `下次: ${nextTxt} · 上次: ${lastTxt}`;
     card.appendChild(meta);
+
+    if (pluginOwned) {
+      list.appendChild(card);
+      continue;
+    }
 
     const acts = document.createElement("div");
     acts.className = "sched-acts";

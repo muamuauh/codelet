@@ -769,6 +769,9 @@ class AgentLoop:
             return
 
         def _push() -> None:
+            panel = self._applied_plugins.panels.get(panel_id)
+            if panel is None or panel.auto_refresh_seconds is not None:
+                return  # Opt-in panels are pulled by the visible Inspector.
             payload = self.render_panel(panel_id)
             if payload is not None:
                 sink({"type": "panel_data", **payload})
@@ -787,6 +790,8 @@ class AgentLoop:
                 "title": p.title,
                 "plugin": p.plugin,
                 "description": p.description,
+                **({"auto_refresh_seconds": p.auto_refresh_seconds}
+                   if p.auto_refresh_seconds is not None else {}),
             }
             for p in self._applied_plugins.panels.values()
         ]

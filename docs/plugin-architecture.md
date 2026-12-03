@@ -309,7 +309,10 @@ v2 在 `PluginContext` 上补齐了"插件能主动做事"和"插件能改外观
 | 聊天通知 | `ctx.notify(msg, level)` | 任意线程安全：经 `AgentLoop._call_in_loop` 用 `call_soon_threadsafe` 切回事件循环 |
 | 后台/定时任务 | `ctx.background(fn, interval=, delay=)` | 托管守护线程，卸载时自动停止；异常每分钟最多报告一次且不打断调度；仅在 `ctx.live`（真实会话）时启动 |
 | 唤醒 Agent | `ctx.submit_prompt(text)` | 仅 Web/桌面：以 `⚙ <插件名>` 身份发起一轮，忙时排队（上限 5）；仍受当前权限模式约束；CLI 返回 False |
-| 面板推送 | `ctx.refresh_panel(id)` | 主动把最新 `render()` 推到右侧 Inspector |
+| 面板推送 | `ctx.refresh_panel(id)` | 主动把最新 `render()` 推到右侧 Inspector（自动刷新面板除外） |
+| 面板自动刷新 | `ctx.register_panel(..., auto_refresh_seconds=60)` | 仅当前可见面板轮询，间隔按面板保存在浏览器中；可以关闭，手动刷新和操作不受影响 |
+
+自动刷新策略放在注册参数中，由 `panels` 帧将 `auto_refresh_seconds` 作为面板元数据发送，而不是放在 `render()` 的返回值中。这样主机无需运行渲染器就能跳过推送。无显式操作参数的 `render()` 应是只读的；自动刷新不会重放按钮操作。旧版本可用 `ctx.has("panel_auto_refresh")` 检测支持。
 | 品牌 | `ctx.set_branding(app_name=, logo_text=/logo_url=, assistant_name=, tagline=, composer_placeholder=, window_title=)` | 改应用名、Logo、窗口标题、托盘提示与 UI 文案中的 "codelet" |
 | 主题 | `ctx.set_theme(tokens, mode="both/light/dark")` | 覆写 `style.css` 的 `--accent` 等设计变量 |
 | 样式 | `ctx.add_css(css)` | 注入样式表 |
@@ -329,6 +332,21 @@ v2 在 `PluginContext` 上补齐了"插件能主动做事"和"插件能改外观
   且列举结束后会 `dispose_all()`。
 - **会话隔离**：会话切到后台后，其插件的 `submit_prompt` / `refresh_panel` 自动失效，不会劫持当前前台视图。
 - **`create_plugin_pack(plugin_source=...)`**：除按 `tools` 规格生成外，也可直接提交完整 `plugin.py`，以使用上述全部能力。
+
+### 在 Schedules 中显示插件任务（只读）
+
+在 `setup_app(app)` 中检查 `app.has("app_schedule_view")`，再调用
+`app.register_schedule_view(fn)`。`fn` 是无参同步函数，每次读取 `GET /api/schedules`
+时调用；应快速返回现有状态，不应启动任务或修改状态。可注册多个读取函数。
+
+函数返回字典列表：`id`（插件内唯一）、`name`、`expr`（仅供显示）为非空字符串，
+`enabled` 为布尔值，`next_run_at` / `last_run_at` 为 Unix epoch 秒数或 `None`，
+`last_status` 为显示文本或 `None`。无效的必填字段会使该行被跳过；无效时间和状态会转为
+`null`。宿主只返回这些字段，并强制设置 `owner`（注册插件名）和 `read_only: true`；
+`id` 为 `plugin:<encoded-owner>:<encoded-local-id>`，重复 ID 保留第一行。
+
+API 将这些行放在单独的 `plugin_jobs` 数组，原有 `jobs` 仍仅包含用户任务。插件停止后
+不再显示其行。注册机制不持久化、不调度、不运行任务；插件行没有运行、暂停或删除控件。
 
 ## 暂不做的事
 

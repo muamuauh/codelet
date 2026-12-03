@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import sys
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import quote
 
 from .. import workspace as _ws
 from .runtime import CAPABILITIES, PLUGIN_API_VERSION, BackgroundTask
@@ -78,6 +80,7 @@ class AppContext:
         self.config = dict(config)
         self.disposers: list[Callable[[], Any]] = []
         self.background_tasks: list[BackgroundTask] = []
+        self._schedule_views: list[Callable[[], list[dict[str, Any]]]] = []
 
     def has(self, capability: str) -> bool:
         return capability in self.capabilities
@@ -123,6 +126,12 @@ class AppContext:
         self.background_tasks.append(task)
         self.disposers.append(task.stop)
         return task.start()
+
+    def register_schedule_view(self, fn: Callable[[], list[dict[str, Any]]]) -> None:
+        """Register a synchronous, read-only provider for the Schedules UI."""
+        if not callable(fn):
+            raise TypeError("schedule view must be callable")
+        self._schedule_views.append(fn)
 
     def on_dispose(self, fn: Callable[[], Any]) -> None:
         self.disposers.append(fn)
@@ -226,12 +235,76 @@ class AppPluginHost:
                 started.append(name)
         return started
 
+    def collect_schedule_views(self) -> list[dict[str, Any]]:
+        """Collect display rows from currently running app plugins only."""
+        jobs: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for owner, entry in self.running.copy().items():
+            ctx = entry["ctx"]
+            rows = []
+            for fn in tuple(ctx._schedule_views):
+                try:
+                    with _ws.use(ctx.workspace):
+                        result = fn()
+                    if type(result) is not list:
+                        continue
+                    for raw in result:
+                        row = _schedule_view_row(owner, raw)
+                        if row is not None:
+                            rows.append(row)
+                except Exception:
+                    # Do not log provider exception details, which may contain secrets.
+                    print(f"[plugin] schedule view for '{owner}' failed", file=sys.stderr)
+            if self.running.get(owner) is not entry:
+                continue
+            for row in rows:
+                if row["id"] not in seen:
+                    seen.add(row["id"])
+                    jobs.append(row)
+        return jobs
+
     def ensure_session(self, owner: str, key: str, *, workspace: Path, title: str | None, mode: str) -> Any:
         return self.managed.ensure(owner, key, workspace=workspace, title=title, mode=mode)
 
     def shutdown(self) -> None:
         for name in list(self.running):
             self.stop(name, forget=False)
+
+
+def _schedule_view_row(owner: str, raw: Any) -> dict[str, Any] | None:
+    from ..secret_store import redact
+
+    if type(raw) is not dict:
+        return None
+
+    def text(key: str, limit: int) -> str:
+        value = raw.get(key)
+        if type(value) is not str:
+            return ""
+        return redact("".join(c for c in value if c.isprintable()).strip())[:limit]
+
+    def timestamp(key: str) -> int | float | None:
+        value = raw.get(key)
+        # JavaScript Date's range, in epoch seconds; reject bool and non-finite values.
+        return value if type(value) in (int, float) and -8.64e12 <= value <= 8.64e12 and math.isfinite(value) else None
+
+    local_id = text("id", 160)
+    name = text("name", 200)
+    expr = text("expr", 300)
+    enabled = raw.get("enabled")
+    if not local_id or not name or not expr or type(enabled) is not bool:
+        return None
+    return {
+        "id": f"plugin:{quote(owner, safe='')}:{quote(local_id, safe='')}",
+        "name": name,
+        "enabled": enabled,
+        "expr": expr,
+        "next_run_at": timestamp("next_run_at"),
+        "last_status": text("last_status", 100) or None,
+        "last_run_at": timestamp("last_run_at"),
+        "owner": owner,
+        "read_only": True,
+    }
 
 
 def _dispose(ctx: AppContext) -> None:

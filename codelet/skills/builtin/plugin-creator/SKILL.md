@@ -94,6 +94,11 @@ only needed for undeclared keys. `"type": "secret"` fields are never in `ctx.con
 ### UI panel (right-hand Inspector tab)
 ```python
 ctx.register_panel("my-panel", "My Panel", render, description="tooltip")
+# Optional: auto_refresh_seconds=60 makes the host poll only while this is
+# the visible active Inspector panel. The user can change the interval or turn
+# it off; manual refresh and explicit actions continue to work. Register the
+# policy here (not in the render result). The host ignores pushes for opt-in
+# panels; all renders without explicit action parameters must be read-only.
 # render() -> one of:
 #   {"markdown": "## Title\n| a | b |\n|---|---|\n| 1 | 2 |"}
 #   {"sections": [{"title": "Prices", "items": [

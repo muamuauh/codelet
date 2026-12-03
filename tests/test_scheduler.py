@@ -263,6 +263,40 @@ def test_web_api_schedules_and_startup_view(tmp_path: Path, monkeypatch: pytest.
     r_list0 = client.get("/api/schedules")
     assert r_list0.status_code == 200
     assert r_list0.json()["jobs"] == []
+    assert r_list0.json()["plugin_jobs"] == []
+
+    from codelet.plugins.app import AppContext
+
+    host = srv_mod.get_app_host()
+    ctx = AppContext(host, "demo", tmp_path, {})
+    assert ctx.has("app_schedule_view")
+
+    def broken():
+        raise RuntimeError("provider failure")
+
+    ctx.register_schedule_view(broken)
+    ctx.register_schedule_view(lambda: {"not": "a list"})
+    row = {
+        "id": "nightly", "name": " Nightly\x00 ", "expr": "nightly", "enabled": True,
+        "next_run_at": float("nan"), "last_status": "ok", "last_run_at": 1700000000,
+        "owner": "spoofed", "read_only": False, "prompt": "do not expose",
+    }
+    ctx.register_schedule_view(lambda: [None, {}, dict(row, enabled="false"), row, row])
+    host.running["demo"] = {"ctx": ctx}
+    data = client.get("/api/schedules").json()
+    assert data["jobs"] == []
+    assert data["plugin_jobs"] == [{
+        "id": "plugin:demo:nightly", "name": "Nightly", "expr": "nightly", "enabled": True,
+        "next_run_at": None, "last_status": "ok", "last_run_at": 1700000000,
+        "owner": "demo", "read_only": True,
+    }]
+    url = "/api/schedules/plugin:demo:nightly"
+    assert client.patch(url, json={"enabled": False}).status_code == 404
+    assert client.post(url + "/run").status_code == 404
+    assert client.delete(url).status_code == 404
+    assert not (tmp_path / "schedules.json").exists()
+    host.stop("demo", forget=False)
+    assert client.get("/api/schedules").json()["plugin_jobs"] == []
 
     r_create = client.post("/api/schedules", json={
         "name": "API Cron Job",
