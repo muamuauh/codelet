@@ -2081,10 +2081,16 @@ class Connection:
                 cfg.compact_threshold_ratio = max(0.3, min(0.95, float(new_settings["compact_threshold_ratio"])))
         if new_settings.get("compact_keep_recent") is not None:
             with contextlib.suppress(TypeError, ValueError):
-                cfg.compact_keep_recent = max(1, int(new_settings["compact_keep_recent"]))
+                cfg.compact_keep_recent = max(1, min(100, int(new_settings["compact_keep_recent"])))
+        if new_settings.get("compact_keep_recent_tokens") is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                cfg.compact_keep_recent_tokens = max(0, min(500_000, int(new_settings["compact_keep_recent_tokens"])))
+        if new_settings.get("compact_clear_max_tokens") is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                cfg.compact_clear_max_tokens = max(0, min(1_000_000, int(new_settings["compact_clear_max_tokens"])))
         if new_settings.get("max_context_messages") is not None:
             with contextlib.suppress(TypeError, ValueError):
-                cfg.max_context_messages = max(40, min(2000, int(new_settings["max_context_messages"])))
+                cfg.max_context_messages = max(40, min(4000, int(new_settings["max_context_messages"])))
         if new_settings.get("subagent_max_turns") is not None:
             with contextlib.suppress(TypeError, ValueError):
                 cfg.subagent_max_turns = max(1, min(100, int(new_settings["subagent_max_turns"])))
@@ -3019,6 +3025,16 @@ def create_app(
                 else c.compact_threshold_ratio
             ),
             "compact_keep_recent": int(settings.get("compact_keep_recent") or c.compact_keep_recent),
+            "compact_keep_recent_tokens": int(
+                settings.get("compact_keep_recent_tokens")
+                if settings.get("compact_keep_recent_tokens") is not None
+                else c.compact_keep_recent_tokens
+            ),
+            "compact_clear_max_tokens": int(
+                settings.get("compact_clear_max_tokens")
+                if settings.get("compact_clear_max_tokens") is not None
+                else c.compact_clear_max_tokens
+            ),
             "max_context_messages": int(settings.get("max_context_messages") or c.max_context_messages),
             "subagent_max_turns": int(settings.get("subagent_max_turns") or c.subagent_max_turns),
             "subagent_max_depth": int(
@@ -3172,8 +3188,10 @@ def create_app(
             "auto_continue_max": (0, 50),
             "max_tokens": (256, 131072),
             "context_window": (4096, 2_000_000),
-            "compact_keep_recent": (1, 50),
-            "max_context_messages": (40, 2000),
+            "compact_keep_recent": (1, 100),
+            "compact_keep_recent_tokens": (0, 500_000),
+            "compact_clear_max_tokens": (0, 1_000_000),
+            "max_context_messages": (40, 4000),
             "subagent_max_turns": (1, 100),
             "subagent_max_depth": (0, 5),
             "subagent_max_summary_chars": (500, 32000),

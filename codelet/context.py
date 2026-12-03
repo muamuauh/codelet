@@ -528,16 +528,11 @@ class ConversationContext:
         # the model is actively working with).
         #
         # When to clear: only once those clearable outputs add up to a worthwhile
-        # batch. Clearing whenever the total is over the line made a context whose
-        # non-tool bulk already exceeds `clear_at` clear the single output that just
-        # left the protected window after EVERY tool call -- the model then re-read
-        # that file (thrash), and each clear rewrote a recently cached message.
-        # Measuring the clearable outputs themselves (not two totals, which mix the
-        # provider count with the ~2x lower heuristic) keeps this stable.
+        # batch (`clear_at // 4`), avoiding frequent small prefix-breaking clears.
         if not count_hit and self.estimate_tokens() > effective_clear_at:
             keep = self.config.compact_clear_keep_tokens
-            keep = clear_at // 4 if keep is None else max(0, int(keep))
-            stop = self._recent_budget_start(self._tail_start(), keep)
+            keep = (clear_at * 3) // 10 if keep is None else max(0, int(keep))
+            stop = self._recent_budget_start(self._tail_start(use_token_budget=False), keep)
             if self._clearable_tokens(stop) >= max(1, clear_at // 8):
                 n = self._clear_old_tool_results(stop)
                 self.cleared_results += n
@@ -578,11 +573,39 @@ class ConversationContext:
         self._anchor = None
         return True
 
-    def _tail_start(self) -> int:
-        """Index where the always-kept tail begins, never on a tool_result."""
-        start = max(1, len(self.messages) - max(2, self.config.compact_keep_recent))
+    def _tail_start(self, *, use_token_budget: bool = True) -> int:
+        """Index where the always-kept tail begins, never on a tool_result.
+
+        Always keeps at least `compact_keep_recent` messages. On real-sized
+        context windows (>= 32K) with `compact_keep_recent_tokens > 0`, extends
+        the preserved tail further back within `min(budget, 20% of window)`
+        while leaving at least the older half of the conversation to summarize,
+        so L2 drops context gently (~15-25%) instead of cliff-dropping to ~1-2%.
+        """
+        n = len(self.messages)
+        keep_n = max(2, self.config.compact_keep_recent)
+        start = max(1, n - keep_n)
         if start > 1 and _is_tool_result_turn(self.messages[start]):
             start -= 1                                  # keep the tool_use with its result
+
+        token_budget = int(getattr(self.config, "compact_keep_recent_tokens", 0) or 0)
+        if use_token_budget and token_budget > 0 and self.config.context_window >= 32_000 and start > 3:
+            cap = min(token_budget, int(self.config.context_window * 0.20))
+            # Never expand so far back that fewer than 2 middle messages remain.
+            min_start = max(3, n // 3)
+            used = sum(approx_tokens(_render_message(m)) for m in self.messages[start:])
+            cand = start
+            while cand > min_start and used < cap:
+                prev = cand - 1
+                step_from = prev - 1 if (prev > 1 and _is_tool_result_turn(self.messages[prev])) else prev
+                if step_from < min_start:
+                    break
+                chunk_tok = sum(approx_tokens(_render_message(m)) for m in self.messages[step_from:cand])
+                if used + chunk_tok > cap:
+                    break
+                used += chunk_tok
+                cand = step_from
+            start = cand
         return start
 
     def _clearable_tokens(self, stop: int) -> int:

@@ -49,7 +49,7 @@ class Config:
     stream: bool = True
 
     # Context
-    max_context_messages: int = 400             # L3 hard ceiling (1 tool step = 2 msgs)
+    max_context_messages: int = 800             # L3 hard ceiling (1 tool step = 2 msgs)
     max_output_chars: int = 16_000              # L0: longer tool outputs spill to a temp file
 
     # SubAgent (`task` tool)
@@ -68,18 +68,21 @@ class Config:
     # cli._build_config: `context_window` and `compact_model` follow the model.
     context_window: int = 200_000               # tokens; sonnet-4-5 default
     compact_clear_ratio: float = 0.5            # L1: clear old tool outputs past ratio * window
-    compact_clear_max_tokens: int = 80_000      # L1: absolute ceiling so 1M-window models don't bloat to 500K
+    compact_clear_max_tokens: int = 250_000     # L1: absolute ceiling so 1M-window models use ~25% before L1 clears
     compact_cache_ttl_seconds: int = 270        # L1: defer prefix-breaking clears while prompt cache is hot (<5m)
     compact_hot_clear_ratio: float = 0.60       # L1: hot-cache safety ceiling before forcing L1 clear
     compact_clear_min_chars: int = 1_500        # L1: only outputs longer than this are cleared
     # L1: also keep the newest tool outputs up to this many (heuristic) tokens beyond
     # the always-kept tail, so a batch clear doesn't wipe what the model is working
-    # with. None = a quarter of the L1 threshold; 0 = keep only the tail.
+    # with. None = half of the L1 threshold; 0 = keep only the tail.
     compact_clear_keep_tokens: int | None = None
     compact_threshold_ratio: float = 0.75       # L2: summarize past ratio * window
-    compact_keep_recent: int = 4                # last N messages always preserved
+    compact_keep_recent: int = 16               # last N messages always preserved verbatim
+    # L2: gentle sliding tail token budget (for real >=32K windows) so L2 drops
+    # context smoothly to ~15-25% instead of cliff-dropping to 1-2%. 0 = count-only.
+    compact_keep_recent_tokens: int = 60_000
     compact_model: str = "claude-haiku-4-5"     # cheap summarizer
-    compact_summary_target_tokens: int = 1_000  # seven structured sections; was 500 as free prose
+    compact_summary_target_tokens: int = 2_000  # seven structured sections
 
     # Hooks (P4): keyed by event name -> list of {"matcher": "...", "command": "..."}
     hooks: dict[str, list[dict[str, str]]] = field(default_factory=dict)

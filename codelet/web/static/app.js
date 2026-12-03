@@ -4798,8 +4798,10 @@ function populateGeneralSettings(gen) {
   if ($("st-gen-max-tokens")) $("st-gen-max-tokens").value = g.max_tokens ?? 8192;
   if ($("st-gen-ctx-win")) $("st-gen-ctx-win").value = g.context_window ?? 200000;
   if ($("st-gen-compact-ratio")) $("st-gen-compact-ratio").value = g.compact_threshold_ratio ?? 0.75;
-  if ($("st-gen-keep-recent")) $("st-gen-keep-recent").value = g.compact_keep_recent ?? 4;
-  if ($("st-gen-max-ctx-msgs")) $("st-gen-max-ctx-msgs").value = g.max_context_messages ?? 400;
+  if ($("st-gen-keep-recent")) $("st-gen-keep-recent").value = g.compact_keep_recent ?? 16;
+  if ($("st-gen-keep-recent-tok")) $("st-gen-keep-recent-tok").value = g.compact_keep_recent_tokens ?? 60000;
+  if ($("st-gen-clear-max-tok")) $("st-gen-clear-max-tok").value = g.compact_clear_max_tokens ?? 250000;
+  if ($("st-gen-max-ctx-msgs")) $("st-gen-max-ctx-msgs").value = g.max_context_messages ?? 800;
   if ($("st-gen-sub-turns")) $("st-gen-sub-turns").value = g.subagent_max_turns ?? 20;
   if ($("st-gen-sub-depth")) $("st-gen-sub-depth").value = g.subagent_max_depth ?? 2;
   if ($("st-gen-sub-summary")) $("st-gen-sub-summary").value = g.subagent_max_summary_chars ?? 8000;
@@ -5590,6 +5592,8 @@ $("st-gen-save")?.addEventListener("click", async () => {
       context_window: Number($("st-gen-ctx-win").value),
       compact_threshold_ratio: Number($("st-gen-compact-ratio").value),
       compact_keep_recent: Number($("st-gen-keep-recent").value),
+      compact_keep_recent_tokens: Number($("st-gen-keep-recent-tok")?.value ?? 60000),
+      compact_clear_max_tokens: Number($("st-gen-clear-max-tok")?.value ?? 250000),
       max_context_messages: Number($("st-gen-max-ctx-msgs").value),
       subagent_max_turns: Number($("st-gen-sub-turns").value),
       subagent_max_depth: Number($("st-gen-sub-depth").value),
@@ -7302,3 +7306,25 @@ if (typeof setBusy === "function") {
     return _origSetBusy.apply(this, arguments);
   };
 }
+
+
+// Compaction strategy one-click presets in General Settings
+const _COMPACT_PRESETS = {
+  saving:   { ratio: 0.65, keep_recent: 8,  keep_tok: 25000,  clear_max: 120000, max_msgs: 500, label: "省钱激进" },
+  balanced: { ratio: 0.75, keep_recent: 16, keep_tok: 60000,  clear_max: 250000, max_msgs: 800, label: "均衡（推荐）" },
+  gentle:   { ratio: 0.85, keep_recent: 24, keep_tok: 120000, clear_max: 450000, max_msgs: 1200, label: "长记忆温和" },
+};
+document.querySelectorAll(".st-cp-preset").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const p = _COMPACT_PRESETS[btn.dataset.cp];
+    if (!p) return;
+    if ($("st-gen-compact-ratio")) $("st-gen-compact-ratio").value = String(p.ratio);
+    if ($("st-gen-keep-recent")) $("st-gen-keep-recent").value = String(p.keep_recent);
+    if ($("st-gen-keep-recent-tok")) $("st-gen-keep-recent-tok").value = String(p.keep_tok);
+    if ($("st-gen-clear-max-tok")) $("st-gen-clear-max-tok").value = String(p.clear_max);
+    if ($("st-gen-max-ctx-msgs")) $("st-gen-max-ctx-msgs").value = String(p.max_msgs);
+    if (typeof setGeneralFeedback === "function") {
+      setGeneralFeedback(`已填入「${p.label}」预设参数，点击「保存通用设置」生效。`, "ok");
+    }
+  });
+});

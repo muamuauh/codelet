@@ -784,12 +784,28 @@
                   <input id="st-gen-compact-ratio" class="st-input mono" type="number" min="0.3" max="0.95" step="0.05" />
                 </div>
                 <div class="st-field">
+                  <label class="st-lbl">压缩策略一键预设</label>
+                  <div class="st-compact-presets" style="display:flex;gap:6px;flex-wrap:wrap;">
+                    <button type="button" class="btn ghost sm st-cp-preset" data-cp="saving">省钱激进</button>
+                    <button type="button" class="btn ghost sm st-cp-preset" data-cp="balanced">均衡（推荐）</button>
+                    <button type="button" class="btn ghost sm st-cp-preset" data-cp="gentle">长记忆温和</button>
+                  </div>
+                </div>
+                <div class="st-field">
                   <label class="st-lbl" for="st-gen-keep-recent" data-i18n="st.gen.keep_recent">压缩保留最近消息数 (compact_keep_recent)</label>
-                  <input id="st-gen-keep-recent" class="st-input mono" type="number" min="1" max="50" />
+                  <input id="st-gen-keep-recent" class="st-input mono" type="number" min="1" max="100" />
+                </div>
+                <div class="st-field">
+                  <label class="st-lbl" for="st-gen-keep-recent-tok">L2 尾部 Token 预算 (compact_keep_recent_tokens)</label>
+                  <input id="st-gen-keep-recent-tok" class="st-input mono" type="number" min="0" max="500000" step="5000" />
+                </div>
+                <div class="st-field">
+                  <label class="st-lbl" for="st-gen-clear-max-tok">L1 工具清理上限 (compact_clear_max_tokens，0=不限)</label>
+                  <input id="st-gen-clear-max-tok" class="st-input mono" type="number" min="0" max="1000000" step="10000" />
                 </div>
                 <div class="st-field">
                   <label class="st-lbl" for="st-gen-max-ctx-msgs" data-i18n="st.gen.max_ctx_msgs">上下文消息条数上限 (max_context_messages)</label>
-                  <input id="st-gen-max-ctx-msgs" class="st-input mono" type="number" min="40" max="2000" step="20" />
+                  <input id="st-gen-max-ctx-msgs" class="st-input mono" type="number" min="40" max="4000" step="40" />
                 </div>
                 <div class="st-field">
                   <label class="st-lbl" for="st-gen-cache-ttl" data-i18n="st.gen.cache_ttl">模型目录缓存时间（秒）</label>
