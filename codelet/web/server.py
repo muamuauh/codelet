@@ -359,6 +359,7 @@ _BUILTIN_SLASH_COMMANDS: list[dict[str, str]] = [
     {"name": "cockpit", "description": "Open the Cockpit monitoring drawer (`/cockpit refresh`)", "source": "builtin"},
     {"name": "diff", "description": "Open workspace Git Changes & Diff drawer", "source": "builtin"},
     {"name": "todos", "description": "Open the live Tasks checklist drawer", "source": "builtin"},
+    {"name": "schedule", "description": "Open the Schedules (Cron / reminders) drawer", "source": "builtin"},
     {"name": "cost", "description": "Show session, today & 7-day token and cost usage", "source": "builtin"},
     {"name": "install", "description": "Install a Skill from a GitHub URL (`/install <url> [--global] [--plugin <pack>]`)", "source": "builtin"},
     {"name": "export", "description": "Download the current conversation as Markdown", "source": "builtin"},
@@ -1668,6 +1669,10 @@ class Connection:
             self.send({"type": "ui_action", "open_drawer": "tasks"})
             self.send({"type": "turn_done"})
             return
+        if name == "schedule":
+            self.send({"type": "ui_action", "open_drawer": "schedules"})
+            self.send({"type": "turn_done"})
+            return
         if name == "cockpit":
             self.send({"type": "ui_action", "open_drawer": "cockpit"})
             await self._send_cockpit(force_balance=("refresh" in rest.lower()))
@@ -2865,6 +2870,39 @@ def create_app(
                 pass
             await asyncio.sleep(interval)
 
+    from ..scheduler import UserScheduler, sync_windows_wake_task
+    user_scheduler = UserScheduler()
+
+    def _broadcast_all(frame: dict[str, Any]) -> None:
+        for conn in list(connections):
+            with contextlib.suppress(Exception):
+                conn.send(frame)
+
+    def _fire_user_schedule(job: Any) -> None:
+        ws_dir = Path(job.workspace) if (job.workspace and Path(job.workspace).is_dir()) else Path.cwd()
+        ms = managed.ensure(
+            "scheduler",
+            job.id,
+            workspace=ws_dir,
+            title=f"⏰ {job.name}",
+            mode=job.mode or "auto",
+        )
+        ms._note(f"定时任务触发：{job.name} ({job.kind}: {job.expr})", "info", "scheduler")
+        ms.submit(job.prompt, source=f"schedule:{job.id}")
+        user_scheduler.mark_result(job.id, ok=True)
+        _broadcast_all({"type": "schedules_changed"})
+
+    user_scheduler.set_on_fire(_fire_user_schedule)
+
+    async def _user_scheduler_loop() -> None:
+        while True:
+            try:
+                user_scheduler.load()
+                user_scheduler.tick()
+            except Exception as exc:
+                print(f"[scheduler] tick error: {exc}", file=sys.stderr)
+            await asyncio.sleep(15)
+
     @contextlib.asynccontextmanager
     async def _lifespan(_app: FastAPI):
         managed.bind(asyncio.get_running_loop())
@@ -2878,9 +2916,13 @@ def create_app(
         task: asyncio.Task[None] | None = None
         if auto_refresh_enabled:
             task = asyncio.create_task(_periodic_refresh_loop())
+        sched_task: asyncio.Task[None] = asyncio.create_task(_user_scheduler_loop())
         try:
             yield
         finally:
+            sched_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await sched_task
             with contextlib.suppress(Exception):
                 app_plugins.shutdown()
             with contextlib.suppress(Exception):
@@ -3092,6 +3134,8 @@ def create_app(
             ),
             "models_auto_refresh": bool(settings.get("models_auto_refresh", True)),
             "models_cache_ttl": int(resolve_ttl_seconds(settings)),
+            "startup_view": str(settings.get("startup_view") or "last_session").strip().lower(),
+            "windows_wake": bool(settings.get("windows_wake", False)),
         }
         def _decision_model_view() -> dict[str, Any]:
             from ..llm.decision import normalize_decision_config, resolve_decision_credentials
@@ -3261,6 +3305,17 @@ def create_app(
             if cb_val not in ("ask", "tray", "quit"):
                 return JSONResponse({"ok": False, "error": f"Invalid close_behavior: {cb_val}"}, status_code=400)
             user_raw["close_behavior"] = cb_val
+        if "startup_view" in body and body["startup_view"] not in (None, ""):
+            sv_val = str(body["startup_view"]).strip().lower()
+            if sv_val not in ("last_session", "home"):
+                return JSONResponse({"ok": False, "error": f"Invalid startup_view: {sv_val}"}, status_code=400)
+            user_raw["startup_view"] = sv_val
+        if "windows_wake" in body:
+            ww_val = bool(body.get("windows_wake"))
+            wake_res = sync_windows_wake_task(ww_val)
+            if ww_val and not wake_res.get("ok"):
+                return JSONResponse({"ok": False, "error": wake_res.get("error") or "Failed to register Windows wake task"}, status_code=400)
+            user_raw["windows_wake"] = ww_val
         if "language" in body and body["language"] not in (None, ""):
             lang_val = str(body["language"]).strip().lower()
             if lang_val not in ("zh", "en"):
@@ -3863,7 +3918,71 @@ def create_app(
             "managed": managed.state(),          # plugin-owned sessions: busy / attention / unread
             "last_session_id": last_sid,
             "last_session_explicit": last_explicit,
+            "startup_view": str(settings.get("startup_view") or "last_session").strip().lower(),
         }
+
+    @app.get("/api/schedules")
+    def api_list_schedules() -> dict[str, Any]:
+        user_scheduler.load()
+        return {
+            "jobs": user_scheduler.list_jobs(),
+            "windows_wake": bool(settings.get("windows_wake", False)),
+        }
+
+    @app.post("/api/schedules")
+    async def api_create_schedule(request: Request) -> Any:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "Body must be an object"}, status_code=400)
+        try:
+            job = user_scheduler.create_job(
+                name=str(body.get("name") or ""),
+                kind=str(body.get("kind") or "cron"),
+                expr=str(body.get("expr") or ""),
+                prompt=str(body.get("prompt") or ""),
+                workspace=str(body.get("workspace") or os.getcwd()),
+                mode=str(body.get("mode") or "auto"),
+                enabled=bool(body.get("enabled", True)),
+                missed_grace_minutes=int(body.get("missed_grace_minutes", 60)),
+            )
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        _broadcast_all({"type": "schedules_changed"})
+        return {"ok": True, "job": job.to_dict(), "jobs": user_scheduler.list_jobs()}
+
+    @app.patch("/api/schedules/{job_id}")
+    async def api_update_schedule(job_id: str, request: Request) -> Any:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "Body must be an object"}, status_code=400)
+        try:
+            job = user_scheduler.update_job(job_id, body)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        if job is None:
+            return JSONResponse({"ok": False, "error": f"Schedule not found: {job_id}"}, status_code=404)
+        _broadcast_all({"type": "schedules_changed"})
+        return {"ok": True, "job": job.to_dict(), "jobs": user_scheduler.list_jobs()}
+
+    @app.delete("/api/schedules/{job_id}")
+    def api_delete_schedule(job_id: str) -> Any:
+        if not user_scheduler.delete_job(job_id):
+            return JSONResponse({"ok": False, "error": f"Schedule not found: {job_id}"}, status_code=404)
+        _broadcast_all({"type": "schedules_changed"})
+        return {"ok": True, "jobs": user_scheduler.list_jobs()}
+
+    @app.post("/api/schedules/{job_id}/run")
+    def api_run_schedule_now(job_id: str) -> Any:
+        job = user_scheduler.run_now(job_id)
+        if job is None:
+            return JSONResponse({"ok": False, "error": f"Schedule not found: {job_id}"}, status_code=404)
+        return {"ok": True, "job": job.to_dict(), "jobs": user_scheduler.list_jobs()}
 
     from collections import OrderedDict as _OrderedDict
     _transcript_cache: "_OrderedDict[str, tuple[Any, list[dict[str, Any]], bool]]" = _OrderedDict()

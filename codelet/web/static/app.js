@@ -15,12 +15,16 @@ function rememberLastSession(id) {
 }
 function tryAutoResumeLastSession() {
   if (autoResumeDone || !wsHandshakeReady || !lastSessionsPayload) return;
-  if (activeSession || busy || transcript.children.length > 0) {
+  // Don't let onCockpit's empty brand-new session_id block auto-resume; only
+  // skip if the user already has rendered messages or an active turn running.
+  if (busy || transcript.children.length > 0) {
     autoResumeDone = true;
     return;
   }
   autoResumeDone = true;
   const s = lastSessionsPayload;
+  if (s.startup_view === "home") return;
+
   const available = new Set();
   if (Array.isArray(s.groups)) {
     s.groups.forEach((g) => (g.sessions || []).forEach((x) => { if (x && x.id) available.add(x.id); }));
@@ -31,18 +35,19 @@ function tryAutoResumeLastSession() {
   if (!available.size) return;
 
   let targetId = null;
+  let localSaved = null;
+  try { localSaved = localStorage.getItem("codelet_last_session"); } catch (_) {}
+
   if (s.last_session_id && available.has(s.last_session_id)) {
     targetId = s.last_session_id;
-  } else if (!s.last_session_explicit) {
-    let localSaved = null;
-    try { localSaved = localStorage.getItem("codelet_last_session"); } catch (_) {}
-    if (localSaved && available.has(localSaved)) {
-      targetId = localSaved;
-    } else if (Array.isArray(s.global) && s.global[0] && s.global[0].id && available.has(s.global[0].id)) {
-      targetId = s.global[0].id;
-    } else if (Array.isArray(s.project) && s.project[0] && s.project[0].id && available.has(s.project[0].id)) {
-      targetId = s.project[0].id;
-    }
+  } else if (localSaved && available.has(localSaved)) {
+    targetId = localSaved;
+  } else if (Array.isArray(s.global) && s.global[0] && s.global[0].id && available.has(s.global[0].id)) {
+    targetId = s.global[0].id;
+  } else if (Array.isArray(s.project) && s.project[0] && s.project[0].id && available.has(s.project[0].id)) {
+    targetId = s.project[0].id;
+  } else if (Array.isArray(s.managed) && s.managed[0] && s.managed[0].id && available.has(s.managed[0].id)) {
+    targetId = s.managed[0].id;
   }
   if (targetId) {
     activeSession = targetId;
@@ -1167,6 +1172,10 @@ function render(ev) {
     case "cockpit": return onCockpit(ev);
     case "panels": return syncPluginPanels(ev.panels || []);
     case "managed_sessions": return onManagedSessions(ev);
+    case "schedules_changed": {
+      if (typeof loadSchedules === "function") loadSchedules();
+      return;
+    }
     case "plugin_note": return addPluginNote(ev);
     case "external_prompt": return onExternalPrompt(ev);
     case "panel_data": return renderPluginPanelData(ev);
@@ -1587,11 +1596,12 @@ async function downloadMarkdown(filename, content) {
 
 // ---------- inspector drawer (dynamic closable tabs + auto-wake + idle sleep) ----------
 const BUILTIN_INSPECTOR_TABS = [
-  { id: "cockpit", label: "Cockpit", labelZh: "Cockpit 仪表盘" },
-  { id: "btw",     label: "Side /btw", labelZh: "Side /btw 旁枝提问" },
-  { id: "plan",    label: "Plan", labelZh: "Plan 计划文档" },
-  { id: "tasks",   label: "Tasks", labelZh: "Tasks 任务清单" },
-  { id: "changes", label: "Changes", labelZh: "Changes 代码变更" },
+  { id: "cockpit",   label: "Cockpit",   labelZh: "Cockpit 仪表盘" },
+  { id: "btw",       label: "Side /btw", labelZh: "Side /btw 旁枝提问" },
+  { id: "plan",      label: "Plan",      labelZh: "Plan 计划文档" },
+  { id: "tasks",     label: "Tasks",     labelZh: "Tasks 任务清单" },
+  { id: "changes",   label: "Changes",   labelZh: "Changes 代码变更" },
+  { id: "schedules", label: "Schedules", labelZh: "Schedules 定时任务" },
 ];
 let openInspectorTabs = (() => {
   try {
@@ -1818,6 +1828,8 @@ function switchInspectorTab(tab) {
     send({ type: "get_cockpit" });
   } else if (tab === "changes") {
     loadGitChanges();
+  } else if (tab === "schedules") {
+    loadSchedules();
   } else if (tab === "btw") {
     setTimeout(() => $("btw-input")?.focus(), 40);
   } else if (tab && tab.startsWith("plugin:")) {
@@ -5449,7 +5461,9 @@ function populateGeneralSettings(gen) {
     if (g.language !== currentLang) applyLanguage(g.language);
   }
   if ($("st-gen-lang")) $("st-gen-lang").value = currentLang;
+  if ($("st-gen-startup-view")) $("st-gen-startup-view").value = g.startup_view === "home" ? "home" : "last_session";
   if ($("st-gen-close") && g.close_behavior) $("st-gen-close").value = g.close_behavior;
+  if ($("st-gen-windows-wake")) $("st-gen-windows-wake").checked = Boolean(g.windows_wake);
   if (g.queued_message_behavior === "queue" || g.queued_message_behavior === "immediate") {
     applyQueueBehaviorUI(g.queued_message_behavior);
   } else {
@@ -5917,13 +5931,16 @@ async function openSettingsModal(initialTab = null, pluginName = null) {
     }
   }
 
-  // Desktop closeBehavior & version sync
+  // Desktop closeBehavior, openAtLogin & version sync
   let desktopClosePref = null;
+  let desktopOpenAtLogin = null;
+  if ($("st-gen-autologin-row")) $("st-gen-autologin-row").classList.toggle("hidden", !api);
   if (api) {
     if (typeof api.getDesktopPrefs === "function") {
       try {
         const prefs = await api.getDesktopPrefs();
         if (prefs && prefs.closeBehavior) desktopClosePref = prefs.closeBehavior;
+        if (prefs && typeof prefs.openAtLogin === "boolean") desktopOpenAtLogin = prefs.openAtLogin;
       } catch (_) {}
     }
     if (typeof api.getVersion === "function") {
@@ -5941,6 +5958,9 @@ async function openSettingsModal(initialTab = null, pluginName = null) {
     populateAboutSection();
     if (desktopClosePref && $("st-gen-close")) {
       $("st-gen-close").value = desktopClosePref;
+    }
+    if (desktopOpenAtLogin !== null && $("st-gen-open-at-login")) {
+      $("st-gen-open-at-login").checked = desktopOpenAtLogin;
     }
     $("settings-dot")?.classList.toggle("hidden", !!data.api_key_configured);
     $("st-nav-key-dot")?.classList.toggle("hidden", !!data.api_key_configured);
@@ -6240,13 +6260,18 @@ $("st-gen-save")?.addEventListener("click", async () => {
   try {
     const closeVal = $("st-gen-close") ? $("st-gen-close").value : "ask";
     const langVal = $("st-gen-lang") ? ($("st-gen-lang").value === "en" ? "en" : "zh") : currentLang;
+    const startupViewVal = $("st-gen-startup-view") && $("st-gen-startup-view").value === "home" ? "home" : "last_session";
+    const openAtLoginVal = Boolean($("st-gen-open-at-login")?.checked);
+    const windowsWakeVal = Boolean($("st-gen-windows-wake")?.checked);
     const api = desktopApi();
     if (api && typeof api.setDesktopPrefs === "function") {
-      await api.setDesktopPrefs({ closeBehavior: closeVal });
+      await api.setDesktopPrefs({ closeBehavior: closeVal, openAtLogin: openAtLoginVal });
     }
     const payload = {
       language: langVal,
+      startup_view: startupViewVal,
       close_behavior: closeVal,
+      windows_wake: windowsWakeVal,
       queued_message_behavior: queuedMessageBehavior,
       max_turns: Number($("st-gen-max-turns").value),
       max_tokens: Number($("st-gen-max-tokens").value),
@@ -7989,3 +8014,223 @@ document.querySelectorAll(".st-cp-preset").forEach((btn) => {
     }
   });
 });
+
+// ═══════════════════════════════════════════════════════════
+// User-level Scheduled Tasks (Cron / Interval / One-shot)
+// ═══════════════════════════════════════════════════════════
+function _fmtSchedTime(ts) {
+  if (!ts) return "—";
+  try {
+    const d = new Date(ts * 1000);
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  } catch (_) {
+    return "—";
+  }
+}
+
+function _schedExprSummary(job) {
+  if (!job) return "";
+  const expr = String(job.expr || "");
+  if (job.kind === "cron") return `cron: ${expr}`;
+  if (job.kind === "interval") {
+    const sec = Number(expr || 0);
+    if (sec >= 3600 && sec % 3600 === 0) return `每 ${sec / 3600} 小时`;
+    if (sec >= 60 && sec % 60 === 0) return `每 ${sec / 60} 分钟`;
+    return `每 ${sec} 秒`;
+  }
+  return `一次性: ${expr}`;
+}
+
+async function loadSchedules() {
+  const data = await safe("/api/schedules");
+  const jobs = (data && Array.isArray(data.jobs)) ? data.jobs : [];
+  renderSchedulesList(jobs);
+}
+
+function renderSchedulesList(jobs) {
+  const cntEl = $("tab-schedules-cnt");
+  const activeCnt = jobs.filter((j) => j && j.enabled).length;
+  if (cntEl) {
+    cntEl.textContent = String(activeCnt);
+    cntEl.classList.toggle("hidden", activeCnt === 0);
+  }
+  const list = $("sched-list");
+  if (!list) return;
+  list.innerHTML = "";
+  if (!jobs.length) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.style.padding = "18px 8px";
+    empty.style.textAlign = "center";
+    empty.innerHTML = "暂无定时任务。<br/>点击右上角「+ 新建」，或在对话里直接说「每天早上 9 点帮我总结工作日志」。";
+    list.appendChild(empty);
+    return;
+  }
+
+  for (const job of jobs) {
+    const card = document.createElement("div");
+    card.className = "sched-card" + (job.enabled ? "" : " disabled");
+
+    const top = document.createElement("div");
+    top.className = "sched-top";
+    const title = document.createElement("div");
+    title.className = "sched-title";
+    title.textContent = job.name || job.id;
+    const badge = document.createElement("span");
+    badge.className = "sched-badge mono";
+    badge.textContent = `${job.mode || "auto"} · ${_schedExprSummary(job)}`;
+    top.appendChild(title);
+    top.appendChild(badge);
+    card.appendChild(top);
+
+    const promptEl = document.createElement("div");
+    promptEl.className = "sched-prompt";
+    promptEl.textContent = job.prompt || "";
+    card.appendChild(promptEl);
+
+    const meta = document.createElement("div");
+    meta.className = "sched-meta mono";
+    const nextTxt = job.enabled ? _fmtSchedTime(job.next_run_at) : "已暂停";
+    const lastTxt = job.last_run_at ? `${_fmtSchedTime(job.last_run_at)} (${job.last_status || "ok"})` : "尚未运行";
+    meta.textContent = `下次: ${nextTxt} · 上次: ${lastTxt}`;
+    card.appendChild(meta);
+
+    const acts = document.createElement("div");
+    acts.className = "sched-acts";
+
+    const runBtn = document.createElement("button");
+    runBtn.type = "button";
+    runBtn.className = "ck-mini-btn";
+    runBtn.textContent = "立即运行";
+    runBtn.addEventListener("click", async () => {
+      runBtn.disabled = true;
+      try {
+        await fetch(`/api/schedules/${encodeURIComponent(job.id)}/run`, { method: "POST" });
+        await loadSchedules();
+        if (typeof loadSessions === "function") loadSessions();
+      } finally {
+        runBtn.disabled = false;
+      }
+    });
+
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = "ck-mini-btn";
+    toggleBtn.textContent = job.enabled ? "暂停" : "启用";
+    toggleBtn.addEventListener("click", async () => {
+      toggleBtn.disabled = true;
+      try {
+        await fetch(`/api/schedules/${encodeURIComponent(job.id)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled: !job.enabled }),
+        });
+        await loadSchedules();
+      } finally {
+        toggleBtn.disabled = false;
+      }
+    });
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "ck-mini-btn";
+    delBtn.style.color = "var(--red)";
+    delBtn.textContent = "删除";
+    delBtn.addEventListener("click", async () => {
+      delBtn.disabled = true;
+      try {
+        await fetch(`/api/schedules/${encodeURIComponent(job.id)}`, { method: "DELETE" });
+        await loadSchedules();
+      } finally {
+        delBtn.disabled = false;
+      }
+    });
+
+    acts.appendChild(runBtn);
+    acts.appendChild(toggleBtn);
+    acts.appendChild(delBtn);
+    card.appendChild(acts);
+    list.appendChild(card);
+  }
+}
+
+$("sched-kind")?.addEventListener("change", () => {
+  const kind = $("sched-kind").value;
+  const expr = $("sched-expr");
+  if (!expr) return;
+  if (kind === "cron") {
+    expr.placeholder = "0 9 * * 1-5";
+  } else if (kind === "interval") {
+    expr.placeholder = "3600（秒，最少 60）";
+  } else {
+    expr.placeholder = "2026-12-04T09:00:00";
+  }
+});
+
+$("sched-new-toggle")?.addEventListener("click", () => {
+  $("sched-create-form")?.classList.toggle("hidden");
+  $("sched-form-err")?.classList.add("hidden");
+});
+$("sched-cancel-btn")?.addEventListener("click", () => {
+  $("sched-create-form")?.classList.add("hidden");
+  $("sched-form-err")?.classList.add("hidden");
+});
+$("sched-refresh")?.addEventListener("click", () => loadSchedules());
+
+$("sched-save-btn")?.addEventListener("click", async () => {
+  const errEl = $("sched-form-err");
+  const showErr = (m) => {
+    if (!errEl) return;
+    errEl.textContent = m;
+    errEl.classList.remove("hidden");
+  };
+  if (errEl) errEl.classList.add("hidden");
+
+  const name = ($("sched-name")?.value || "").trim();
+  const kind = $("sched-kind")?.value || "cron";
+  const expr = ($("sched-expr")?.value || "").trim();
+  const prompt = ($("sched-prompt")?.value || "").trim();
+  const mode = $("sched-mode")?.value || "auto";
+  const grace = Number($("sched-grace")?.value ?? 60);
+
+  if (!name || !prompt || !expr) {
+    showErr("请填写任务名称、时间表达式和执行指令。");
+    return;
+  }
+  const payload = {
+    name,
+    kind,
+    expr,
+    prompt,
+    mode,
+    missed_grace_minutes: Number.isFinite(grace) ? grace : 60,
+  };
+
+  const btn = $("sched-save-btn");
+  btn.disabled = true;
+  try {
+    const res = await fetch("/api/schedules", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      showErr(data.error || "创建失败，请检查表达式格式。");
+      return;
+    }
+    if ($("sched-name")) $("sched-name").value = "";
+    if ($("sched-expr")) $("sched-expr").value = "";
+    if ($("sched-prompt")) $("sched-prompt").value = "";
+    $("sched-create-form")?.classList.add("hidden");
+    await loadSchedules();
+  } catch (err) {
+    showErr("请求失败: " + err.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+// Populate initial schedule badge count silently on startup
+loadSchedules();

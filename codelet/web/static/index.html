@@ -336,6 +336,12 @@
             <span id="tab-changes-cnt" class="tab-cnt">0</span>
             <span class="tab-close" role="button" tabindex="-1" aria-label="Close tab" title="关闭标签 (中键)">×</span>
           </button>
+          <button class="insp-tab tab-closed" type="button" data-tab="schedules" role="tab">
+            <svg class="tab-ic" viewBox="0 0 24 24"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 1.5"/><path d="M5 3 2 6"/><path d="m22 6-3-3"/></svg>
+            <span class="tab-lbl">Schedules</span>
+            <span id="tab-schedules-cnt" class="tab-cnt">0</span>
+            <span class="tab-close" role="button" tabindex="-1" aria-label="Close tab" title="关闭标签 (中键)">×</span>
+          </button>
         </div>
         <div class="insp-add-wrap">
           <button id="insp-add-btn" class="insp-add-btn" type="button" title="打开其他面板" aria-label="Add panel tab" aria-expanded="false">
@@ -640,6 +646,43 @@
           <pre id="git-diff-pre" class="diff git-diff-pre"></pre>
         </div>
       </section>
+
+      <!-- Tab 6: User Schedules (Cron / Interval / One-shot Reminders) -->
+      <section class="insp-pane schedules-pane" data-pane="schedules">
+        <div class="changes-bar">
+          <span class="git-branch">定时任务 · Cron / 提醒</span>
+          <div style="display:flex;gap:6px;">
+            <button id="sched-new-toggle" class="ck-mini-btn" type="button">+ 新建</button>
+            <button id="sched-refresh" class="ck-mini-btn" type="button">刷新</button>
+          </div>
+        </div>
+        <div id="sched-create-form" class="sched-form hidden">
+          <input id="sched-name" class="st-input" type="text" placeholder="任务名称（如：每日早报汇总）" />
+          <div class="st-row">
+            <select id="sched-kind" class="st-input">
+              <option value="cron">Cron 表达式</option>
+              <option value="interval">固定间隔（秒）</option>
+              <option value="once">一次性时间</option>
+            </select>
+            <input id="sched-expr" class="st-input mono" type="text" placeholder="0 9 * * 1-5" />
+          </div>
+          <textarea id="sched-prompt" class="st-input" rows="3" placeholder="到点时自动发送给 codelet 的执行指令…"></textarea>
+          <div class="st-row">
+            <select id="sched-mode" class="st-input">
+              <option value="auto">AUTO 模式（自动执行）</option>
+              <option value="plan">PLAN 模式（只读分析）</option>
+              <option value="normal">NORMAL 模式</option>
+            </select>
+            <input id="sched-grace" class="st-input mono" type="number" min="0" max="1440" value="60" title="错点补跑宽限（分钟）" />
+          </div>
+          <div id="sched-form-err" class="st-feedback err hidden"></div>
+          <div style="display:flex;justify-content:flex-end;gap:6px;">
+            <button id="sched-cancel-btn" class="btn ghost sm" type="button">取消</button>
+            <button id="sched-save-btn" class="btn primary sm" type="button">创建任务</button>
+          </div>
+        </div>
+        <div id="sched-list" class="sched-list"></div>
+      </section>
     </aside>
   </div>
 
@@ -773,6 +816,21 @@
                   <option value="tray" data-i18n="st.gen.close_tray">最小化到系统托盘</option>
                   <option value="quit" data-i18n="st.gen.close_quit">直接退出应用</option>
                 </select>
+              </div>
+              <div class="st-opt-row">
+                <div class="st-opt-info"><b>启动时显示</b><small>打开 codelet 时自动恢复上次对话，还是停留在空白主界面</small></div>
+                <select id="st-gen-startup-view" class="st-input st-opt-ctl">
+                  <option value="last_session">恢复上次会话（推荐）</option>
+                  <option value="home">显示空白主界面</option>
+                </select>
+              </div>
+              <div id="st-gen-autologin-row" class="st-opt-row">
+                <div class="st-opt-info"><b>开机自动静默启动</b><small>开机后自动启动并驻留系统托盘（不弹主窗口），保障定时任务准点触发</small></div>
+                <label class="st-check" style="margin:0;"><input id="st-gen-open-at-login" type="checkbox" /><span>开启</span></label>
+              </div>
+              <div class="st-opt-row">
+                <div class="st-opt-info"><b>系统级唤醒（Windows 任务计划）</b><small>即使彻底退出 codelet，系统也会按计划静默拉起到托盘执行到期定时任务（无需管理员权限）</small></div>
+                <label class="st-check" style="margin:0;"><input id="st-gen-windows-wake" type="checkbox" /><span>开启</span></label>
               </div>
               <div class="st-opt-row">
                 <div class="st-opt-info">

@@ -37,6 +37,32 @@ function extractWorkspaceArg(argv) {
 let isQuitting = false;
 let trayTipShown = false;
 let currentWorkspace = "";
+const START_HIDDEN = process.argv.includes("--hidden");
+
+function getOpenAtLogin() {
+  try {
+    if (app.isPackaged && typeof app.getLoginItemSettings === "function") {
+      return Boolean(app.getLoginItemSettings().openAtLogin);
+    }
+  } catch (_) {}
+  return Boolean(loadState().openAtLogin);
+}
+
+function setOpenAtLogin(enabled) {
+  const on = Boolean(enabled);
+  saveState({ openAtLogin: on });
+  try {
+    if (app.isPackaged && typeof app.setLoginItemSettings === "function") {
+      app.setLoginItemSettings({
+        openAtLogin: on,
+        args: ["--hidden"],
+      });
+    }
+  } catch (err) {
+    console.error("[desktop] setLoginItemSettings failed:", err);
+  }
+  return getOpenAtLogin();
+}
 
 function loadState() {
   try {
@@ -283,6 +309,7 @@ function registerIpc() {
 
   ipcMain.handle("desktop:get-prefs", () => ({
     closeBehavior: getCloseBehavior(),
+    openAtLogin: getOpenAtLogin(),
   }));
 
   ipcMain.handle("desktop:set-prefs", (_event, patch) => {
@@ -292,9 +319,13 @@ function registerIpc() {
         persistCloseBehavior(cb);
       }
     }
+    if (patch && typeof patch.openAtLogin === "boolean") {
+      setOpenAtLogin(patch.openAtLogin);
+    }
     return {
       ok: true,
       closeBehavior: getCloseBehavior(),
+      openAtLogin: getOpenAtLogin(),
     };
   });
 
@@ -355,7 +386,9 @@ function createWindow() {
   }
 
   mainWindow.once("ready-to-show", () => {
-    mainWindow.show();
+    if (!START_HIDDEN) {
+      mainWindow.show();
+    }
   });
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -489,7 +522,8 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on("second-instance", (_event, commandLine) => {
-    showMainWindow();
+    const silent = Array.isArray(commandLine) && commandLine.includes("--hidden");
+    if (!silent) showMainWindow();
     const targetDir = extractWorkspaceArg(commandLine);
     if (targetDir) {
       currentWorkspace = targetDir;
