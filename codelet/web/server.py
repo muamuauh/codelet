@@ -1002,7 +1002,7 @@ class Connection:
         elif kind == "compact":
             await self._on_compact(str(frame.get("focus", "")))
         elif kind == "set_todos":
-            self._set_todos(frame.get("todos"))
+            self._set_todos(frame.get("todos"), clear_history=bool(frame.get("clear_history")))
         elif kind == "set_plan_status":
             self._set_plan_status(str(frame.get("status", "")))
         elif kind == "save_plan":
@@ -1016,7 +1016,16 @@ class Connection:
         elif kind == "export_plan_workspace":
             self._export_plan_workspace(frame.get("filename"))
 
-    def _set_todos(self, raw_todos: Any) -> None:
+    def _todos_frame(self, agent: Any = None, *, just_completed: int = 0) -> dict[str, Any]:
+        a = agent or self.agent
+        return {
+            "type": "todos",
+            "todos": a.todos_state(),
+            "completed_todos": a.completed_todos_state() if hasattr(a, "completed_todos_state") else [],
+            "just_completed": int(just_completed or 0),
+        }
+
+    def _set_todos(self, raw_todos: Any, *, clear_history: bool = False) -> None:
         """Apply user-initiated checklist edits (toggle / complete all / clear)."""
         from ..tools.todo_write import VALID_STATUS, Todo
 
@@ -1040,10 +1049,13 @@ class Connection:
                 active_form = str(entry.get("activeForm") or entry.get("active_form") or "").strip()
                 items.append(Todo(content=content, status=status, active_form=active_form))
         self.agent.todo_store.replace(items)
-        if self.store is not None and self.agent.context.messages:
+        if clear_history:
+            self.agent.todo_store.clear_history()
+        just_done = self.agent.todo_store.archive_completed()
+        if self.store is not None and (self.agent.context.messages or clear_history or just_done):
             with contextlib.suppress(Exception):
                 self.store.record(self.agent)
-        self.send({"type": "todos", "todos": self.agent.todos_state()})
+        self.send(self._todos_frame(just_completed=just_done))
 
     def _set_plan_status(self, status: str) -> None:
         updated = apply_plan_status(getattr(self.agent, "plan_state", None), status)
@@ -1271,12 +1283,15 @@ class Connection:
                         status="draft",
                     )
                     plan_updated = True
+            just_completed_todos = run_agent.todo_store.archive_completed()
             if run_store is not None:
                 with contextlib.suppress(Exception):
                     run_store.record(run_agent)
             if self.agent is run_agent:
                 if plan_updated:
                     self.send({"type": "plan", "plan": run_agent.plan_state})
+                if just_completed_todos > 0:
+                    self.send(self._todos_frame(run_agent, just_completed=just_completed_todos))
                 self.send({"type": "telemetry", **run_agent.telemetry.snapshot()})
                 if run_store is not None:
                     self.send({
@@ -1412,7 +1427,7 @@ class Connection:
         self.send({"type": "skills", "skills": self.agent.skills_state()})
         self.send(self._plugins_frame(self.agent))
         self.send({"type": "commands", "commands": self._commands_data()})
-        self.send({"type": "todos", "todos": self.agent.todos_state()})
+        self.send(self._todos_frame())
         self.send({"type": "telemetry", **self.agent.telemetry.snapshot()})
         self.send({"type": "cockpit", **self._cockpit_snapshot()})
         self._send_panels()
@@ -1649,7 +1664,7 @@ class Connection:
             self.send({"type": "turn_done"})
             return
         if name == "todos":
-            self.send({"type": "todos", "todos": self.agent.todos_state()})
+            self.send(self._todos_frame())
             self.send({"type": "ui_action", "open_drawer": "tasks"})
             self.send({"type": "turn_done"})
             return
@@ -1831,7 +1846,7 @@ class Connection:
         self.send({"type": "skills", "skills": self.agent.skills_state()})
         self.send(self._plugins_frame(self.agent))
         self.send({"type": "commands", "commands": self._commands_data()})
-        self.send({"type": "todos", "todos": self.agent.todos_state()})
+        self.send(self._todos_frame())
         self.send({"type": "telemetry", **self.agent.telemetry.snapshot()})
         self.send({"type": "cockpit", **self._cockpit_snapshot()})
         self._send_panels()
@@ -1864,7 +1879,7 @@ class Connection:
         self.send({"type": "skills", "skills": self.agent.skills_state()})
         self.send(self._plugins_frame(self.agent))
         self.send({"type": "commands", "commands": self._commands_data()})
-        self.send({"type": "todos", "todos": self.agent.todos_state()})
+        self.send(self._todos_frame())
         self.send({"type": "telemetry", **self.agent.telemetry.snapshot()})
         self.send({"type": "cockpit", **self._cockpit_snapshot()})
         self._send_panels()
@@ -1958,7 +1973,7 @@ class Connection:
                 "running_sessions": self._running_session_ids(),
                 "plan": getattr(self.agent, "plan_state", None),
             })
-            self.send({"type": "todos", "todos": self.agent.todos_state()})
+            self.send(self._todos_frame())
             self.send({"type": "telemetry", **self.agent.telemetry.snapshot()})
             self.send({"type": "cockpit", **self._cockpit_snapshot()})
             return
@@ -2019,7 +2034,7 @@ class Connection:
             "running_sessions": self._running_session_ids(),
             "plan": getattr(self.agent, "plan_state", None),
         })
-        self.send({"type": "todos", "todos": self.agent.todos_state()})
+        self.send(self._todos_frame())
         self.send({"type": "telemetry", **self.agent.telemetry.snapshot()})
         self.send({"type": "cockpit", **self._cockpit_snapshot()})
         self._send_panels()
@@ -4301,7 +4316,7 @@ def create_app(
         conn.send({"type": "skills", "skills": conn.agent.skills_state()})
         conn.send(conn._plugins_frame(conn.agent))
         conn.send({"type": "commands", "commands": conn._commands_data()})
-        conn.send({"type": "todos", "todos": conn.agent.todos_state()})
+        conn.send(conn._todos_frame())
         conn.send({"type": "cockpit", **conn._cockpit_snapshot()})
         if conn.agent.panels_state():
             conn._send_panels()

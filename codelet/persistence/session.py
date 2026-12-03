@@ -605,9 +605,12 @@ def _serialize(
 ) -> dict[str, Any]:
     cfg = agent.config
     todos: list[dict[str, Any]] = []
+    completed_todos: list[dict[str, Any]] = []
     if getattr(agent, "todo_store", None) is not None:
         for t in agent.todo_store.todos:
             todos.append(asdict(t))
+        raw_hist = getattr(agent.todo_store, "completed_history", None) or []
+        completed_todos = [dict(b) for b in raw_hist[:5] if isinstance(b, dict)]
 
     tool_counts_raw = getattr(agent, "_tool_call_counts", None) or {}
     tool_counts = {str(k): int(v) for k, v in tool_counts_raw.items() if k and int(v or 0) > 0}
@@ -629,6 +632,7 @@ def _serialize(
         "compactions": agent.context.compactions,
         "depth": agent.context.depth,
         "todos": todos,
+        "completed_todos": completed_todos,
         "tool_call_counts": tool_counts,
         "message_timestamps": list(getattr(agent.context, "message_timestamps", []) or []),
         "message_costs": list(getattr(agent.context, "message_costs", []) or []),
@@ -746,6 +750,26 @@ def restore_into(agent: "AgentLoop", snapshot: dict[str, Any]) -> None:
                 ))
             except (KeyError, TypeError):
                 continue
+        raw_hist = snapshot.get("completed_todos") or []
+        agent.todo_store.completed_history = [
+            {
+                "ts": float(b.get("ts") or 0.0),
+                "items": [
+                    {
+                        "content": str(it.get("content") or ""),
+                        "status": "completed",
+                        "activeForm": str(it.get("activeForm") or it.get("active_form") or ""),
+                    }
+                    for it in (b.get("items") or [])
+                    if isinstance(it, dict) and str(it.get("content") or "").strip()
+                ],
+            }
+            for b in raw_hist[:5]
+            if isinstance(b, dict) and isinstance(b.get("items"), list) and b.get("items")
+        ]
+        # Auto-archive any legacy all-completed active checklist on resume so it
+        # sits cleanly under "Recently completed" instead of lingering at the top.
+        agent.todo_store.archive_completed()
 
     if hasattr(agent, "plan_state"):
         from .plans import normalize_plan_state

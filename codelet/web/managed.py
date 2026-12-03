@@ -254,10 +254,18 @@ class ManagedSession:
             self.sink.end_turn()
             # Save BEFORE flipping busy: anyone who sees "not busy" (sidebar, API,
             # another tab) must find the finished turn on disk.
+            just_completed_todos = self.agent.todo_store.archive_completed()
             self._persist()
             self.busy = False
             if plan_updated:
                 self.sink.emit({"type": "plan", "plan": self.agent.plan_state}, record=False)
+            if just_completed_todos > 0:
+                self.sink.emit({
+                    "type": "todos",
+                    "todos": self.agent.todos_state(),
+                    "completed_todos": self.agent.completed_todos_state(),
+                    "just_completed": just_completed_todos,
+                }, record=False)
             if cancelled:
                 self.sink.emit({"type": "turn_cancelled"}, record=False)
             elif error:

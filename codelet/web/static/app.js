@@ -1082,7 +1082,7 @@ function render(ev) {
       if (ev.ui_overrides) applyUiOverrides(ev.ui_overrides);
       return renderPluginsList(ev.plugins);
     case "commands": availableCommands = Array.isArray(ev.commands) ? ev.commands : []; return;
-    case "todos": return renderTodos(ev.todos || []);
+    case "todos": return renderTodos(ev.todos || [], ev.completed_todos, ev.just_completed || 0);
     case "cockpit": return onCockpit(ev);
     case "panels": return syncPluginPanels(ev.panels || []);
     case "managed_sessions": return onManagedSessions(ev);
@@ -2412,23 +2412,48 @@ function saveTodos(nextList) {
   renderTodos(currentTodos);
   send({ type: "set_todos", todos: currentTodos });
 }
-function renderTodos(todos) {
+let completedTodoBatches = [];
+let _todoDoneTimer = 0;
+
+function renderTodos(todos, completedBatches = undefined, justCompleted = 0) {
   const list = Array.isArray(todos) ? todos : [];
   currentTodos = list;
+  if (Array.isArray(completedBatches)) {
+    completedTodoBatches = completedBatches;
+  }
   const done = list.filter((t) => t.status === "completed").length;
   const allDone = list.length > 0 && done === list.length;
   const active = list.find((t) => t.status === "in_progress");
+  const hasHistory = completedTodoBatches.length > 0;
+
+  // Badge reflects active checklist only (0 when completed & archived).
   $("tab-tasks-cnt").textContent = list.length ? `${done}/${list.length}` : "0";
-  $("tasks-progress-lbl").textContent = list.length ? `${done} of ${list.length} completed` : "No active checklist yet";
+  $("tasks-progress-lbl").textContent = list.length
+    ? `${done} of ${list.length} completed`
+    : (currentLang === "en" ? "No active checklist" : "当前无进行中任务");
   $("tasks-fill").style.width = list.length ? `${Math.round((done / list.length) * 100)}%` : "0%";
   const acts = $("tasks-acts");
-  if (acts) acts.classList.toggle("hidden", !list.length);
+  if (acts) acts.classList.toggle("hidden", !list.length && !hasHistory);
   const doneBtn = $("tasks-complete-all");
-  if (doneBtn) doneBtn.classList.toggle("hidden", allDone);
+  if (doneBtn) doneBtn.classList.toggle("hidden", !list.length || allDone);
 
-  // Sticky compact bar above composer
+  // Sticky compact bar above composer: auto-dismiss 6s after a batch finishes.
   const bar = $("todo-bar");
-  if (!list.length) {
+  clearTimeout(_todoDoneTimer);
+  _todoDoneTimer = 0;
+  if (!list.length && justCompleted > 0) {
+    bar.classList.remove("hidden");
+    bar.classList.add("all-done");
+    $("tb-text").textContent = currentLang === "en" ? "All tasks completed" : "全部任务已完成";
+    $("tb-count").textContent = `${justCompleted}/${justCompleted}`;
+    _todoDoneTimer = setTimeout(() => {
+      _todoDoneTimer = 0;
+      if (!currentTodos.length) {
+        bar.classList.add("hidden");
+        bar.classList.remove("all-done");
+      }
+    }, 6000);
+  } else if (!list.length) {
     bar.classList.add("hidden");
     bar.classList.remove("all-done");
   } else {
@@ -2436,31 +2461,88 @@ function renderTodos(todos) {
     bar.classList.toggle("all-done", allDone);
     $("tb-text").textContent = active ? (active.activeForm || active.content) : (allDone ? (currentLang === "en" ? "All tasks completed" : "全部任务已完成") : list[0].content);
     $("tb-count").textContent = `${done}/${list.length}`;
+    if (allDone) {
+      _todoDoneTimer = setTimeout(() => {
+        _todoDoneTimer = 0;
+        bar.classList.add("hidden");
+      }, 6000);
+    }
   }
 
   const ul = $("tasks-list"); ul.innerHTML = "";
-  if (!list.length) { ul.appendChild(el("li", "muted", "When the agent plans multi-step work via todo_write, steps appear live here.")); return; }
-  list.forEach((t, idx) => {
-    const li = el("li", `task-row ${t.status || "pending"}`);
-    li.title = t.status === "completed"
-      ? (currentLang === "en" ? "Click to mark pending" : "点击恢复为待办")
-      : (currentLang === "en" ? "Click to mark completed" : "点击勾选为已完成");
-    const ic = el("span", "task-st");
-    if (t.status === "completed") ic.innerHTML = SVG_CHECK;
-    else if (t.status === "in_progress") ic.textContent = "●";
-    else ic.textContent = "○";
-    li.appendChild(ic);
-    li.appendChild(el("span", null, t.status === "in_progress" && t.activeForm ? t.activeForm : t.content));
-    li.addEventListener("click", () => {
-      const next = currentTodos.map((item, i) => (
-        i === idx
-          ? { ...item, status: item.status === "completed" ? "pending" : "completed" }
-          : item
-      ));
-      saveTodos(next);
+  if (!list.length) {
+    ul.appendChild(el("li", "muted", currentLang === "en"
+      ? "When the agent plans multi-step work via todo_write, steps appear live here."
+      : "Agent 使用 todo_write 拆解多步任务时，进度会实时显示在这里。"));
+  } else {
+    list.forEach((t, idx) => {
+      const li = el("li", `task-row ${t.status || "pending"}`);
+      li.title = t.status === "completed"
+        ? (currentLang === "en" ? "Click to mark pending" : "点击恢复为待办")
+        : (currentLang === "en" ? "Click to mark completed" : "点击勾选为已完成");
+      const ic = el("span", "task-st");
+      if (t.status === "completed") ic.innerHTML = SVG_CHECK;
+      else if (t.status === "in_progress") ic.textContent = "●";
+      else ic.textContent = "○";
+      li.appendChild(ic);
+      li.appendChild(el("span", null, t.status === "in_progress" && t.activeForm ? t.activeForm : t.content));
+      li.addEventListener("click", () => {
+        const next = currentTodos.map((item, i) => (
+          i === idx
+            ? { ...item, status: item.status === "completed" ? "pending" : "completed" }
+            : item
+        ));
+        saveTodos(next);
+      });
+      ul.appendChild(li);
     });
-    ul.appendChild(li);
-  });
+  }
+
+  // Render collapsed "Recently completed" history (persisted up to 5 batches per session)
+  const parent = ul.parentElement;
+  if (parent) {
+    let histBox = parent.querySelector(".tasks-history");
+    if (!hasHistory) {
+      if (histBox) histBox.remove();
+    } else {
+      const wasOpen = histBox ? histBox.open : false;
+      if (!histBox) {
+        histBox = document.createElement("details");
+        histBox.className = "tasks-history";
+        parent.appendChild(histBox);
+      }
+      histBox.open = wasOpen;
+      histBox.innerHTML = "";
+      const sum = document.createElement("summary");
+      sum.className = "tasks-history-sum";
+      sum.textContent = currentLang === "en"
+        ? `Recently completed (${completedTodoBatches.length})`
+        : `最近已完成（${completedTodoBatches.length} 批）`;
+      histBox.appendChild(sum);
+
+      const wrap = el("div", "tasks-history-body");
+      completedTodoBatches.forEach((batch) => {
+        const items = Array.isArray(batch.items) ? batch.items : [];
+        if (!items.length) return;
+        const grp = el("div", "tasks-hist-batch");
+        const tsStr = batch.ts ? fmtFullDateTime(batch.ts) : "";
+        const headText = currentLang === "en"
+          ? `${tsStr ? tsStr + " · " : ""}${items.length} done`
+          : `${tsStr ? tsStr + " · " : ""}完成 ${items.length} 项`;
+        grp.appendChild(el("div", "tasks-hist-head mono", headText));
+        items.forEach((it) => {
+          const row = el("div", "tasks-hist-item");
+          const ic = el("span", "task-st");
+          ic.innerHTML = SVG_CHECK;
+          row.appendChild(ic);
+          row.appendChild(el("span", null, it.content || ""));
+          grp.appendChild(row);
+        });
+        wrap.appendChild(grp);
+      });
+      histBox.appendChild(wrap);
+    }
+  }
 }
 $("todo-bar").addEventListener("click", (e) => {
   if (e.target.closest("#tb-clear")) return;
@@ -2476,7 +2558,11 @@ $("tb-clear")?.addEventListener("click", (e) => {
 $("tasks-complete-all")?.addEventListener("click", () => {
   saveTodos(currentTodos.map((t) => ({ ...t, status: "completed" })));
 });
-$("tasks-clear")?.addEventListener("click", () => saveTodos([]));
+$("tasks-clear")?.addEventListener("click", () => {
+  completedTodoBatches = [];
+  renderTodos([], []);
+  send({ type: "set_todos", todos: [], clear_history: true });
+});
 
 // ---------- Git Changes & Diff ----------
 async function loadGitChanges() {

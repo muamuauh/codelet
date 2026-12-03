@@ -138,3 +138,36 @@ def test_group_transcript_buckets_keeps_cross_midnight_turn_together():
     assert buckets[0]["start_idx"] == 0 and buckets[0]["end_idx"] == 2
     assert buckets[1]["key"] == "2026-12-03"
     assert buckets[1]["start_idx"] == 2 and buckets[1]["end_idx"] == 3
+
+
+def test_completed_todo_batches_archived_capped_at_5_and_persisted(tmp_path: Path):
+    from codelet.agent_loop import AgentLoop
+    from codelet.config import Config
+    from codelet.llm.base import LLMClient, LLMResponse
+    from codelet.persistence.session import SessionStore, load_session, restore_into
+    from codelet.tools.todo_write import Todo
+
+    class _NoopClient(LLMClient):
+        def chat(self, **kwargs):
+            return LLMResponse(text_blocks=["ok"], raw_content=[{"type": "text", "text": "ok"}], stop_reason="end_turn")
+
+    agent = AgentLoop(Config(), client=_NoopClient(), workspace=tmp_path)
+    # Archive 7 completed batches -> only newest 5 are retained.
+    for i in range(7):
+        agent.todo_store.replace([Todo(content=f"batch-{i}-a", status="completed"), Todo(content=f"batch-{i}-b", status="completed")])
+        assert agent.todo_store.archive_completed() == 2
+        assert agent.todo_store.todos == []
+
+    assert len(agent.todo_store.completed_history) == 5
+    assert agent.todo_store.completed_history[0]["items"][0]["content"] == "batch-6-a"
+    assert agent.todo_store.completed_history[-1]["items"][0]["content"] == "batch-2-a"
+
+    # Persist to disk and restore into a brand-new AgentLoop.
+    store = SessionStore("todo-hist-1", base_dir=tmp_path)
+    store.record(agent)
+    snap = load_session("todo-hist-1", base_dir=tmp_path)
+    restored = AgentLoop(Config(), client=_NoopClient(), workspace=tmp_path)
+    restore_into(restored, snap)
+    assert restored.todo_store.todos == []
+    assert len(restored.todo_store.completed_history) == 5
+    assert restored.todo_store.completed_history[0]["items"][0]["content"] == "batch-6-a"

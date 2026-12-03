@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from io import StringIO
+import time
 from typing import Any
 
 from rich.console import Console
@@ -20,6 +21,7 @@ from rich.table import Table
 from .base import Tool, ToolResult
 
 VALID_STATUS = {"pending", "in_progress", "completed"}
+MAX_COMPLETED_TODO_BATCHES = 5
 
 
 @dataclass
@@ -32,9 +34,38 @@ class Todo:
 @dataclass
 class TodoStore:
     todos: list[Todo] = field(default_factory=list)
+    # Most recent completed checklists (newest first, capped at MAX_COMPLETED_TODO_BATCHES).
+    # Each entry: {"ts": float, "items": [{"content": str, "status": "completed", "activeForm": str}]}
+    completed_history: list[dict[str, Any]] = field(default_factory=list)
 
     def replace(self, items: list[Todo]) -> None:
         self.todos = list(items)
+
+    def archive_completed(self) -> int:
+        """If all active todos are completed, archive this batch into
+        `completed_history` (keeping the newest 5 batches) and clear `self.todos`.
+        Returns the number of archived items (0 if nothing archived)."""
+        if not self.todos or not all(t.status == "completed" for t in self.todos):
+            return 0
+        items = [
+            {"content": t.content, "status": "completed", "activeForm": t.active_form}
+            for t in self.todos
+        ]
+        sig = [i["content"] for i in items]
+        prev_sig = (
+            [str(x.get("content") or "") for x in (self.completed_history[0].get("items") or [])]
+            if self.completed_history and isinstance(self.completed_history[0], dict)
+            else None
+        )
+        if sig != prev_sig:
+            self.completed_history.insert(0, {"ts": time.time(), "items": items})
+            del self.completed_history[MAX_COMPLETED_TODO_BATCHES:]
+        n = len(items)
+        self.todos = []
+        return n
+
+    def clear_history(self) -> None:
+        self.completed_history = []
 
     def render_plain(self) -> str:
         """Compact plain-text list for the model (no box-drawing table)."""

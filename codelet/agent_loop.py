@@ -981,6 +981,9 @@ class AgentLoop:
             for t in self.todo_store.todos
         ]
 
+    def completed_todos_state(self) -> list[dict[str, Any]]:
+        return [dict(b) for b in (getattr(self.todo_store, "completed_history", None) or [])[:5]]
+
     @_in_workspace
     async def compact_now(self, focus: str = "") -> dict[str, Any]:
         """Manually compact conversation context (used by /compact & Cockpit)."""
