@@ -12,8 +12,9 @@ from .tools.base import Tool, ToolResult
 
 
 class PermissionGate:
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, decision_client: Any = None) -> None:
         self.config = config
+        self.decision_client = decision_client
 
     def check(self, tool: Tool, params: dict[str, Any], *, defer_confirm: bool = False) -> ToolResult | None:
         """Return a ToolResult with is_error=True if denied, otherwise None.
@@ -55,7 +56,30 @@ class PermissionGate:
         if mode == PermissionMode.NORMAL:
             # Balanced: common dev commands in allowed_commands run freely; others ask.
             cmd = params.get("command", "")
-            return not self._is_safe_command(cmd)
+            if self._is_safe_command(cmd):
+                return False
+            # Optional System-1 (Jev) fast readonly check for grey-zone commands
+            # that already passed Layer 1 hard-deny rules.
+            dc = self.decision_client
+            if dc is not None and dc.feature_enabled("safe_readonly_bash"):
+                try:
+                    res = dc.choose(
+                        state=f"Shell command: {cmd[:600]}",
+                        instructions=(
+                            "Is this shell command strictly read-only with zero side effects "
+                            "(no file writes/deletes, no installs, no git push/commit, no network mutations)?"
+                        ),
+                        criteria={
+                            "safe_readonly": "Purely read-only inspection (e.g. git log/diff/status, ls, find, grep, read-only python/node print)",
+                            "mutating_or_risky": "Writes/deletes files, modifies git/system state, runs arbitrary scripts, or uncertain",
+                        },
+                    )
+                    min_conf = max(0.92, float(getattr(dc, "confidence_threshold", 0.80)))
+                    if res is not None and res.value == "safe_readonly" and res.confidence >= min_conf:
+                        return False
+                except Exception:
+                    pass
+            return True
         return False
 
     def _is_safe_command(self, command: str) -> bool:

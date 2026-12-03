@@ -146,6 +146,30 @@ def policy_for(label: str | None) -> TurnPolicy | None:
     return TurnPolicy(label=label, read_only=label in RESTRICTED, note=NOTES.get(label, ""))
 
 
+_DECISION_CRITERIA = {
+    "question": "Wants explanation, diagnosis, or read-only inspection only (no file edits)",
+    "plan": "Wants a design, plan, or options before changing code",
+    "unclear": "Too vague or ambiguous to act without asking a clarifying question",
+    "edit": "Explicitly asks to create, edit, refactor, fix, or delete code/files",
+    "command": "Asks to run tests, build, git commands, or debug execution",
+}
+
+
+def decision_classify(dc: Any, text: str) -> str | None:
+    res = dc.choose(
+        state=f"User message to coding assistant:\n{text[:1500]}",
+        instructions="Classify the user's intent for this turn.",
+        criteria=_DECISION_CRITERIA,
+    )
+    if res is None:
+        return None
+    threshold = float(getattr(dc, "confidence_threshold", 0.80))
+    if res.confidence < threshold:
+        return None
+    val = str(res.value or "").strip().lower()
+    return val if val in LABELS else None
+
+
 class RouterPlugin:
     name = "router"
 
@@ -156,6 +180,13 @@ class RouterPlugin:
 
         async def decide(text: str) -> TurnPolicy | None:
             label, _ = classify(text, after_restricted=last["label"] in RESTRICTED)
+            if label is None and host is not None:
+                dc = getattr(host, "decision_client", None)
+                if dc is not None and dc.feature_enabled("intent_router"):
+                    try:
+                        label = await asyncio.to_thread(decision_classify, dc, text)
+                    except Exception:
+                        label = None
             if label is None and use_llm and host is not None:
                 try:
                     label = await asyncio.to_thread(
