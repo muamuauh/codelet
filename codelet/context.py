@@ -443,9 +443,19 @@ class ConversationContext:
         self.cleared_results += cleared
 
         keep_recent = max(2, self.config.compact_keep_recent)
+        # Manual `/compact` should still work on shorter chats (e.g. 6+ messages)
+        # even when the gentle auto-compaction `compact_keep_recent` default is 16.
+        effective_keep = keep_recent
+        if len(self.messages) <= effective_keep + 1 and len(self.messages) >= 6:
+            effective_keep = max(2, min(4, len(self.messages) // 3))
         summarized = False
-        if len(self.messages) > keep_recent + 1:
-            tail_start = self._tail_start()
+        if len(self.messages) > effective_keep + 1:
+            if effective_keep == keep_recent:
+                tail_start = self._tail_start()
+            else:
+                tail_start = max(1, len(self.messages) - effective_keep)
+                if tail_start > 1 and _is_tool_result_turn(self.messages[tail_start]):
+                    tail_start -= 1
             head = self.messages[:1]
             middle = self.messages[1:tail_start]
             tail = self.messages[tail_start:]

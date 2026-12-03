@@ -1473,8 +1473,8 @@ def test_general_settings_subagent_and_context_message_ceiling(tmp_path, monkeyp
     from codelet.config import Config
     from codelet.context import ConversationContext
 
-    # Default ceiling raised to 400 so 75 small tool messages no longer trigger premature L2 compaction.
-    assert Config().max_context_messages == 400
+    # Default ceiling raised to 800 so small tool messages no longer trigger premature L2 compaction.
+    assert Config().max_context_messages == 800
     ctx = ConversationContext(Config(context_window=1_000_000, compact_threshold_ratio=0.75))
     ctx.add_user_message("seed")
     for i in range(40):  # 81 messages (previously tripped 100 * 0.75 = 75!)
