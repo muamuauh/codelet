@@ -1091,8 +1091,12 @@ function render(ev) {
     case "panel_data": return renderPluginPanelData(ev);
     case "panel_refresh": {
       const pid = String(ev.id || "").trim();
-      if (pid && activeInspectorTab === "plugin:" + pid && $("app")?.classList.contains("insp-open")) {
+      if (!pid) return;
+      if (isInspectorTabVisible("plugin:" + pid)) {
         requestPluginPanel(pid);
+      } else {
+        // Sleep while tab is closed/backgrounded; hydrate lazily on next view.
+        dirtyPluginPanels.add(pid);
       }
       return;
     }
@@ -1475,27 +1479,246 @@ async function downloadMarkdown(filename, content) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1500);
 }
 
-// ---------- inspector drawer ----------
+// ---------- inspector drawer (dynamic closable tabs + auto-wake + idle sleep) ----------
+const BUILTIN_INSPECTOR_TABS = [
+  { id: "cockpit", label: "Cockpit", labelZh: "Cockpit 仪表盘" },
+  { id: "btw",     label: "Side /btw", labelZh: "Side /btw 旁枝提问" },
+  { id: "plan",    label: "Plan", labelZh: "Plan 计划文档" },
+  { id: "tasks",   label: "Tasks", labelZh: "Tasks 任务清单" },
+  { id: "changes", label: "Changes", labelZh: "Changes 代码变更" },
+];
+let openInspectorTabs = (() => {
+  try {
+    const raw = JSON.parse(localStorage.getItem("codelet_insp_open_tabs") || "null");
+    if (Array.isArray(raw)) return raw.filter((x) => typeof x === "string" && x);
+  } catch (_) {}
+  return ["cockpit"];
+})();
+let pinnedInspectorTabs = (() => {
+  try {
+    const raw = JSON.parse(localStorage.getItem("codelet_insp_pinned_tabs") || "[]");
+    if (Array.isArray(raw)) return new Set(raw.filter((x) => typeof x === "string" && x));
+  } catch (_) {}
+  return new Set();
+})();
+let autoOpenInspectorEnabled = (() => {
+  try { return localStorage.getItem("codelet_insp_auto_open") !== "0"; } catch (_) { return true; }
+})();
+const dismissedTabsThisTurn = new Set();
+const dirtyPluginPanels = new Set();
+let pluginPanelsMeta = [];
+let _pendingCockpitEvent = null;
+
+function _saveInspectorTabPrefs() {
+  try {
+    localStorage.setItem("codelet_insp_open_tabs", JSON.stringify(openInspectorTabs));
+    localStorage.setItem("codelet_insp_pinned_tabs", JSON.stringify([...pinnedInspectorTabs]));
+    localStorage.setItem("codelet_insp_auto_open", autoOpenInspectorEnabled ? "1" : "0");
+  } catch (_) {}
+}
+
+function isInspectorOpen() {
+  return Boolean($("app")?.classList.contains("insp-open"));
+}
+
+function isInspectorTabVisible(tab) {
+  return isInspectorOpen() && activeInspectorTab === tab && openInspectorTabs.includes(tab);
+}
+
+function syncInspectorTabsDOM() {
+  const tabBar = document.querySelector(".insp-tabs");
+  if (!tabBar) return;
+  const openSet = new Set(openInspectorTabs);
+  const pinnedOrder = openInspectorTabs.filter((id) => pinnedInspectorTabs.has(id));
+  const normalOrder = openInspectorTabs.filter((id) => !pinnedInspectorTabs.has(id));
+  const ordered = [...pinnedOrder, ...normalOrder];
+
+  tabBar.querySelectorAll(".insp-tab").forEach((btn) => {
+    const id = btn.dataset.tab || "";
+    const isOpen = openSet.has(id);
+    const isPinned = pinnedInspectorTabs.has(id);
+    btn.classList.toggle("tab-closed", !isOpen);
+    btn.classList.toggle("pinned", isPinned);
+    btn.classList.toggle("active", isOpen && activeInspectorTab === id);
+    const ord = ordered.indexOf(id);
+    btn.style.order = ord >= 0 ? String(ord) : "999";
+    btn.title = isPinned
+      ? (currentLang === "en" ? "Pinned tab (right-click to unpin)" : "已固定标签（右键取消固定）")
+      : (currentLang === "en" ? "Middle-click to close · Right-click to pin" : "中键关闭 · 右键固定");
+  });
+}
+
+function ensureInspectorTabOpen(tab) {
+  if (!tab) return false;
+  if (!openInspectorTabs.includes(tab)) {
+    openInspectorTabs.push(tab);
+    _saveInspectorTabPrefs();
+  }
+  syncInspectorTabsDOM();
+  return true;
+}
+
+function closeInspectorTab(tab, { userInitiated = true } = {}) {
+  if (!tab || pinnedInspectorTabs.has(tab)) return;
+  const idx = openInspectorTabs.indexOf(tab);
+  if (idx < 0) return;
+  openInspectorTabs.splice(idx, 1);
+  if (userInitiated) dismissedTabsThisTurn.add(tab);
+  _saveInspectorTabPrefs();
+
+  if (!openInspectorTabs.length) {
+    syncInspectorTabsDOM();
+    closeInspector();
+    return;
+  }
+  if (activeInspectorTab === tab) {
+    const next = openInspectorTabs[Math.min(idx, openInspectorTabs.length - 1)];
+    switchInspectorTab(next);
+  } else {
+    syncInspectorTabsDOM();
+  }
+}
+
+function togglePinInspectorTab(tab) {
+  if (!tab) return;
+  if (pinnedInspectorTabs.has(tab)) pinnedInspectorTabs.delete(tab);
+  else pinnedInspectorTabs.add(tab);
+  _saveInspectorTabPrefs();
+  syncInspectorTabsDOM();
+}
+
+function _isUserTypingInInspector() {
+  const ae = document.activeElement;
+  if (!ae) return false;
+  if (ae.id === "btw-input") return true;
+  if (activeInspectorTab === "plan" && ae.closest && ae.closest("#plan-active")) return true;
+  return false;
+}
+
+function autoWakeInspectorTab(tab, { forceFocus = false } = {}) {
+  if (!tab) return;
+  if (!autoOpenInspectorEnabled) return;
+  if (!forceFocus && dismissedTabsThisTurn.has(tab)) return;
+  ensureInspectorTabOpen(tab);
+  // Don't yank focus away if the user is actively typing in /btw or annotating Plan.
+  if (!forceFocus && isInspectorOpen() && activeInspectorTab !== tab && _isUserTypingInInspector()) {
+    return;
+  }
+  openInspector(tab);
+}
+
+function wireInspectorTabEvents(btn) {
+  if (!btn || btn.dataset.wired === "1") return;
+  btn.dataset.wired = "1";
+  const tab = btn.dataset.tab;
+  btn.addEventListener("click", (e) => {
+    if (e.target.closest(".tab-close")) {
+      e.stopPropagation();
+      closeInspectorTab(tab, { userInitiated: true });
+      return;
+    }
+    switchInspectorTab(tab);
+  });
+  btn.addEventListener("auxclick", (e) => {
+    if (e.button === 1) {
+      e.preventDefault();
+      closeInspectorTab(tab, { userInitiated: true });
+    }
+  });
+  btn.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    togglePinInspectorTab(tab);
+  });
+}
+
+function closeInspectorAddMenu() {
+  $("insp-add-menu")?.classList.add("hidden");
+  $("insp-add-btn")?.setAttribute("aria-expanded", "false");
+}
+
+function renderInspectorAddMenu() {
+  const menu = $("insp-add-menu");
+  if (!menu) return;
+  menu.innerHTML = "";
+  const openSet = new Set(openInspectorTabs);
+
+  const addSection = (title, items) => {
+    if (!items.length) return;
+    menu.appendChild(el("div", "insp-add-sec", title));
+    items.forEach((it) => {
+      const isOpen = openSet.has(it.id);
+      const row = el("button", "insp-add-item" + (isOpen ? " is-open" : ""));
+      row.type = "button";
+      row.appendChild(el("span", null, currentLang === "en" ? it.label : (it.labelZh || it.label)));
+      row.appendChild(el("span", "ia-state", isOpen ? (currentLang === "en" ? "Open" : "已开") : "+"));
+      row.onclick = () => {
+        closeInspectorAddMenu();
+        dismissedTabsThisTurn.delete(it.id);
+        openInspector(it.id);
+      };
+      menu.appendChild(row);
+    });
+  };
+
+  addSection(currentLang === "en" ? "Built-in Panels" : "内置面板", BUILTIN_INSPECTOR_TABS);
+  if (pluginPanelsMeta.length) {
+    addSection(
+      currentLang === "en" ? "Plugin Panels" : "插件面板",
+      pluginPanelsMeta.map((p) => ({ id: "plugin:" + p.id, label: p.title || p.id, labelZh: p.title || p.id }))
+    );
+  }
+
+  const foot = document.createElement("label");
+  foot.className = "insp-add-foot";
+  const cb = document.createElement("input");
+  cb.type = "checkbox";
+  cb.checked = autoOpenInspectorEnabled;
+  cb.addEventListener("change", () => {
+    autoOpenInspectorEnabled = cb.checked;
+    _saveInspectorTabPrefs();
+  });
+  foot.appendChild(cb);
+  foot.appendChild(el("span", null, currentLang === "en" ? "Auto-open relevant tabs" : "自动打开相关面板"));
+  menu.appendChild(foot);
+}
+
 function openInspector(tab) {
+  const target = tab || (openInspectorTabs.includes(activeInspectorTab) ? activeInspectorTab : (openInspectorTabs[0] || "cockpit"));
+  ensureInspectorTabOpen(target);
   $("app").classList.add("insp-open");
   $("toggle-inspector").classList.add("active");
   try { localStorage.setItem("codelet_insp_open", "1"); } catch (_) {}
-  if (tab) switchInspectorTab(tab);
+  switchInspectorTab(target);
 }
 function closeInspector() {
   $("app").classList.remove("insp-open");
   $("toggle-inspector").classList.remove("active");
+  closeInspectorAddMenu();
   try { localStorage.setItem("codelet_insp_open", "0"); } catch (_) {}
 }
 function switchInspectorTab(tab) {
+  if (!tab) return;
+  ensureInspectorTabOpen(tab);
   activeInspectorTab = tab;
   try { localStorage.setItem("codelet_insp_tab", tab); } catch (_) {}
-  document.querySelectorAll(".insp-tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+  syncInspectorTabsDOM();
   document.querySelectorAll(".insp-pane").forEach((p) => p.classList.toggle("active", p.dataset.pane === tab));
-  if (tab === "cockpit") send({ type: "get_cockpit" });
-  else if (tab === "changes") loadGitChanges();
-  else if (tab === "btw") setTimeout(() => $("btw-input")?.focus(), 40);
-  else if (tab && tab.startsWith("plugin:")) requestPluginPanel(tab.slice(7));
+  if (tab === "cockpit") {
+    if (_pendingCockpitEvent) {
+      const ev = _pendingCockpitEvent;
+      _pendingCockpitEvent = null;
+      onCockpit(ev, { fromHistory: false, forceRender: true });
+    }
+    send({ type: "get_cockpit" });
+  } else if (tab === "changes") {
+    loadGitChanges();
+  } else if (tab === "btw") {
+    setTimeout(() => $("btw-input")?.focus(), 40);
+  } else if (tab && tab.startsWith("plugin:")) {
+    const pid = tab.slice(7);
+    dirtyPluginPanels.delete(pid);
+    requestPluginPanel(pid);
+  }
 }
 
 // ---------- Dynamic plugin UI panels ----------
@@ -1520,7 +1743,8 @@ function syncPluginPanels(panels) {
   const tabBar = document.querySelector(".insp-tabs");
   const insp = $("inspector");
   if (!tabBar || !insp) return;
-  const keepIds = new Set(panels.map((p) => "plugin:" + p.id));
+  pluginPanelsMeta = Array.isArray(panels) ? panels : [];
+  const keepIds = new Set(pluginPanelsMeta.map((p) => "plugin:" + p.id));
 
   // Remove tabs/panes belonging to unmounted plugins.
   tabBar.querySelectorAll(".insp-tab[data-dynamic='1']").forEach((btn) => {
@@ -1529,21 +1753,34 @@ function syncPluginPanels(panels) {
   insp.querySelectorAll(".insp-pane[data-dynamic='1']").forEach((pane) => {
     if (!keepIds.has(pane.dataset.pane)) pane.remove();
   });
+  const beforeLen = openInspectorTabs.length;
+  openInspectorTabs = openInspectorTabs.filter((id) => !id.startsWith("plugin:") || keepIds.has(id));
+  if (openInspectorTabs.length !== beforeLen) _saveInspectorTabPrefs();
+
   if (activeInspectorTab.startsWith("plugin:") && !keepIds.has(activeInspectorTab)) {
-    switchInspectorTab("cockpit");
+    const fallback = openInspectorTabs[0] || "cockpit";
+    switchInspectorTab(fallback);
   }
 
-  panels.forEach((p) => {
+  pluginPanelsMeta.forEach((p) => {
     const key = "plugin:" + p.id;
     let btn = tabBar.querySelector(`.insp-tab[data-tab="${CSS.escape(key)}"]`);
     if (!btn) {
-      btn = el("button", "insp-tab", p.title || p.id);
+      btn = document.createElement("button");
+      btn.className = "insp-tab";
       btn.type = "button";
       btn.dataset.tab = key;
       btn.dataset.dynamic = "1";
       btn.setAttribute("role", "tab");
-      if (p.description) btn.title = p.description;
-      btn.addEventListener("click", () => switchInspectorTab(key));
+      btn.innerHTML = `<svg class="tab-ic" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>`;
+      btn.appendChild(el("span", "tab-lbl", p.title || p.id));
+      const x = el("span", "tab-close", "×");
+      x.setAttribute("role", "button");
+      x.setAttribute("tabindex", "-1");
+      x.setAttribute("aria-label", "Close tab");
+      x.title = currentLang === "en" ? "Close tab (middle-click)" : "关闭标签 (中键)";
+      btn.appendChild(x);
+      wireInspectorTabEvents(btn);
       tabBar.appendChild(btn);
     }
     let pane = insp.querySelector(`.insp-pane[data-pane="${CSS.escape(key)}"]`);
@@ -1561,12 +1798,12 @@ function syncPluginPanels(panels) {
       pane.appendChild(el("div", "plugin-pane-body"));
       insp.appendChild(pane);
     }
-    if (activeInspectorTab === key) {
-      btn.classList.add("active");
+    if (isInspectorTabVisible(key)) {
       pane.classList.add("active");
       requestPluginPanel(p.id);
     }
   });
+  syncInspectorTabsDOM();
 }
 
 function renderPluginPanelData(ev) {
@@ -1800,10 +2037,33 @@ function renderPluginPanelData(ev) {
 }
 $("toggle-inspector").addEventListener("click", () => {
   if ($("app").classList.contains("insp-open")) closeInspector();
-  else openInspector(activeInspectorTab);
+  else openInspector(openInspectorTabs.includes(activeInspectorTab) ? activeInspectorTab : (openInspectorTabs[0] || "cockpit"));
 });
 $("close-inspector").addEventListener("click", closeInspector);
-document.querySelectorAll(".insp-tab").forEach((b) => b.addEventListener("click", () => switchInspectorTab(b.dataset.tab)));
+document.querySelectorAll(".insp-tab").forEach((b) => wireInspectorTabEvents(b));
+document.querySelector(".insp-tabs")?.addEventListener("wheel", (e) => {
+  const bar = e.currentTarget;
+  if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+    bar.scrollLeft += e.deltaY;
+  }
+}, { passive: true });
+$("insp-add-btn")?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  const menu = $("insp-add-menu");
+  if (!menu) return;
+  const opening = menu.classList.contains("hidden");
+  if (opening) {
+    renderInspectorAddMenu();
+    menu.classList.remove("hidden");
+    $("insp-add-btn").setAttribute("aria-expanded", "true");
+  } else {
+    closeInspectorAddMenu();
+  }
+});
+document.addEventListener("click", (e) => {
+  if (!e.target.closest(".insp-add-wrap")) closeInspectorAddMenu();
+});
+syncInspectorTabsDOM();
 $("ctx-pill").addEventListener("click", () => openInspector("cockpit"));
 $("btw-quick").addEventListener("click", () => openInspector("btw"));
 
@@ -1837,7 +2097,7 @@ let cockpitProjectFilter = "__all__";
 let cockpitSessionGroups = [];
 let cockpitPollTimer = null;
 
-function onCockpit(ev, { fromHistory = false } = {}) {
+function onCockpit(ev, { fromHistory = false, forceRender = false } = {}) {
   if (!fromHistory && !ev?.viewing_history && ev?.session_id) {
     const changed = activeSession !== ev.session_id;
     activeSession = ev.session_id;
@@ -1885,6 +2145,14 @@ function onCockpit(ev, { fromHistory = false } = {}) {
     costEl.textContent = `${baseCost} · ${Math.round(hitPct)}%`;
     costEl.title = `${costEl.title || ""} · Prompt cache hit ${hitPct}%`.replace(/^\s*·\s*/, "");
   }
+
+  // Idle sleep: skip heavy SVG charts / spend bars DOM redraws when Cockpit tab
+  // is closed or in the background; hydrate instantly on next tab activation.
+  if (!forceRender && !fromHistory && !isInspectorTabVisible("cockpit")) {
+    _pendingCockpitEvent = ev;
+    return;
+  }
+  _pendingCockpitEvent = null;
 
   // Card 1: Context gauge + 5-segment popover
   $("ckRingFg").style.strokeDashoffset = String(251.33 * (1 - pct / 100));
@@ -2282,6 +2550,7 @@ function clearBtwUI() {
     '<p class="muted">随时顺嘴问旁枝问题，绝不污染主对话上下文；即使主任务正在运行中也可以并发提问。</p></div>';
 }
 function onBtwStart(ev) {
+  autoWakeInspectorTab("btw", { forceFocus: true });
   const box = $("btw-messages");
   box.querySelector(".btw-empty")?.remove();
   const u = el("div", "btw-item user");
@@ -2416,10 +2685,15 @@ let completedTodoBatches = [];
 let _todoDoneTimer = 0;
 
 function renderTodos(todos, completedBatches = undefined, justCompleted = 0) {
+  const prevActiveCount = currentTodos.length;
   const list = Array.isArray(todos) ? todos : [];
   currentTodos = list;
   if (Array.isArray(completedBatches)) {
     completedTodoBatches = completedBatches;
+  }
+  // Smart auto-wake: when a new active checklist starts, surface the Tasks tab automatically.
+  if (list.length > 0 && prevActiveCount === 0 && list.some((t) => t.status !== "completed")) {
+    autoWakeInspectorTab("tasks");
   }
   const done = list.filter((t) => t.status === "completed").length;
   const allDone = list.length > 0 && done === list.length;
@@ -3638,6 +3912,9 @@ function setBusy(b) {
   if (b && typeof hidePlanOverlays === "function") hidePlanOverlays();
   if (typeof refreshAllPlanCardsI18n === "function") refreshAllPlanCardsI18n();
   if (typeof updateQueueSendBtn === "function") updateQueueSendBtn();
+  if (b) {
+    dismissedTabsThisTurn.clear();
+  }
   if (!b) {
     historyTurnDay = null;
     if (managedDayHistory() && historyOpenDay !== localHistoryDay()) syncHistoryDay();
@@ -7303,9 +7580,9 @@ function onPlanFrame(ev) {
   const nextPlan = ev && ev.plan ? ev.plan : null;
   selectedPlanVer = nextPlan ? Number(nextPlan.version || 1) : null;
   renderPlanPane(nextPlan);
-  if (nextPlan && Number(nextPlan.version || 1) > prevVer && !$("app").classList.contains("insp-open")) {
-    // Open the Plan tab automatically when a brand-new plan is generated in Plan mode.
-    openInspector("plan");
+  if (nextPlan && Number(nextPlan.version || 1) > prevVer) {
+    // Open the Plan tab automatically when a brand-new or updated plan arrives.
+    autoWakeInspectorTab("plan");
   }
 }
 

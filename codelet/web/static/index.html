@@ -308,11 +308,40 @@
     <aside id="inspector">
       <div class="insp-head">
         <div class="insp-tabs" role="tablist">
-          <button class="insp-tab active" type="button" data-tab="cockpit" role="tab">Cockpit</button>
-          <button class="insp-tab" type="button" data-tab="btw" role="tab">Side <span class="tab-sub">/btw</span></button>
-          <button class="insp-tab" type="button" data-tab="plan" role="tab">Plan <span id="tab-plan-dot" class="tab-dot hidden"></span></button>
-          <button class="insp-tab" type="button" data-tab="tasks" role="tab">Tasks <span id="tab-tasks-cnt" class="tab-cnt">0</span></button>
-          <button class="insp-tab" type="button" data-tab="changes" role="tab">Changes <span id="tab-changes-cnt" class="tab-cnt">0</span></button>
+          <button class="insp-tab active" type="button" data-tab="cockpit" role="tab">
+            <svg class="tab-ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 12l4-3"/><circle cx="12" cy="12" r="1.5"/></svg>
+            <span class="tab-lbl">Cockpit</span>
+            <span class="tab-close" role="button" tabindex="-1" aria-label="Close tab" title="关闭标签 (中键)">×</span>
+          </button>
+          <button class="insp-tab" type="button" data-tab="btw" role="tab">
+            <svg class="tab-ic" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+            <span class="tab-lbl">Side <span class="tab-sub">/btw</span></span>
+            <span class="tab-close" role="button" tabindex="-1" aria-label="Close tab" title="关闭标签 (中键)">×</span>
+          </button>
+          <button class="insp-tab" type="button" data-tab="plan" role="tab">
+            <svg class="tab-ic" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="9" y1="13" x2="15" y2="13"/><line x1="9" y1="17" x2="13" y2="17"/></svg>
+            <span class="tab-lbl">Plan</span>
+            <span id="tab-plan-dot" class="tab-dot hidden"></span>
+            <span class="tab-close" role="button" tabindex="-1" aria-label="Close tab" title="关闭标签 (中键)">×</span>
+          </button>
+          <button class="insp-tab" type="button" data-tab="tasks" role="tab">
+            <svg class="tab-ic" viewBox="0 0 24 24"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+            <span class="tab-lbl">Tasks</span>
+            <span id="tab-tasks-cnt" class="tab-cnt">0</span>
+            <span class="tab-close" role="button" tabindex="-1" aria-label="Close tab" title="关闭标签 (中键)">×</span>
+          </button>
+          <button class="insp-tab" type="button" data-tab="changes" role="tab">
+            <svg class="tab-ic" viewBox="0 0 24 24"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg>
+            <span class="tab-lbl">Changes</span>
+            <span id="tab-changes-cnt" class="tab-cnt">0</span>
+            <span class="tab-close" role="button" tabindex="-1" aria-label="Close tab" title="关闭标签 (中键)">×</span>
+          </button>
+        </div>
+        <div class="insp-add-wrap">
+          <button id="insp-add-btn" class="insp-add-btn" type="button" title="打开其他面板" aria-label="Add panel tab" aria-expanded="false">
+            <svg class="ic" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          </button>
+          <div id="insp-add-menu" class="insp-add-menu hidden" role="menu"></div>
         </div>
         <button id="close-inspector" class="top-btn" type="button" title="Close drawer" aria-label="Close panel">
           <svg class="ic" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
