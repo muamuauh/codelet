@@ -232,7 +232,7 @@ class ManagedSession:
         plan_updated = False
         try:
             images = self.manager.images_for(attachments)
-            final_text = await self.agent.run_async(prompt, images=images or None)
+            final_text = await self.agent.run_async(prompt, images=images or None, turn_source=source)
             is_plan_turn = (
                 self.agent.config.permission_mode == PermissionMode.PLAN
                 or getattr(getattr(self.agent, "_turn", None), "label", "") == "plan"

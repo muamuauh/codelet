@@ -34,10 +34,15 @@ from .base import Tool, ToolResult
 # and no mutating shell operators (`;`, `&`, `<`, `>`, `` ` ``, `$(`, `||`) appear.
 READ_ONLY_COMMANDS = {"ls", "dir", "cat", "head", "tail", "wc", "find", "grep", "rg",
                       "tree", "pwd", "which", "where", "echo", "date", "stat", "file", "du",
+                      # Read-only OS/network/process diagnostics
+                      "tasklist", "netstat", "whoami", "hostname", "ipconfig", "uname", "ps",
+                      "ss", "lsof", "nslookup", "ping",
                       # PowerShell cmdlets and their aliases that only read
                       "get-childitem", "gci", "get-content", "gc", "type", "select-string",
                       "sls", "test-path", "get-location", "gl", "resolve-path", "get-item",
-                      "gi", "get-date", "write-output", "get-command", "gcm"}
+                      "gi", "get-date", "write-output", "get-command", "gcm",
+                      "get-process", "gps", "get-service", "gsv",
+                      "get-netipaddress", "get-nettcpconnection", "test-netconnection", "tnc"}
 READ_ONLY_PIPE_FILTERS = {"select-object", "select", "where-object", "where", "sort-object",
                           "sort", "format-table", "ft", "format-list", "fl", "out-string",
                           "measure-object", "measure", "group-object", "uniq", "cut", "tr"}

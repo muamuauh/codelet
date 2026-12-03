@@ -977,6 +977,10 @@ function updateTraceSummary(a, { done = false, cancelled = false, showDuration =
     } else {
       parts.push("执行中…");
     }
+    if (a.turnPolicy && a.turnPolicy.read_only) {
+      const pLbl = a.turnPolicy.label ? ` · ${a.turnPolicy.label}` : "";
+      parts.push(`[仅本轮只读${pLbl}]`);
+    }
     a.traceLabel.textContent = parts.join(" ");
     a.traceMeta.textContent = _liveStatsText(a) || fmtLiveElapsed(a.startedAt);
     _ensureLiveThinkTicker(a);
@@ -994,6 +998,10 @@ function updateTraceSummary(a, { done = false, cancelled = false, showDuration =
     parts.push("执行过程");
   }
   if (toolsSummary) parts.push(`(${toolsSummary})`);
+  if (a.turnPolicy && a.turnPolicy.read_only) {
+    const pLbl = a.turnPolicy.label ? ` · ${a.turnPolicy.label}` : "";
+    parts.push(`[仅本轮只读${pLbl}]`);
+  }
   if (a.errCount > 0) parts.push(`· ${a.errCount} 失败`);
   if (cancelled) parts.push("· 已中断");
   a.traceLabel.textContent = parts.join(" ");
@@ -1203,6 +1211,19 @@ function render(ev) {
     case "btw_done": return onBtwDone(ev);
     case "btw_error": return onBtwError(ev);
     case "btw_cleared": return clearBtwUI();
+    case "turn_policy": {
+      const a = ensureAssistant();
+      a.turnPolicy = {
+        label: String(ev.label || ""),
+        read_only: Boolean(ev.read_only),
+        source: String(ev.source || ""),
+      };
+      if (a.turnPolicy.read_only) {
+        ensureTrace(a, { open: true, running: true });
+        updateTraceSummary(a, { done: false });
+      }
+      return;
+    }
     case "thinking": return onThinking(ev.on);
     case "reasoning_delta": {
       const a = ensureAssistant(); clearThinking(a);

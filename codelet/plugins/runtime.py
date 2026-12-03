@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
+from contextvars import ContextVar
 import inspect
 import mimetypes
 import re
@@ -47,7 +49,34 @@ CAPABILITIES: frozenset[str] = frozenset({
     "app_schedule_view",  # app.register_schedule_view(): read-only schedule metadata
     "panel_auto_refresh",  # ctx.register_panel(..., auto_refresh_seconds=...)
     "sessions",        # app.session(key, workspace=...): a plugin-owned managed conversation
+    "turn_context",    # current_turn_context(): turn source & active permission_mode
 })
+
+
+# --------------------------------------------------------------------------- turn context
+
+_TURN_CTX: ContextVar[dict[str, Any]] = ContextVar(
+    "codelet_turn_ctx",
+    default={"source": "user", "permission_mode": "ask"},
+)
+
+
+def current_turn_context() -> dict[str, Any]:
+    """Return a copy of the active turn metadata (`source`, `permission_mode`)."""
+    return dict(_TURN_CTX.get())
+
+
+@contextlib.contextmanager
+def use_turn_context(source: str = "user", permission_mode: str = "ask"):
+    """Bind per-turn metadata for plugin turn policies and tool middleware."""
+    tok = _TURN_CTX.set({
+        "source": str(source or "user"),
+        "permission_mode": str(permission_mode or "ask").lower(),
+    })
+    try:
+        yield
+    finally:
+        _TURN_CTX.reset(tok)
 
 
 # --------------------------------------------------------------------------- background

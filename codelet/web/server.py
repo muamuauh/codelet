@@ -1735,6 +1735,9 @@ class Connection:
         if mode in ("normal", "ask", "auto", "plan"):
             self.mode = mode
             self.agent.set_permission_mode(PermissionMode(mode))
+            if self.managed is not None:
+                self.managed.mode = mode
+                self.managed.manager.changed()
             _save_workspace_state(self.workspace, {"mode": mode})
             _save_workspace_state("__defaults__", {"mode": mode})
             self.send({"type": "profile", **self._profile_data()})

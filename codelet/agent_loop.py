@@ -287,6 +287,8 @@ class AgentLoop:
         self._tool_call_counts: dict[str, int] = {}
         self._cockpit: Any = None
         self._turn: TurnPolicy | None = None     # policy of the turn in progress
+        self._prev_turn_read_only: bool = False  # whether the immediately preceding turn was read-only
+        self._turn_transient_note: str = ""      # per-turn transient directive (never persisted to history)
         # Runtime tool/skill toggles (GUI hot-plug). Disabled tools are hidden
         # from the model and refused if called; disabled skills drop out of the
         # system-prompt index.
@@ -328,15 +330,29 @@ class AgentLoop:
         """Synchronous wrapper for REPL use."""
         return asyncio.run(self.run_async(user_message))
 
-    async def run_async(self, user_message: str, images: list[dict[str, Any]] | None = None) -> str:
+    async def run_async(
+        self,
+        user_message: str,
+        images: list[dict[str, Any]] | None = None,
+        *,
+        turn_source: str = "user",
+    ) -> str:
         """Run one user turn inside this agent's workspace (see `_run_turn`)."""
+        from .plugins.runtime import use_turn_context
         token = _ws.set(self.workspace)
         try:
-            return await self._run_turn(user_message, images)
+            with use_turn_context(turn_source, self.config.permission_mode.value):
+                return await self._run_turn(user_message, images, turn_source=turn_source)
         finally:
             _ws.reset(token)
 
-    async def _run_turn(self, user_message: str, images: list[dict[str, Any]] | None = None) -> str:
+    async def _run_turn(
+        self,
+        user_message: str,
+        images: list[dict[str, Any]] | None = None,
+        *,
+        turn_source: str = "user",
+    ) -> str:
         """Run one user turn. `images` are Anthropic-shaped image content blocks
         (`{"type":"image","source":{...}}`) attached to the user message for
         vision-capable models."""
@@ -365,15 +381,39 @@ class AgentLoop:
 
         # Turn policy (e.g. the intent router): decided once, before the model
         # sees the message, and enforced in _dispatch_one for the whole turn.
+        # Keep per-turn notes transient (injected into API requests for this turn
+        # only) so a read-only turn never leaves lasting "policy inertia" on later
+        # interactive turns in the same session.
         self._turn = await self._decide_turn(user_message)
+        self._turn_transient_note = ""
         if self._turn is not None:
             self._sink.notice(f"turn: {self._turn.label}"
                               + (" (read-only)" if self._turn.read_only else ""), level="dim")
+            emit_fn = getattr(self._sink, "_emit", None)
+            if callable(emit_fn):
+                with contextlib.suppress(Exception):
+                    emit_fn({
+                        "type": "turn_policy",
+                        "label": self._turn.label,
+                        "read_only": bool(self._turn.read_only),
+                        "source": turn_source,
+                    })
             if self._turn.note:
-                user_message = f"{user_message}\n\n<turn_note>{self._turn.note}</turn_note>"
+                self._turn_transient_note = f"<turn_note>{self._turn.note}</turn_note>"
+        elif self._prev_turn_read_only:
+            # Explicitly inform the model that the previous read-only restriction
+            # has ended so it does not refuse tools on a fresh interactive turn.
+            self._turn_transient_note = (
+                "<turn_policy_reset>"
+                f"The previous read-only turn policy has ended. This turn (source={turn_source}) "
+                f"runs under the active session permission mode ({self.config.permission_mode.value}); "
+                "you may call available tools normally subject to permission and plugin safety guards."
+                "</turn_policy_reset>"
+            )
         self._trace("user_turn", prompt=clip(user_message, TEXT_CAP),
                     turn=self._turn.label if self._turn else None,
-                    read_only=bool(self._turn and self._turn.read_only))
+                    read_only=bool(self._turn and self._turn.read_only),
+                    source=turn_source)
 
         if images:
             content: list[dict[str, Any]] = []
@@ -537,6 +577,8 @@ class AgentLoop:
         )
         if self.last_turn_cost_usd > 0 and hasattr(self.context, "record_last_assistant_cost"):
             self.context.record_last_assistant_cost(self.last_turn_cost_usd)
+        self._prev_turn_read_only = bool(self._turn and self._turn.read_only)
+        self._turn_transient_note = ""
         self._trace("turn_end", final_chars=len(final_text), llm_calls=llm_calls,
                     max_turns_hit=max_turns_hit, stop_reason=stop_reason,
                     auto_continues=auto_continues, turn_cost_usd=self.last_turn_cost_usd,
@@ -1403,6 +1445,23 @@ class AgentLoop:
             out[-1] = {**last, "content": [*content, {"type": "text", "text": notice}]}
         return out
 
+    def _with_turn_note(self, api_messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Attach this turn's transient `<turn_note>` / `<turn_policy_reset>` to
+        the trailing user message without persisting it into conversation history."""
+        note = self._turn_transient_note
+        if not note or not api_messages:
+            return api_messages
+        last = api_messages[-1]
+        if last.get("role") != "user":
+            return api_messages
+        out = list(api_messages)
+        content = last.get("content")
+        if isinstance(content, str):
+            out[-1] = {**last, "content": f"{content}\n\n{note}"}
+        elif isinstance(content, list):
+            out[-1] = {**last, "content": [*content, {"type": "text", "text": note}]}
+        return out
+
     def _chat_blocking(
         self,
         on_text: "Callable[[str], None] | None" = None,
@@ -1413,8 +1472,10 @@ class AgentLoop:
              if s.get("name") not in self._disabled_tools),
             key=lambda s: str(s.get("name") or ""),
         )
-        api_msgs = self._with_mode_notice(
-            self._with_todo_reminder(self.context.get_api_messages())
+        api_msgs = self._with_turn_note(
+            self._with_mode_notice(
+                self._with_todo_reminder(self.context.get_api_messages())
+            )
         )
         kwargs: dict[str, Any] = {
             "messages": api_msgs,
