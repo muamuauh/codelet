@@ -1,0 +1,127 @@
+// Run with: node --test tests/history_rollover.test.cjs
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const vm = require('node:vm');
+const app = fs.readFileSync(path.join(__dirname, '../codelet/web/static/app.js'), 'utf8');
+
+function harness() {
+  const handlers = {};
+  let clock = new Date(2026, 11, 2, 23, 59, 59);
+  let timer;
+  class Clock extends Date {
+    constructor(...args) { super(...(args.length ? args : [clock.getTime()])); }
+  }
+  function node() {
+    return {
+      children: [], classList: { toggle() {} }, addEventListener() {},
+      appendChild(child) { return this.insertBefore(child, null); },
+      insertBefore(child, before) {
+        this.children.splice(before ? this.children.indexOf(before) : this.children.length, 0, child);
+        return child;
+      },
+      set innerHTML(_) { this.children = []; },
+    };
+  }
+  const transcript = node();
+  const ctx = vm.createContext({
+    transcript, Date: Clock, document: { createElement: node, createComment: node,
+      addEventListener: (key, fn) => { handlers[key] = fn; } },
+    window: { addEventListener: (key, fn) => { handlers[key] = fn; } },
+    el: node, currentLang: 'zh', activeSession: 'duty', busy: false,
+    historyViewMode: 'day', historySessionMeta: { isManaged: true, totalMessages: 0 },
+    historyDays: new Map(), historyDaySession: 'duty', historyOpenDay: null, historyDayTimer: null, historyTurnDay: null,
+    setTimeout: (fn, delay) => { timer = { fn, delay }; return 1; },
+    clearTimeout: () => { timer = null; }, renderHistoryModeBar() {},
+  });
+  vm.runInContext(app.slice(app.indexOf('function _parseIsoDate('), app.indexOf('function fmtFullDateTime(')), ctx);
+  vm.runInContext(app.slice(app.indexOf('function formatBucketCounts('), app.indexOf('function renderHistoryModeBar(')), ctx);
+  return { ctx, transcript, handlers, timer: () => timer,
+    advance: () => { clock = new Date(2026, 11, 3, 0, 0, 1); } };
+}
+
+test('managed day view folds at midnight and creates today only when there is content', () => {
+  const { ctx, transcript, timer, advance } = harness();
+  ctx.appendLiveHistory('yesterday', null, 'msg_count');
+  assert.equal(transcript.children[0].open, true);
+  assert.ok(timer().delay < 2000);
+  advance();
+  timer().fn();
+  assert.equal(transcript.children.length, 1);
+  assert.equal(transcript.children[0].open, false);
+  ctx.appendLiveHistory('today', null, 'note_count');
+  assert.equal(transcript.children[1].open, true);
+  assert.equal(ctx.historyDays.get('2026-12-03').body.children[0], 'today');
+  const previous = ctx.historyDays.get('2026-12-02');
+  previous.det.open = true;
+  ctx.appendLiveHistory('late notice', new Date(2026, 11, 2, 23, 59, 58).toISOString(), 'note_count');
+  assert.equal(previous.det.open, true); // Manually opened history remains open within the day.
+  assert.equal(previous.body.children[1], 'late notice');
+});
+
+test('focus catches overnight sleep, but a live turn can finish before folding', () => {
+  const { ctx, transcript, handlers, advance } = harness();
+  ctx.appendLiveHistory('streaming');
+  ctx.busy = true;
+  advance();
+  handlers.focus();
+  assert.equal(transcript.children[0].open, true);
+  ctx.busy = false;
+  handlers.focus();
+  assert.equal(transcript.children[0].open, false);
+});
+
+test('resuming a managed session with only yesterday’s history leaves it collapsed', async () => {
+  const { ctx, transcript, advance } = harness();
+  advance();
+  const requests = [];
+  Object.assign(ctx, {
+    historyBucketsGen: 0,
+    safe: async (url) => {
+      requests.push(url);
+      return { is_managed: true, total_messages: 1,
+        buckets: [{ key: '2026-12-02', count: 1, msg_count: 1, note_count: 0, start_idx: 0, end_idx: 1 }] };
+    },
+    current: null, historyLoadedStart: 0, historyHasOlder: false, historyLoadingOlder: false,
+    activeMode: 'auto', toggleEmpty() {}, scroll() {},
+  });
+  vm.runInContext(app.slice(app.indexOf('async function loadBucketedHistory('), app.indexOf('function renderLoadOlderBar(')), ctx);
+  await ctx.loadBucketedHistory('duty', 'day');
+  assert.equal(transcript.children[0].open, false);
+  assert.equal(requests.length, 1); // No body request until the user opens an old day.
+});
+
+test('switching sessions or views stops managed day grouping', () => {
+  const { ctx, transcript, timer } = harness();
+  ctx.appendLiveHistory('duty');
+  ctx.resetHistoryDays();
+  assert.equal(timer(), null);
+  ctx.activeSession = 'ordinary';
+  ctx.appendLiveHistory('ordinary');
+  assert.equal(transcript.children[1], 'ordinary');
+  ctx.activeSession = 'duty';
+  ctx.historyViewMode = 'week';
+  ctx.resetHistoryDays('duty');
+  ctx.appendLiveHistory('week');
+  assert.equal(transcript.children[2], 'week');
+});
+
+test('cross-midnight assistant reply stays in the prompting user turn day bucket', () => {
+  const { ctx, transcript, advance } = harness();
+  ctx.busy = true;
+  ctx.appendLiveHistory('user_prompt', new Date(2026, 11, 2, 23, 59, 55).toISOString(), 'msg_count', 'user');
+  advance(); // 2026-12-03 00:00:01
+  ctx.appendLiveHistory('assistant_reply', new Date(2026, 11, 3, 0, 0, 1).toISOString(), 'msg_count', 'assistant');
+  // Both prompt and reply belong to 2026-12-02, no orphan reply bucket created for 2026-12-03.
+  assert.equal(transcript.children.length, 1);
+  assert.deepEqual(ctx.historyDays.get('2026-12-02').body.children, ['user_prompt', 'assistant_reply']);
+  // After the turn finishes, yesterday's completed turn folds cleanly and a new day message opens today.
+  ctx.busy = false;
+  ctx.historyTurnDay = null;
+  ctx.syncHistoryDay();
+  assert.equal(ctx.historyDays.get('2026-12-02').det.open, false);
+  ctx.appendLiveHistory('new_day_msg', new Date(2026, 11, 3, 0, 5, 0).toISOString(), 'msg_count', 'user');
+  assert.equal(transcript.children.length, 2);
+  assert.equal(ctx.historyDays.get('2026-12-03').det.open, true);
+});

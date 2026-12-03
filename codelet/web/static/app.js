@@ -792,7 +792,7 @@ function summarizeToolInput(name, input) {
 }
 
 // ---------- messages & collapsible turn trace ----------
-function addMessage(role, { ts = null } = {}) {
+function addMessage(role, { ts = null, container = null } = {}) {
   const msg = el("div", `msg ${role}`);
   const avatar = el("div", "avatar", role === "assistant" ? "" : "U");
   if (role === "assistant") setLogo(avatar);
@@ -830,7 +830,8 @@ function addMessage(role, { ts = null } = {}) {
   entry.bubble = bubble;
   body.appendChild(bubble);
   msg.appendChild(body);
-  transcript.appendChild(msg);
+  if (container) container.appendChild(msg);
+  else appendLiveHistory(msg, ts, "msg_count", role);
   toggleEmpty(); scroll();
   return entry;
 }
@@ -1053,6 +1054,7 @@ function render(ev) {
     case "cleared":
       transcript.innerHTML = ""; current = null; activeSession = null;
       historyViewMode = "flat";
+      resetHistoryDays();
       historySessionMeta = { isManaged: false, multiDay: false, totalMessages: 0 };
       historyBucketCache.clear();
       historyBucketsGen += 1;
@@ -1181,7 +1183,7 @@ function render(ev) {
         if (atBottom()) scroll();
         return;
       }
-      transcript.appendChild(el("div", `note ${lvl}`, ev.message));
+      appendLiveHistory(el("div", `note ${lvl}`, ev.message), ev.ts);
       toggleEmpty();
       if (atBottom()) scroll();
       return;
@@ -1219,7 +1221,7 @@ function render(ev) {
     case "resumed": return onResumed(ev);
     case "error": {
       if (current) { flushAssistantMarkdown(current); finalizeAssistantTurn(current, { cancelled: true }); }
-      transcript.appendChild(el("div", "note error", ev.message));
+      appendLiveHistory(el("div", "note error", ev.message), ev.ts);
       current = null; setBusy(false); toggleEmpty(); scroll();
       return;
     }
@@ -1253,7 +1255,7 @@ function appendPauseBanner(ev) {
   }
   acts.appendChild(mkBtn(t("turn.continue_btn"), "primary", () => dispatchPlanPrompt(t("turn.continue_prompt"))));
   card.appendChild(acts);
-  transcript.appendChild(card);
+  appendLiveHistory(card);
   toggleEmpty();
 }
 
@@ -1277,7 +1279,7 @@ function appendMaxTurnsBanner(limit) {
   acts.appendChild(contBtn);
   card.appendChild(msg);
   card.appendChild(acts);
-  transcript.appendChild(card);
+  appendLiveHistory(card);
   toggleEmpty();
 }
 
@@ -1304,7 +1306,7 @@ function appendCostLimitBanner(turnCost, limitUsd) {
   acts.appendChild(contBtn);
   card.appendChild(msg);
   card.appendChild(acts);
-  transcript.appendChild(card);
+  appendLiveHistory(card);
   toggleEmpty();
 }
 
@@ -1451,7 +1453,7 @@ function onExternalPrompt(ev) {
   scroll(true);
 }
 function pushNotice(message, level = "info") {
-  transcript.appendChild(el("div", `note ${level}`, message));
+  appendLiveHistory(el("div", `note ${level}`, message));
   toggleEmpty();
   if (atBottom()) scroll();
 }
@@ -2885,7 +2887,7 @@ function addCompactionMarker(summary, ts) {
   const body = el("div", "compaction-body md");
   body.innerHTML = renderMarkdown(summary || "");
   box.appendChild(body);
-  transcript.appendChild(box);
+  appendLiveHistory(box);
   toggleEmpty();
 }
 let historyLoadedStart = 0;
@@ -2963,23 +2965,14 @@ function appendHistoryItem(m, { container = transcript } = {}) {
     return null;
   }
   if (m.role === "plugin_note") {
-    if (container === transcript) {
-      addPluginNote(m);
-    } else {
-      const prevLen = transcript.children.length;
-      addPluginNote(m);
-      if (transcript.children.length > prevLen) container.appendChild(transcript.lastElementChild);
-    }
+    addPluginNote(m, container);
     return null;
   }
   if (m.role === "auto_continue") {
     container.appendChild(el("div", "note dim", "↻ " + t("turn.auto_continue_marker").replace("{x}", m.text || "")));
     return null;
   }
-  const b = addMessage(m.role, { ts: m.ts || 0 });
-  if (container !== transcript && b.msg.parentNode === transcript) {
-    container.appendChild(b.msg);
-  }
+  const b = addMessage(m.role, { ts: m.ts || 0, container });
   b.finalized = true;
   b.text = m.text || "";
   if (m.role === "assistant") {
@@ -3008,6 +3001,11 @@ let historySessionMeta = { isManaged: false, multiDay: false, totalMessages: 0 }
 const historyBucketCache = new Map();
 const HISTORY_BUCKET_CACHE_MAX = 24;
 let historyBucketsGen = 0;
+let historyDayTimer;
+let historyOpenDay = null;
+let historyDaySession = null;
+let historyTurnDay = null;
+const historyDays = new Map();
 const activeBlobUrls = new Set();
 
 function trackBlobUrl(file) {
@@ -3059,26 +3057,121 @@ function formatBucketCounts(b) {
   return parts.join(" · ");
 }
 
+function localHistoryDay(date = new Date()) {
+  return `${date.getFullYear()}-${_pad2(date.getMonth() + 1)}-${_pad2(date.getDate())}`;
+}
+
+function managedDayHistory() {
+  return activeSession && historyDaySession === activeSession && historyViewMode === "day" && historySessionMeta.isManaged;
+}
+
+function resetHistoryDays(sid = null) {
+  clearTimeout(historyDayTimer);
+  historyOpenDay = null;
+  historyDaySession = sid;
+  historyTurnDay = null;
+  historyDays.clear();
+}
+
+function syncHistoryDay() {
+  clearTimeout(historyDayTimer);
+  if (!managedDayHistory()) return;
+  const now = new Date();
+  const today = localHistoryDay(now);
+  if (historyOpenDay !== today && !busy) {
+    for (const [day, { det }] of historyDays) {
+      det.open = day === today;
+      det.classList.toggle("latest", day === today);
+    }
+    historyOpenDay = today;
+  }
+  const next = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+  historyDayTimer = setTimeout(syncHistoryDay, next - now + 50);
+}
+
+// Timers can be throttled overnight when the window is hidden or the machine sleeps.
+document.addEventListener("visibilitychange", () => { if (!document.hidden) syncHistoryDay(); });
+window.addEventListener("focus", syncHistoryDay);
+
+function buildHistoryBucket(b, open) {
+  const det = document.createElement("details");
+  det.className = "hist-bucket" + (open ? " latest" : "");
+  det.open = open;
+  const sum = document.createElement("summary");
+  sum.className = "hist-bucket-sum";
+  sum.innerHTML = `<svg class="ic hist-bucket-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>`;
+  const label = b.key === "undated" ? (currentLang === "en" ? "Earlier" : "更早记录") : String(b.label || b.key || "");
+  sum.appendChild(el("span", "hist-bucket-lbl mono", label));
+  const count = el("span", "hist-bucket-cnt", formatBucketCounts(b));
+  sum.appendChild(count);
+  if (b.preview) sum.appendChild(el("span", "hist-bucket-prev", b.preview));
+  det.appendChild(sum);
+  const body = el("div", "hist-bucket-body");
+  det.appendChild(body);
+  return { det, body, count, totals: { ...b } };
+}
+
+function appendLiveHistory(node, ts, kind, role = null) {
+  if (!managedDayHistory()) return transcript.appendChild(node);
+  const today = localHistoryDay();
+  if (historyOpenDay !== today && !busy) syncHistoryDay();
+  const date = _parseIsoDate(ts);
+  let day = date ? localHistoryDay(date) : today;
+  if (role === "user") {
+    historyTurnDay = day;
+  } else if (role === "assistant" && historyTurnDay && historyDays.has(historyTurnDay)) {
+    // Keep a cross-midnight assistant reply in the same day bucket as its prompting user turn.
+    day = historyTurnDay;
+  }
+  let bucket = historyDays.get(day);
+  if (!bucket) {
+    bucket = buildHistoryBucket({ key: day, count: 0, msg_count: 0, note_count: 0 }, day === today);
+    const nextDay = [...historyDays.keys()].filter((key) => key !== "undated" && key > day).sort()[0];
+    transcript.insertBefore(bucket.det, historyDays.get(nextDay)?.det ?? null);
+    historyDays.set(day, bucket);
+  }
+  bucket.totals.count += 1;
+  if (kind) {
+    bucket.totals[kind] += 1;
+    historySessionMeta.totalMessages += 1;
+    renderHistoryModeBar({ bucketCount: historyDays.size });
+  }
+  bucket.count.textContent = formatBucketCounts(bucket.totals);
+  return bucket.body.appendChild(node);
+}
+
 function renderHistoryModeBar({ bucketCount = null } = {}) {
   const existing = transcript.querySelector(".hist-mode-bar");
-  if (existing) existing.remove();
-  if (!activeSession || (historySessionMeta.totalMessages <= 0 && !historySessionMeta.isManaged)) return;
+  if (!activeSession || (historySessionMeta.totalMessages <= 0 && !historySessionMeta.isManaged)) {
+    if (existing) existing.remove();
+    return;
+  }
 
-  const bar = el("div", "hist-mode-bar");
-  const info = el("span", "hist-mode-info");
   const total = historySessionMeta.totalMessages || 0;
+  let infoText = "";
   if (historyViewMode === "day" && bucketCount != null) {
-    info.textContent = currentLang === "en"
+    infoText = currentLang === "en"
       ? `${bucketCount} days · ${total} items`
       : `按天折叠 · ${bucketCount} 天 / ${total} 条`;
   } else if (historyViewMode === "week" && bucketCount != null) {
-    info.textContent = currentLang === "en"
+    infoText = currentLang === "en"
       ? `${bucketCount} weeks · ${total} items`
       : `按周折叠 · ${bucketCount} 周 / ${total} 条`;
   } else {
-    info.textContent = currentLang === "en" ? `${total} items` : `共 ${total} 条记录`;
+    infoText = currentLang === "en" ? `${total} items` : `共 ${total} 条记录`;
   }
-  bar.appendChild(info);
+
+  if (existing) {
+    const infoEl = existing.querySelector(".hist-mode-info");
+    if (infoEl) infoEl.textContent = infoText;
+    existing.querySelectorAll(".hist-mode-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.mode === historyViewMode);
+    });
+    return;
+  }
+
+  const bar = el("div", "hist-mode-bar");
+  bar.appendChild(el("span", "hist-mode-info", infoText));
 
   const seg = el("div", "hist-mode-seg");
   const modes = [
@@ -3089,6 +3182,7 @@ function renderHistoryModeBar({ bucketCount = null } = {}) {
   modes.forEach(([m, label]) => {
     const btn = el("button", "hist-mode-btn" + (historyViewMode === m ? " active" : ""), label);
     btn.type = "button";
+    btn.dataset.mode = m;
     btn.onclick = () => setHistoryViewMode(m);
     seg.appendChild(btn);
   });
@@ -3100,6 +3194,7 @@ async function setHistoryViewMode(mode) {
   if (!activeSession || !["flat", "day", "week"].includes(mode)) return;
   if (historyViewMode === mode) return;
   historyViewMode = mode;
+  resetHistoryDays();
   saveHistoryMode(activeSession, mode);
   const sid = activeSession;
   if (mode === "flat") {
@@ -3138,40 +3233,35 @@ async function loadBucketedHistory(sid, gran, { tailMessages = null, tailStart =
 
   let lastPlanCandidate = null;
   const hydrateTasks = [];
+  resetHistoryDays(sid);
+  const rollover = managedDayHistory();
+  const today = localHistoryDay();
+  if (rollover) historyOpenDay = today;
 
   buckets.forEach((b, idx) => {
     const isLatest = idx === buckets.length - 1;
-    const det = document.createElement("details");
-    det.className = "hist-bucket" + (isLatest ? " latest" : "");
-    det.open = isLatest;
-
-    const sum = document.createElement("summary");
-    sum.className = "hist-bucket-sum";
-    sum.innerHTML = `<svg class="ic hist-bucket-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>`;
-    const labelText = b.key === "undated"
-      ? (currentLang === "en" ? "Earlier" : "更早记录")
-      : String(b.label || b.key || "");
-    sum.appendChild(el("span", "hist-bucket-lbl mono", labelText));
-    sum.appendChild(el("span", "hist-bucket-cnt", formatBucketCounts(b)));
-    if (b.preview) sum.appendChild(el("span", "hist-bucket-prev", b.preview));
-    det.appendChild(sum);
-
-    const body = el("div", "hist-bucket-body");
-    det.appendChild(body);
+    const open = rollover ? b.key === today : isLatest;
+    const bucket = buildHistoryBucket(b, open);
+    const { det, body } = bucket;
+    // History and live events may arrive concurrently. Replace only the history nodes.
+    const boundary = document.createComment("end of persisted history");
+    body.appendChild(boundary);
+    if (rollover) historyDays.set(b.key, bucket);
     transcript.appendChild(det);
+    let loadingNode = null;
 
     const cacheKey = `${sid}:${gran}:${b.start_idx}-${b.end_idx}`;
     let loaded = false;
     let loading = false;
 
     const renderList = (items) => {
-      body.innerHTML = "";
+      loadingNode?.remove();
       const frag = document.createDocumentFragment();
       items.forEach((m) => {
         const cand = appendHistoryItem(m, { container: frag });
         if (isLatest && cand) lastPlanCandidate = cand;
       });
-      body.appendChild(frag);
+      body.insertBefore(frag, boundary);
       loaded = true;
     };
 
@@ -3190,8 +3280,8 @@ async function loadBucketedHistory(sid, gran, { tailMessages = null, tailStart =
         return;
       }
       loading = true;
-      body.innerHTML = "";
-      body.appendChild(el("div", "hist-bucket-loading", currentLang === "en" ? "Loading…" : "正在按需加载…"));
+      loadingNode = el("div", "hist-bucket-loading", currentLang === "en" ? "Loading…" : "正在按需加载…");
+      body.insertBefore(loadingNode, boundary);
       try {
         const res = await safe(`/api/sessions/${encodeURIComponent(sid)}/messages?start=${b.start_idx}&end=${b.end_idx}`);
         if (!res || activeSession !== sid || gen !== historyBucketsGen) return;
@@ -3199,6 +3289,8 @@ async function loadBucketedHistory(sid, gran, { tailMessages = null, tailStart =
         setBucketCache(cacheKey, items);
         renderList(items);
       } finally {
+        loadingNode?.remove();
+        loadingNode = null;
         loading = false;
       }
     };
@@ -3206,11 +3298,10 @@ async function loadBucketedHistory(sid, gran, { tailMessages = null, tailStart =
     det.addEventListener("toggle", () => {
       if (det.open && !loaded) hydrate();
     });
-    if (isLatest) {
-      hydrateTasks.push(hydrate());
-    }
+    if (open) hydrateTasks.push(hydrate());
   });
 
+  if (rollover) syncHistoryDay();
   renderHistoryModeBar({ bucketCount: buckets.length });
   if (hydrateTasks.length) await Promise.all(hydrateTasks);
   if (activeSession !== sid || gen !== historyBucketsGen) return;
@@ -3273,6 +3364,7 @@ function renderLoadOlderBar() {
 }
 
 function onResumed(ev) {
+  resetHistoryDays();
   transcript.innerHTML = ""; current = null;
   revokeAllBlobUrls();
   historyBucketsGen += 1;
@@ -3294,6 +3386,10 @@ function onResumed(ev) {
 
   const isLiveBusy = Boolean(ev.busy);
   historyViewMode = preferredHistoryMode(activeSession, { isManaged, multiDay });
+  if (totalMsgs === 0 && isManaged && historyViewMode === "day") {
+    resetHistoryDays(activeSession);
+    syncHistoryDay();
+  }
   setBusy(isLiveBusy);
   if (typeof renderPlanPane === "function") renderPlanPane(ev.plan || null);
   if (typeof renderQueueTray === "function") renderQueueTray();
@@ -3416,6 +3512,10 @@ function setBusy(b) {
   if (b && typeof hidePlanOverlays === "function") hidePlanOverlays();
   if (typeof refreshAllPlanCardsI18n === "function") refreshAllPlanCardsI18n();
   if (typeof updateQueueSendBtn === "function") updateQueueSendBtn();
+  if (!b) {
+    historyTurnDay = null;
+    if (managedDayHistory() && historyOpenDay !== localHistoryDay()) syncHistoryDay();
+  }
 }
 
 // ---------- theme & sidebar ----------
@@ -3570,7 +3670,7 @@ async function uploadFiles(fileList) {
   const locals = files.map((f) => ({ is_image: f.type.startsWith("image/"), url: trackBlobUrl(f) }));
   let res;
   try { res = await (await fetch("/api/upload", { method: "POST", body: fd })).json(); }
-  catch (_) { transcript.appendChild(el("div", "note error", "upload failed")); return; }
+  catch (_) { appendLiveHistory(el("div", "note error", "upload failed")); return; }
   (res.files || []).forEach((sv, i) => attachments.push({ ...sv, url: locals[i] && locals[i].url }));
   renderAttachments();
 }
@@ -4063,7 +4163,7 @@ function onManagedSessions(ev) {
     } catch (_) {}
   }
 }
-function addPluginNote(n) {
+function addPluginNote(n, container = null) {
   const box = el("div", "plugin-note " + (n.level || "info"));
   const head = el("span", "pn-src", "⚙ " + (n.source || "plugin"));
   box.appendChild(head);
@@ -4071,7 +4171,8 @@ function addPluginNote(n) {
   const body = el("div", "pn-body md");
   body.innerHTML = renderMarkdown(n.text || "");
   box.appendChild(body);
-  transcript.appendChild(box);
+  if (container) container.appendChild(box);
+  else appendLiveHistory(box, n.ts, "note_count");
   toggleEmpty();
   if (atBottom()) scroll();
 }

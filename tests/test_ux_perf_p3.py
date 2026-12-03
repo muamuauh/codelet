@@ -118,3 +118,23 @@ def test_session_search_and_fork_and_decision_settings_api(tmp_path: Path, monke
     assert saved["decision_model"]["model"] == "typesafe/jev-1.14"
     assert saved["decision_model"]["api_key_configured"] is True
     assert saved["decision_model"]["features"]["safe_readonly_bash"] is False
+
+
+def test_group_transcript_buckets_keeps_cross_midnight_turn_together():
+    from datetime import datetime
+    from codelet.web.server import _group_transcript_buckets
+
+    t_user = datetime(2026, 12, 2, 23, 59, 55).timestamp()
+    t_asst = datetime(2026, 12, 3, 0, 0, 8).timestamp()
+    t_next = datetime(2026, 12, 3, 0, 5, 0).timestamp()
+    msgs = [
+        {"role": "user", "text": "late night question", "ts": t_user},
+        {"role": "assistant", "text": "reply after midnight", "ts": t_asst},
+        {"role": "user", "text": "morning follow-up", "ts": t_next},
+    ]
+    buckets = _group_transcript_buckets(msgs, "day")
+    assert len(buckets) == 2
+    assert buckets[0]["key"] == "2026-12-02"
+    assert buckets[0]["start_idx"] == 0 and buckets[0]["end_idx"] == 2
+    assert buckets[1]["key"] == "2026-12-03"
+    assert buckets[1]["start_idx"] == 2 and buckets[1]["end_idx"] == 3

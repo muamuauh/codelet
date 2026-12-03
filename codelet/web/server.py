@@ -2466,10 +2466,26 @@ def _group_transcript_buckets(
     gran = "week" if str(granularity or "").lower() == "week" else "day"
     buckets: list[dict[str, Any]] = []
     cur: dict[str, Any] | None = None
+    prev_role = ""
+    prev_ts = 0.0
 
     for idx, m in enumerate(messages):
+        role = str(m.get("role") or "")
         ts = float(m.get("ts") or 0)
-        if ts > 0:
+        # Keep a cross-midnight assistant reply in the same bucket as its
+        # immediately preceding user prompt (within a 1-hour turn window) so a
+        # single Q&A turn is never split across two days.
+        if (
+            cur is not None
+            and role == "assistant"
+            and prev_role == "user"
+            and ts > 0
+            and prev_ts > 0
+            and 0 <= (ts - prev_ts) <= 3600
+        ):
+            key = cur["key"]
+            label = cur["label"]
+        elif ts > 0:
             dt = datetime.fromtimestamp(ts)
             if gran == "week":
                 iso_y, iso_w, iso_wd = dt.isocalendar()
@@ -2487,6 +2503,9 @@ def _group_transcript_buckets(
         else:
             key = "undated"
             label = "undated"
+        prev_role = role
+        if ts > 0:
+            prev_ts = ts
 
         if cur is None or cur["key"] != key:
             cur = {
