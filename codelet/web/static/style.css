@@ -1914,3 +1914,76 @@ details.st-sec-collapsible[open] > .st-sec-sum .st-sec-chev { transform: rotate(
 }
 .queue-act-btn:hover { border-color: var(--accent); color: var(--text); }
 .queue-act-btn.danger:hover { border-color: var(--err); color: var(--err); }
+
+
+/* Fast Decision Model (System-1 / Jev) Card in Settings -> Models & API */
+.st-jev-section {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.st-jev-features {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+
+/* P3: Cross-bucket Session Search Bar */
+.chat-search-bar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background: var(--bg-panel, var(--bg));
+  border-bottom: 1px solid var(--border);
+  padding: 8px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.chat-search-bar.hidden { display: none; }
+.chat-search-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.chat-search-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 13px;
+}
+.chat-search-results {
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.chat-search-results.hidden { display: none; }
+.chat-search-hit {
+  text-align: left;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 6px 8px;
+  color: var(--fg);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.chat-search-hit:hover {
+  background: var(--bg-hover, rgba(255,255,255,0.05));
+  border-color: var(--border);
+}
+.chat-search-meta { font-size: 11px; opacity: 0.7; }
+.chat-search-snip { font-size: 12.5px; line-height: 1.35; }

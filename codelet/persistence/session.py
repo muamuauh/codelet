@@ -42,6 +42,7 @@ import tempfile
 import time
 from dataclasses import asdict
 from datetime import datetime
+from collections import OrderedDict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -51,10 +52,20 @@ if TYPE_CHECKING:  # pragma: no cover
 
 SESSION_DIR = Path.home() / ".codelet" / "sessions"
 PROJECT_REGISTRY_NAME = "sessions.json"
+# Bounded LRU caches so long-running web/desktop processes never leak RAM across sessions.
+_SESSION_META_CACHE_MAX = 256
+_NOTES_CACHE_MAX = 16
 # In-memory metadata cache for `list_sessions()`: path_str -> (mtime_ns, size, summary_dict).
-_SESSION_META_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
+_SESSION_META_CACHE: "OrderedDict[str, tuple[int, int, dict[str, Any]]]" = OrderedDict()
 # In-memory cache for `{id}.notes.jsonl`: path_str -> (mtime_ns, size, notes_list).
-_NOTES_CACHE: dict[str, tuple[int, int, list[dict[str, Any]]]] = {}
+_NOTES_CACHE: "OrderedDict[str, tuple[int, int, list[dict[str, Any]]]]" = OrderedDict()
+
+
+def _lru_set(cache: OrderedDict, key: str, value: Any, max_size: int) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > max_size:
+        cache.popitem(last=False)
 
 
 def archive_path(session_id: str, base_dir: Path | None = None) -> Path:
@@ -114,6 +125,7 @@ def load_notes(
             st = path.stat()
             cached = _NOTES_CACHE.get(key)
             if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                _NOTES_CACHE.move_to_end(key)
                 return list(cached[2])
             rows: list[dict[str, Any]] = []
             with path.open("r", encoding="utf-8", errors="replace") as fh:
@@ -127,7 +139,7 @@ def load_notes(
                         continue
                     if isinstance(row, dict):
                         rows.append(row)
-            _NOTES_CACHE[key] = (st.st_mtime_ns, st.st_size, rows)
+            _lru_set(_NOTES_CACHE, key, (st.st_mtime_ns, st.st_size, rows), _NOTES_CACHE_MAX)
             return list(rows)
         except OSError:
             pass
@@ -349,6 +361,7 @@ def list_sessions(base_dir: Path | None = None) -> list[dict[str, Any]]:
             continue
         cached = _SESSION_META_CACHE.get(key)
         if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            _SESSION_META_CACHE.move_to_end(key)
             out.append(dict(cached[2]))
             continue
         try:
@@ -367,7 +380,7 @@ def list_sessions(base_dir: Path | None = None) -> list[dict[str, Any]]:
             "message_count": len(data.get("messages") or []),
             "owner": data.get("owner") or None,
         }
-        _SESSION_META_CACHE[key] = (st.st_mtime_ns, st.st_size, meta)
+        _lru_set(_SESSION_META_CACHE, key, (st.st_mtime_ns, st.st_size, meta), _SESSION_META_CACHE_MAX)
         out.append(dict(meta))
     out.sort(key=lambda d: d.get("updated_at") or "", reverse=True)
     return out

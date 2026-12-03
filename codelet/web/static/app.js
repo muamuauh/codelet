@@ -714,16 +714,30 @@ function setAssistantMarkdown(a) {
 }
 function scheduleAssistantMarkdown(a) {
   a._mdDirty = true;
-  if (a._mdRaf) return;
-  a._mdRaf = requestAnimationFrame(() => {
+  if (a._mdRaf || a._mdTimer) return;
+  // Throttle full markdown re-parse on long streaming replies (>1200 chars)
+  // to ~65ms so the main thread stays smooth without 16ms frame jank.
+  const len = (a.text || "").length;
+  const delay = len > 1200 ? 65 : 0;
+  const run = () => {
     a._mdRaf = 0;
+    a._mdTimer = 0;
     if (!a._mdDirty) return;
     setAssistantMarkdown(a);
     if (atBottom()) scroll();
-  });
+  };
+  if (delay > 0) {
+    a._mdTimer = setTimeout(() => {
+      a._mdTimer = 0;
+      a._mdRaf = requestAnimationFrame(run);
+    }, delay);
+  } else {
+    a._mdRaf = requestAnimationFrame(run);
+  }
 }
 function flushAssistantMarkdown(a) {
   if (!a) return;
+  if (a._mdTimer) { clearTimeout(a._mdTimer); a._mdTimer = 0; }
   if (a._mdRaf) { cancelAnimationFrame(a._mdRaf); a._mdRaf = 0; }
   if (a._mdDirty) setAssistantMarkdown(a);
 }
@@ -1283,6 +1297,7 @@ function onTelemetry(ev) {
   $("tt-in").textContent = fmtCompact(t.input_tokens); $("tt-out").textContent = fmtCompact(t.output_tokens);
   $("ts-in").textContent = fmtCompact(s.input_tokens); $("ts-out").textContent = fmtCompact(s.output_tokens);
   $("ts-cost").textContent = costText;
+  $("ts-cost").dataset.baseCost = costText;
   $("ts-cost").title = costBasisLabel(s.cost_basis, true);
   if ($("ts-short-tok")) $("ts-short-tok").textContent = fmtCompact(totSessTok);
   if ($("ts-short-cost")) $("ts-short-cost").textContent = costText;
@@ -1832,8 +1847,17 @@ function onCockpit(ev, { fromHistory = false } = {}) {
   const mrFg = $("topRingFg");
   mrFg.style.strokeDashoffset = String(56.55 * (1 - pct / 100));
   mrFg.style.stroke = color;
-  $("ctx-pill").title = `Context: ${fmtCompact(ctx.used)} / ${fmtCompact(ctx.limit)} (${pct}%) — click for Cockpit`;
-  if ($("tp-ctx")) $("tp-ctx").textContent = `${fmtCompact(ctx.used)} / ${fmtCompact(ctx.limit)} (${pct}%)`;
+  const hitPct = Number(cache.cumulative_hit_pct || 0);
+  const cacheTag = hitPct > 0 ? ` · ${Math.round(hitPct)}% cache` : "";
+  $("ctx-pill").title = `Context: ${fmtCompact(ctx.used)} / ${fmtCompact(ctx.limit)} (${pct}%)${cacheTag} — click for Cockpit`;
+  if ($("tp-ctx")) $("tp-ctx").textContent = `${fmtCompact(ctx.used)} / ${fmtCompact(ctx.limit)} (${pct}%)${cacheTag}`;
+  const costEl = $("ts-cost");
+  if (costEl && hitPct > 0) {
+    const baseCost = costEl.dataset.baseCost || costEl.textContent.split(" · ")[0];
+    costEl.dataset.baseCost = baseCost;
+    costEl.textContent = `${baseCost} · ${Math.round(hitPct)}%`;
+    costEl.title = `${costEl.title || ""} · Prompt cache hit ${hitPct}%`.replace(/^\s*·\s*/, "");
+  }
 
   // Card 1: Context gauge + 5-segment popover
   $("ckRingFg").style.strokeDashoffset = String(251.33 * (1 - pct / 100));
@@ -2289,7 +2313,7 @@ async function uploadBtwFiles(fileList) {
   if (!files.length) return;
   const fd = new FormData();
   files.forEach((f) => fd.append("files", f));
-  const locals = files.map((f) => ({ is_image: f.type.startsWith("image/"), url: URL.createObjectURL(f) }));
+  const locals = files.map((f) => ({ is_image: f.type.startsWith("image/"), url: trackBlobUrl(f) }));
   let res;
   try { res = await (await fetch("/api/upload", { method: "POST", body: fd })).json(); }
   catch (_) {
@@ -2486,6 +2510,8 @@ function buildPaletteActions() {
     { name: "Open Tasks", desc: "View live todo checklist", cat: "panel", run: () => openInspector("tasks") },
     { name: "Open Git Changes", desc: "Inspect modified files & diffs", cat: "panel", run: () => openInspector("changes") },
     { name: "New conversation", desc: "Clear messages and start fresh", cat: "chat", run: () => send({ type: "new_conversation" }) },
+    { name: "Search in conversation (Ctrl+Shift+F)", desc: "Search across folded day/week history & notes", cat: "chat", run: () => openChatSearch() },
+    { name: "Fork current conversation", desc: "Branch current session into a new copy", cat: "chat", run: () => forkActiveSession() },
     { name: "Compact context (/compact)", desc: "Summarize middle turns to free context window", cat: "chat", run: () => send({ type: "compact", focus: "" }) },
     { name: "Export conversation (/export)", desc: "Download current chat as Markdown", cat: "chat", run: () => send({ type: "slash", line: "/export" }) },
     { name: "Change workspace…", desc: $("ws-chip").title || "", cat: "env", run: () => { $("ws-modal").classList.remove("hidden"); browseTo(""); } },
@@ -2956,7 +2982,29 @@ function appendHistoryItem(m, { container = transcript } = {}) {
 let historyViewMode = "flat"; // "flat" | "day" | "week"
 let historySessionMeta = { isManaged: false, multiDay: false, totalMessages: 0 };
 const historyBucketCache = new Map();
+const HISTORY_BUCKET_CACHE_MAX = 24;
 let historyBucketsGen = 0;
+const activeBlobUrls = new Set();
+
+function trackBlobUrl(file) {
+  const url = URL.createObjectURL(file);
+  activeBlobUrls.add(url);
+  return url;
+}
+function revokeAllBlobUrls() {
+  for (const url of activeBlobUrls) {
+    try { URL.revokeObjectURL(url); } catch (_) {}
+  }
+  activeBlobUrls.clear();
+}
+function setBucketCache(key, val) {
+  if (historyBucketCache.has(key)) historyBucketCache.delete(key);
+  historyBucketCache.set(key, val);
+  while (historyBucketCache.size > HISTORY_BUCKET_CACHE_MAX) {
+    const oldest = historyBucketCache.keys().next().value;
+    historyBucketCache.delete(oldest);
+  }
+}
 
 function preferredHistoryMode(sid, { isManaged = false, multiDay = false } = {}) {
   if (sid) {
@@ -3107,12 +3155,14 @@ async function loadBucketedHistory(sid, gran, { tailMessages = null, tailStart =
       if (loaded || loading) return;
       if (Array.isArray(tailMessages) && tailStart <= b.start_idx && b.end_idx <= tailStart + tailMessages.length) {
         const slice = tailMessages.slice(b.start_idx - tailStart, b.end_idx - tailStart);
-        historyBucketCache.set(cacheKey, slice);
+        setBucketCache(cacheKey, slice);
         renderList(slice);
         return;
       }
       if (historyBucketCache.has(cacheKey)) {
-        renderList(historyBucketCache.get(cacheKey));
+        const hit = historyBucketCache.get(cacheKey);
+        setBucketCache(cacheKey, hit);
+        renderList(hit);
         return;
       }
       loading = true;
@@ -3122,7 +3172,7 @@ async function loadBucketedHistory(sid, gran, { tailMessages = null, tailStart =
         const res = await safe(`/api/sessions/${encodeURIComponent(sid)}/messages?start=${b.start_idx}&end=${b.end_idx}`);
         if (!res || activeSession !== sid || gen !== historyBucketsGen) return;
         const items = Array.isArray(res.messages) ? res.messages : [];
-        historyBucketCache.set(cacheKey, items);
+        setBucketCache(cacheKey, items);
         renderList(items);
       } finally {
         loading = false;
@@ -3200,6 +3250,7 @@ function renderLoadOlderBar() {
 
 function onResumed(ev) {
   transcript.innerHTML = ""; current = null;
+  revokeAllBlobUrls();
   historyBucketsGen += 1;
   historyBucketCache.clear();
   historyLoadedStart = Number(ev.loaded_start || 0);
@@ -3465,7 +3516,7 @@ async function uploadFiles(fileList) {
   if (!files.length) return;
   const fd = new FormData();
   files.forEach((f) => fd.append("files", f));
-  const locals = files.map((f) => ({ is_image: f.type.startsWith("image/"), url: URL.createObjectURL(f) }));
+  const locals = files.map((f) => ({ is_image: f.type.startsWith("image/"), url: trackBlobUrl(f) }));
   let res;
   try { res = await (await fetch("/api/upload", { method: "POST", body: fd })).json(); }
   catch (_) { transcript.appendChild(el("div", "note error", "upload failed")); return; }
@@ -5223,6 +5274,7 @@ async function openSettingsModal(initialTab = null, pluginName = null) {
     if (Array.isArray(data.plugins)) livePluginsCache = data.plugins;
     closeProviderEditor();
     populateGeneralSettings(data.general);
+    populateJevCard(data);
     populateAboutSection();
     if (desktopClosePref && $("st-gen-close")) {
       $("st-gen-close").value = desktopClosePref;
@@ -5247,6 +5299,171 @@ $("open-settings")?.addEventListener("click", () => openSettingsModal());
 $("st-close-x")?.addEventListener("click", () => $("settings-modal").classList.add("hidden"));
 $("st-cancel")?.addEventListener("click", closeProviderEditor);
 $("settings-modal").addEventListener("click", (e) => { if (e.target === $("settings-modal")) $("settings-modal").classList.add("hidden"); });
+
+// ---------- Fast Decision Model (System-1 / Jev) Card ----------
+function setJevFeedback(msg, cls = "") {
+  const box = $("st-jev-feedback");
+  if (!box) return;
+  if (!msg) {
+    box.classList.add("hidden");
+    box.textContent = "";
+    box.className = "st-feedback hidden";
+    return;
+  }
+  box.className = `st-feedback ${cls}`.trim();
+  box.textContent = msg;
+  box.classList.remove("hidden");
+}
+
+function syncJevSourceUI() {
+  const src = $("st-jev-source")?.value || "profile";
+  $("st-jev-profile-wrap")?.classList.toggle("hidden", src !== "profile");
+  $("st-jev-custom-wrap")?.classList.toggle("hidden", src !== "custom");
+}
+
+function populateJevCard(data) {
+  const dm = (data && data.decision_model) || {};
+  const profiles = (data && data.profiles) || {};
+  const enabled = Boolean(dm.enabled);
+  const configured = Boolean(dm.api_key_configured);
+
+  const card = $("st-jev-card");
+  if (card) card.classList.toggle("active", enabled && configured);
+  const dot = $("st-jev-dot");
+  if (dot) dot.className = "st-prov-dot" + (enabled && configured ? " ok" : "");
+  const state = $("st-jev-state");
+  if (state) {
+    if (enabled && configured) {
+      state.textContent = `已启用 · ${dm.model || "typesafe/jev-1.14"}`;
+    } else if (enabled) {
+      state.textContent = "已启用（未配置密钥）";
+    } else {
+      state.textContent = "未启用";
+    }
+  }
+
+  if ($("st-jev-enabled")) $("st-jev-enabled").checked = enabled;
+  if ($("st-jev-source")) $("st-jev-source").value = dm.source === "custom" ? "custom" : "profile";
+
+  const profSel = $("st-jev-profile");
+  if (profSel) {
+    profSel.innerHTML = "";
+    const names = Object.keys(profiles).filter((n) => profiles[n] && profiles[n].api_key_configured);
+    if (!names.length && data?.active_profile) names.push(data.active_profile);
+    if (!names.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "（暂无已配置提供商）";
+      profSel.appendChild(opt);
+    } else {
+      names.forEach((n) => {
+        const opt = document.createElement("option");
+        opt.value = n;
+        opt.textContent = formatProfileDisplayName(n);
+        profSel.appendChild(opt);
+      });
+    }
+    const want = dm.profile_name || data?.active_profile || names[0] || "";
+    if (want) profSel.value = want;
+  }
+
+  if ($("st-jev-base-url")) $("st-jev-base-url").value = dm.base_url || "";
+  if ($("st-jev-api-key")) $("st-jev-api-key").value = "";
+  if ($("st-jev-key-status")) {
+    $("st-jev-key-status").textContent = dm.api_key_preview ? `当前：${dm.api_key_preview}` : "";
+  }
+  if ($("st-jev-model")) $("st-jev-model").value = dm.model || "typesafe/jev-1.14";
+  if ($("st-jev-protocol")) $("st-jev-protocol").value = dm.protocol || "auto";
+  if ($("st-jev-threshold")) $("st-jev-threshold").value = String(dm.confidence_threshold ?? 0.8);
+  if ($("st-jev-timeout")) $("st-jev-timeout").value = String(dm.timeout_s ?? 4.0);
+
+  const feats = dm.features || {};
+  if ($("st-jev-f-router")) $("st-jev-f-router").checked = feats.intent_router !== false;
+  if ($("st-jev-f-effort")) $("st-jev-f-effort").checked = feats.dynamic_effort !== false;
+  if ($("st-jev-f-bash")) $("st-jev-f-bash").checked = feats.safe_readonly_bash !== false;
+
+  syncJevSourceUI();
+  setJevFeedback("");
+}
+
+function collectJevForm() {
+  return {
+    enabled: Boolean($("st-jev-enabled")?.checked),
+    source: $("st-jev-source")?.value || "profile",
+    profile_name: $("st-jev-profile")?.value || "",
+    base_url: ($("st-jev-base-url")?.value || "").trim(),
+    api_key: ($("st-jev-api-key")?.value || "").trim(),
+    model: ($("st-jev-model")?.value || "typesafe/jev-1.14").trim(),
+    protocol: $("st-jev-protocol")?.value || "auto",
+    confidence_threshold: Number($("st-jev-threshold")?.value || 0.8),
+    timeout_s: Number($("st-jev-timeout")?.value || 4.0),
+    features: {
+      intent_router: Boolean($("st-jev-f-router")?.checked),
+      dynamic_effort: Boolean($("st-jev-f-effort")?.checked),
+      safe_readonly_bash: Boolean($("st-jev-f-bash")?.checked),
+    },
+  };
+}
+
+$("st-jev-toggle-btn")?.addEventListener("click", () => {
+  const ed = $("st-jev-editor");
+  if (!ed) return;
+  const open = ed.classList.toggle("hidden");
+  $("st-jev-toggle-btn").textContent = open ? "配置" : "收起";
+});
+$("st-jev-cancel")?.addEventListener("click", () => {
+  $("st-jev-editor")?.classList.add("hidden");
+  if ($("st-jev-toggle-btn")) $("st-jev-toggle-btn").textContent = "配置";
+});
+$("st-jev-source")?.addEventListener("change", syncJevSourceUI);
+
+$("st-jev-test")?.addEventListener("click", async () => {
+  const btn = $("st-jev-test");
+  if (btn) btn.disabled = true;
+  setJevFeedback("正在测试快速决策模型连接…");
+  try {
+    const res = await fetch("/api/settings/decision-model/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(collectJevForm()),
+    });
+    const out = await res.json();
+    if (out && out.ok) {
+      setJevFeedback(`连接成功 · 协议 ${out.protocol} · 延迟 ${out.latency_ms} ms（判定：${out.value}，置信度 ${Math.round((out.confidence || 0) * 100)}%）`, "ok");
+    } else {
+      setJevFeedback((out && out.error) || "连接失败，请检查配置。", "err");
+    }
+  } catch (e) {
+    setJevFeedback(`测试失败：${e}`, "err");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+
+$("st-jev-save")?.addEventListener("click", async () => {
+  const btn = $("st-jev-save");
+  if (btn) btn.disabled = true;
+  setJevFeedback("正在保存…");
+  try {
+    const res = await fetch("/api/settings/decision-model", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(collectJevForm()),
+    });
+    const out = await res.json();
+    if (out && out.ok) {
+      settingsState = out;
+      populateJevCard(out);
+      setJevFeedback("已保存并生效。", "ok");
+    } else {
+      setJevFeedback((out && out.error) || "保存失败。", "err");
+    }
+  } catch (e) {
+    setJevFeedback(`保存失败：${e}`, "err");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
 
 document.querySelectorAll(".st-nav-item[data-st-tab]").forEach((btn) => {
   btn.addEventListener("click", () => switchSettingsTab(btn.dataset.stTab, null));
@@ -6946,3 +7163,142 @@ updateModeUI("ask");
 connect();
 loadSessions();
 toggleEmpty();
+
+
+// ---------- P3: Cross-bucket Session Search (Ctrl+Shift+F), Fork & Background Notify ----------
+let _chatSearchTimer = 0;
+let _turnStartedAt = 0;
+
+function ensureChatSearchBar() {
+  let bar = $("chat-search-bar");
+  if (bar) return bar;
+  const host = transcript && transcript.parentElement;
+  if (!host) return null;
+  bar = document.createElement("div");
+  bar.id = "chat-search-bar";
+  bar.className = "chat-search-bar hidden";
+  bar.innerHTML = `
+    <div class="chat-search-row">
+      <input id="chat-search-input" type="text" placeholder="搜索当前会话（穿透按天/按周折叠历史与备注）…" autocomplete="off" />
+      <span id="chat-search-count" class="muted mono"></span>
+      <button id="chat-search-close" class="btn ghost sm" type="button">关闭</button>
+    </div>
+    <div id="chat-search-results" class="chat-search-results hidden"></div>
+  `;
+  host.insertBefore(bar, transcript);
+
+  const inp = $("chat-search-input");
+  const closeBtn = $("chat-search-close");
+  closeBtn.addEventListener("click", closeChatSearch);
+  inp.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeChatSearch();
+  });
+  inp.addEventListener("input", () => {
+    clearTimeout(_chatSearchTimer);
+    _chatSearchTimer = setTimeout(runChatSearch, 180);
+  });
+  return bar;
+}
+
+function openChatSearch() {
+  const bar = ensureChatSearchBar();
+  if (!bar) return;
+  bar.classList.remove("hidden");
+  const inp = $("chat-search-input");
+  if (inp) { inp.focus(); inp.select(); }
+}
+
+function closeChatSearch() {
+  const bar = $("chat-search-bar");
+  if (bar) bar.classList.add("hidden");
+  const res = $("chat-search-results");
+  if (res) { res.innerHTML = ""; res.classList.add("hidden"); }
+}
+
+async function runChatSearch() {
+  const inp = $("chat-search-input");
+  const cnt = $("chat-search-count");
+  const list = $("chat-search-results");
+  if (!inp || !list) return;
+  const q = inp.value.trim();
+  if (!q || !activeSession) {
+    if (cnt) cnt.textContent = "";
+    list.innerHTML = "";
+    list.classList.add("hidden");
+    return;
+  }
+  const data = await safe(`/api/sessions/${encodeURIComponent(activeSession)}/search?q=${encodeURIComponent(q)}&limit=30`);
+  const matches = (data && Array.isArray(data.matches)) ? data.matches : [];
+  if (cnt) cnt.textContent = `${matches.length} 条命中`;
+  list.innerHTML = "";
+  if (!matches.length) {
+    list.appendChild(el("div", "chat-search-empty muted", "没有匹配的历史记录"));
+    list.classList.remove("hidden");
+    return;
+  }
+  matches.forEach((m) => {
+    const row = el("button", "chat-search-hit");
+    row.type = "button";
+    const meta = [m.date_key || "", m.role || ""].filter(Boolean).join(" · ");
+    row.appendChild(el("span", "chat-search-meta mono", meta));
+    row.appendChild(el("span", "chat-search-snip", m.snippet || ""));
+    row.addEventListener("click", async () => {
+      // If bucketed view has a matching date bucket, open it automatically.
+      const buckets = [...document.querySelectorAll(".hist-bucket")];
+      const hitBucket = m.date_key
+        ? buckets.find((b) => (b.textContent || "").includes(m.date_key))
+        : null;
+      if (hitBucket) {
+        hitBucket.open = true;
+        hitBucket.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+      closeChatSearch();
+    });
+    list.appendChild(row);
+  });
+  list.classList.remove("hidden");
+}
+
+async function forkActiveSession() {
+  if (!activeSession) return;
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(activeSession)}/fork`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    const out = await res.json();
+    if (out && out.ok && out.session_id) {
+      send({ type: "load_session", session_id: out.session_id });
+      if (typeof loadSessions === "function") loadSessions();
+    }
+  } catch (_) {}
+}
+
+document.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === "F" || e.key === "f")) {
+    e.preventDefault();
+    openChatSearch();
+  }
+});
+
+// Track long-turn elapsed time and emit a desktop notification when finished in background.
+if (typeof setBusy === "function") {
+  const _origSetBusy = setBusy;
+  setBusy = function (isBusy) {
+    if (isBusy) {
+      _turnStartedAt = Date.now();
+    } else if (_turnStartedAt > 0) {
+      const elapsedSec = (Date.now() - _turnStartedAt) / 1000;
+      _turnStartedAt = 0;
+      if (elapsedSec >= 10 && document.hidden && typeof Notification !== "undefined" && Notification.permission === "granted") {
+        try {
+          new Notification("codelet 任务已完成", {
+            body: `本轮耗时 ${Math.round(elapsedSec)} 秒，可切回查看结果。`,
+          });
+        } catch (_) {}
+      }
+    }
+    return _origSetBusy.apply(this, arguments);
+  };
+}

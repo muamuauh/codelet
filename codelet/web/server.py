@@ -1714,10 +1714,9 @@ class Connection:
         mode = (mode or "").strip().lower()
         if mode in ("normal", "ask", "auto", "plan"):
             self.mode = mode
-            self.agent.config.permission_mode = PermissionMode(mode)
+            self.agent.set_permission_mode(PermissionMode(mode))
             _save_workspace_state(self.workspace, {"mode": mode})
             _save_workspace_state("__defaults__", {"mode": mode})
-            self._refresh_system_prompt()
             self.send({"type": "profile", **self._profile_data()})
             self.send({"type": "cockpit", **self._cockpit_snapshot()})
 
@@ -3044,6 +3043,25 @@ def create_app(
             "models_auto_refresh": bool(settings.get("models_auto_refresh", True)),
             "models_cache_ttl": int(resolve_ttl_seconds(settings)),
         }
+        def _decision_model_view() -> dict[str, Any]:
+            from ..llm.decision import normalize_decision_config, resolve_decision_credentials
+            dm = normalize_decision_config(settings.get("decision_model"))
+            resolved_url, resolved_key = resolve_decision_credentials(dm, settings)
+            return {
+                "enabled": dm["enabled"],
+                "source": dm["source"],
+                "profile_name": dm["profile_name"] or active_name,
+                "base_url": dm["base_url"],
+                "model": dm["model"],
+                "protocol": dm["protocol"],
+                "timeout_s": dm["timeout_s"],
+                "confidence_threshold": dm["confidence_threshold"],
+                "features": dm["features"],
+                "api_key_configured": bool(resolved_key),
+                "api_key_preview": _mask_secret(resolved_key) if resolved_key else "",
+                "resolved_base_url": resolved_url,
+            }
+
         return {
             "version": __version__,
             "active_profile": active_name,
@@ -3056,12 +3074,88 @@ def create_app(
             "profiles": profiles_out,
             "general": general_view,
             "plugins": _plugins_settings_view(),
+            "decision_model": _decision_model_view(),
             "desktop": bool(token),
         }
 
     @app.get("/api/settings")
     def api_get_settings() -> dict[str, Any]:
         return _settings_view()
+
+    @app.post("/api/settings/decision-model")
+    async def api_save_decision_model(request: Request) -> Any:
+        from ..llm.decision import normalize_decision_config
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "Body must be an object"}, status_code=400)
+
+        user_raw = _read_user_settings_raw()
+        prev = normalize_decision_config(user_raw.get("decision_model"))
+        merged = dict(prev)
+        for k in ("enabled", "source", "profile_name", "base_url", "model", "protocol", "timeout_s", "confidence_threshold"):
+            if k in body:
+                merged[k] = body[k]
+        if isinstance(body.get("features"), dict):
+            feats = dict(prev["features"])
+            feats.update(body["features"])
+            merged["features"] = feats
+        # Preserve existing custom API key when left blank in the form.
+        raw_key = body.get("api_key")
+        if isinstance(raw_key, str) and raw_key.strip():
+            merged["api_key"] = raw_key.strip()
+        elif body.get("clear_api_key"):
+            merged["api_key"] = ""
+        else:
+            merged["api_key"] = prev.get("api_key", "")
+
+        normalized = normalize_decision_config(merged)
+        user_raw["decision_model"] = normalized
+        _write_user_settings_raw(user_raw)
+        fresh = load_settings(user_path=_user_settings_file())
+        settings.clear()
+        settings.update(fresh)
+        app.state.settings = settings
+
+        for conn in list(connections):
+            conn.agent.reload_decision_client(settings)
+
+        return {"ok": True, **_settings_view()}
+
+    @app.post("/api/settings/decision-model/test")
+    async def api_test_decision_model(request: Request) -> Any:
+        from ..llm.decision import DecisionClient, normalize_decision_config, resolve_decision_credentials
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+
+        user_raw = _read_user_settings_raw()
+        prev = normalize_decision_config(user_raw.get("decision_model"))
+        merged = dict(prev)
+        for k in ("source", "profile_name", "base_url", "model", "protocol", "timeout_s", "confidence_threshold"):
+            if k in body and body[k] is not None:
+                merged[k] = body[k]
+        if isinstance(body.get("api_key"), str) and body["api_key"].strip():
+            merged["api_key"] = body["api_key"].strip()
+        merged["enabled"] = True
+
+        cfg = normalize_decision_config(merged)
+        base_url, api_key = resolve_decision_credentials(cfg, settings)
+        client = DecisionClient(
+            base_url=base_url,
+            api_key=api_key,
+            model=cfg["model"],
+            protocol=cfg["protocol"],
+            timeout_s=cfg["timeout_s"],
+            confidence_threshold=cfg["confidence_threshold"],
+        )
+        result = await asyncio.to_thread(client.test_connection)
+        return result
 
     @app.post("/api/settings/general")
     async def api_apply_general_settings(request: Request) -> Any:
@@ -3719,18 +3813,48 @@ def create_app(
             "last_session_explicit": last_explicit,
         }
 
+    from collections import OrderedDict as _OrderedDict
+    _transcript_cache: "_OrderedDict[str, tuple[Any, list[dict[str, Any]], bool]]" = _OrderedDict()
+    _TRANSCRIPT_CACHE_MAX = 8
+
+    def _transcript_cache_get(sid: str, sig: Any) -> tuple[list[dict[str, Any]], bool] | None:
+        hit = _transcript_cache.get(sid)
+        if hit is not None and hit[0] == sig:
+            _transcript_cache.move_to_end(sid)
+            return hit[1], hit[2]
+        return None
+
+    def _transcript_cache_put(sid: str, sig: Any, all_ui: list[dict[str, Any]], is_managed: bool) -> None:
+        _transcript_cache[sid] = (sig, all_ui, is_managed)
+        _transcript_cache.move_to_end(sid)
+        while len(_transcript_cache) > _TRANSCRIPT_CACHE_MAX:
+            _transcript_cache.popitem(last=False)
+
     def _resolve_session_transcript(session_id: str) -> tuple[list[dict[str, Any]] | None, bool, tuple[int, str] | None]:
         """Return `(all_ui_messages, is_managed, error_tuple)` for a live or on-disk session."""
+        from ..persistence.session import load_notes, notes_path
         ms = managed.get(session_id)
         if ms is not None:
             msgs, ts = ms.agent.context.display_history()
+            np = notes_path(ms.id, ms.store.base_dir)
+            try:
+                nst = np.stat()
+                nsig = (nst.st_mtime_ns, nst.st_size)
+            except OSError:
+                nsig = (0, len(ms.notes))
+            sig = ("managed", len(msgs), len(ts), nsig)
+            cached = _transcript_cache_get(session_id, sig)
+            if cached is not None:
+                return cached[0], cached[1], None
             costs = ms.agent.context.display_costs() if hasattr(ms.agent.context, "display_costs") else None
+            full_notes = load_notes(ms.id, ms.store.base_dir, legacy_inline=ms.notes)
             all_ui = _merge_notes(_transcript(
                 msgs,
                 message_timestamps=ts,
                 message_costs=costs,
                 tool_timestamps=getattr(ms.agent.context, "tool_timestamps", None),
-            ), ms.notes)
+            ), full_notes)
+            _transcript_cache_put(session_id, sig, all_ui, True)
             return all_ui, True, None
 
         for conn in list(connections):
@@ -3818,6 +3942,102 @@ def create_app(
             "is_managed": is_managed,
             "buckets": _group_transcript_buckets(all_ui, gran),
         }
+
+    @app.get("/api/sessions/{session_id}/search")
+    def api_session_search(
+        session_id: str,
+        q: str = "",
+        limit: int = 30,
+    ) -> Any:
+        """Full-text search across the entire session transcript (including folded
+        day/week buckets, archived messages, and plugin progress notes)."""
+        query = (q or "").strip()
+        if not query:
+            return {"session_id": session_id, "query": "", "total": 0, "matches": []}
+        all_ui, _is_managed, err = _resolve_session_transcript(session_id)
+        if err is not None:
+            return JSONResponse({"detail": err[1]}, status_code=err[0])
+        assert all_ui is not None
+        qlow = query.lower()
+        lim = max(1, min(100, int(limit or 30)))
+        matches: list[dict[str, Any]] = []
+        for idx, item in enumerate(all_ui):
+            role = str(item.get("role") or "")
+            hay = str(item.get("text") or "")
+            if not hay and item.get("tools"):
+                hay = " ".join(
+                    f"{t.get('name', '')} {t.get('summary', '')} {t.get('output', '')}"
+                    for t in (item.get("tools") or [])
+                    if isinstance(t, dict)
+                )
+            pos = hay.lower().find(qlow)
+            if pos < 0:
+                continue
+            start = max(0, pos - 48)
+            end = min(len(hay), pos + len(query) + 96)
+            snippet = ("…" if start > 0 else "") + hay[start:end].replace("\n", " ") + ("…" if end < len(hay) else "")
+            ts = float(item.get("ts") or 0.0)
+            date_key = datetime.fromtimestamp(ts).strftime("%Y-%m-%d") if ts > 0 else ""
+            matches.append({
+                "index": idx,
+                "role": role,
+                "ts": ts,
+                "date_key": date_key,
+                "snippet": snippet,
+            })
+            if len(matches) >= lim:
+                break
+        return {
+            "session_id": session_id,
+            "query": query,
+            "total": len(matches),
+            "matches": matches,
+        }
+
+    @app.post("/api/sessions/{session_id}/fork")
+    async def api_session_fork(session_id: str, request: Request) -> Any:
+        """Fork an existing session into a brand-new session (optionally up to
+        `up_to_message` count) so users can branch off a long conversation cleanly."""
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        try:
+            snap = load_session(session_id)
+        except FileNotFoundError:
+            return JSONResponse({"ok": False, "error": f"no session: {session_id}"}, status_code=404)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+        from ..persistence import session as _sess_mod
+        new_id = f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        fork_snap = dict(snap)
+        fork_snap["id"] = new_id
+        fork_snap.pop("owner", None)
+        base_title = str(snap.get("title") or session_id)[:40]
+        fork_snap["title"] = f"{base_title} (fork)"
+        up_to = body.get("up_to_message")
+        if up_to is not None:
+            try:
+                n = max(1, int(up_to))
+                if isinstance(fork_snap.get("messages"), list):
+                    fork_snap["messages"] = fork_snap["messages"][:n]
+                if isinstance(fork_snap.get("message_timestamps"), list):
+                    fork_snap["message_timestamps"] = fork_snap["message_timestamps"][:n]
+                if isinstance(fork_snap.get("message_costs"), list):
+                    fork_snap["message_costs"] = fork_snap["message_costs"][:n]
+            except (TypeError, ValueError):
+                pass
+        from datetime import timezone as _tz
+        now_iso = datetime.now(_tz.utc).isoformat(timespec="seconds")
+        fork_snap["created_at"] = now_iso
+        fork_snap["updated_at"] = now_iso
+        out_path = _sess_mod.SESSION_DIR / f"{new_id}.json"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(fork_snap, ensure_ascii=False, indent=2), encoding="utf-8")
+        return {"ok": True, "session_id": new_id, "title": fork_snap["title"]}
 
     @app.get("/api/tools")
     def api_tools() -> list[dict[str, str]]:
