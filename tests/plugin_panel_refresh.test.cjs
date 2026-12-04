@@ -61,3 +61,24 @@ test('off allows manual refresh; folded, hidden and disconnected panels do not p
   api.schedulePluginPanelRefresh();
   assert.equal(timers.size, 0);
 });
+
+test('header title deduplicates plugin/title and refresh options use compact labels', () => {
+  const helperSrc = app.slice(app.indexOf('function formatPluginPanelHeaderTitle'), app.indexOf('function syncPluginPanels'));
+  const api = runInNewContext(`${helperSrc}\n({formatPluginPanelHeaderTitle, formatPluginRefreshOption})`, { currentLang: 'zh' });
+  assert.equal(api.formatPluginPanelHeaderTitle({ plugin: 'quant-ops', title: 'Quant Ops', id: 'quant-ops' }), 'Quant Ops');
+  assert.equal(api.formatPluginPanelHeaderTitle({ plugin: 'other', title: 'Monitor', id: 'mon' }), 'other · Monitor');
+  assert.equal(api.formatPluginRefreshOption(0), '手动');
+  assert.equal(api.formatPluginRefreshOption(30), '30s');
+  assert.equal(api.formatPluginRefreshOption(60), '1m');
+  assert.equal(api.formatPluginRefreshOption(300), '5m');
+});
+
+test('overview renders sections before collapsible index lists and keeps markdown detail order', () => {
+  const fnIdx = app.indexOf('function renderPluginPanelData(ev)');
+  const fnEnd = app.indexOf('$("toggle-inspector")', fnIdx);
+  assert.ok(fnIdx > 0 && fnEnd > fnIdx);
+  const body = app.slice(fnIdx, fnEnd);
+  assert.ok(body.includes('const hasMarkdown = typeof ev.markdown === "string" && ev.markdown.length > 0;'));
+  assert.match(body, /renderSections\(\);\s+renderItemSpecs\(\);/);
+  assert.ok(body.includes('pl-row-sub') && body.includes('pl-row-acts'));
+});

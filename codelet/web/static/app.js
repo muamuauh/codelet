@@ -1936,6 +1936,21 @@ function requestPluginPanel(panelId, paramsPatch = null, { ephemeral = false } =
   return sent;
 }
 
+function formatPluginPanelHeaderTitle(p) {
+  const plugin = String(p?.plugin || "").trim();
+  const title = String(p?.title || p?.id || "").trim();
+  const norm = (s) => s.toLowerCase().replace(/[\s_-]+/g, "");
+  if (!plugin) return title || "plugin";
+  if (!title || norm(plugin) === norm(title)) return title || plugin;
+  return `${plugin} · ${title}`;
+}
+
+function formatPluginRefreshOption(seconds) {
+  if (!seconds) return currentLang === "en" ? "Off" : "手动";
+  if (seconds >= 60 && seconds % 60 === 0) return `${seconds / 60}m`;
+  return `${seconds}s`;
+}
+
 function syncPluginPanels(panels) {
   const tabBar = document.querySelector(".insp-tabs");
   const insp = $("inspector");
@@ -1986,11 +2001,18 @@ function syncPluginPanels(panels) {
       pane.dataset.pane = key;
       pane.dataset.dynamic = "1";
       const bar = el("div", "changes-bar");
-      bar.appendChild(el("span", "git-branch mono", `${p.plugin || "plugin"} · ${p.title || p.id}`));
-      const refBtn = el("button", "ck-mini-btn", currentLang === "en" ? "Refresh" : "刷新");
+      const titleEl = el("span", "git-branch mono", formatPluginPanelHeaderTitle(p));
+      titleEl.title = `${p.plugin || "plugin"} · ${p.title || p.id}`;
+      bar.appendChild(titleEl);
+      const right = el("div", "pl-head-right");
+      const refBtn = el("button", "ck-tb-btn pl-refresh-btn");
       refBtn.type = "button";
+      refBtn.title = currentLang === "en" ? "Refresh" : "刷新";
+      refBtn.setAttribute("aria-label", refBtn.title);
+      refBtn.innerHTML = `<svg class="ic" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>`;
       refBtn.onclick = () => requestPluginPanel(p.id);
-      bar.appendChild(refBtn);
+      right.appendChild(refBtn);
+      bar.appendChild(right);
       pane.appendChild(bar);
       pane.appendChild(el("div", "plugin-pane-body"));
       insp.appendChild(pane);
@@ -2006,15 +2028,16 @@ function syncPluginPanels(panels) {
 }
 
 function renderPluginPanelRefreshControl(id, bar) {
-  bar.querySelector(".plugin-panel-refresh-rate")?.remove();
+  if (!bar) return;
+  const host = bar.querySelector(".pl-head-right") || bar;
+  host.querySelector(".plugin-panel-refresh-rate")?.remove();
   const fallback = pluginPanelRefreshDefault(id);
   if (!fallback) return;
-  const select = el("select", "pl-sel plugin-panel-refresh-rate");
+  const select = el("select", "ck-tb-sel ck-tb-poll plugin-panel-refresh-rate");
   select.setAttribute("aria-label", currentLang === "en" ? "Auto-refresh interval" : "自动刷新间隔");
   select.title = select.getAttribute("aria-label");
   [...new Set([...pluginPanelRefreshChoices, fallback])].sort((a, b) => a - b).forEach((seconds) => {
-    const label = seconds ? (currentLang === "en" ? `${seconds}s` : `${seconds} 秒`) : (currentLang === "en" ? "Off" : "关闭");
-    const option = el("option", null, label);
+    const option = el("option", null, formatPluginRefreshOption(seconds));
     option.value = String(seconds);
     select.appendChild(option);
   });
@@ -2024,7 +2047,7 @@ function renderPluginPanelRefreshControl(id, bar) {
     try { localStorage.setItem(`codelet_panel_refresh:${id}`, select.value); } catch (_) {}
     schedulePluginPanelRefresh();
   };
-  bar.insertBefore(select, bar.querySelector("button"));
+  host.insertBefore(select, host.querySelector("button"));
 }
 
 function renderPluginPanelData(ev) {
@@ -2148,85 +2171,143 @@ function renderPluginPanelData(ev) {
   }
 
   // Clickable index list(s) (e.g. historical report dates, reviews, proposals)
-  const itemSpecs = [];
-  const rawItems = ev.items;
-  if (Array.isArray(rawItems)) {
-    itemSpecs.push({ entries: rawItems, param: "selected", title: currentLang === "en" ? "Index" : "索引列表" });
-  } else if (rawItems && typeof rawItems === "object" && Array.isArray(rawItems.entries)) {
-    itemSpecs.push(rawItems);
-  }
-  if (Array.isArray(ev.extra_items)) {
-    ev.extra_items.forEach((g) => {
-      if (g && typeof g === "object" && Array.isArray(g.entries) && g.entries.length) itemSpecs.push(g);
-    });
-  }
-  itemSpecs.forEach((itemsObj) => {
-    if (!itemsObj.entries.length) return;
-    const paramName = String(itemsObj.param || "selected");
-    const selectedVal = itemsObj.selected != null
-      ? String(itemsObj.selected)
-      : String((pluginPanelParams.get(pid) || {})[paramName] ?? "");
-    const listWrap = el("div", "pl-idx-list");
-    itemsObj.entries.forEach((it) => {
-      const val = typeof it === "object" ? String(it.value ?? "") : String(it);
-      const lbl = typeof it === "object" ? String(it.label ?? val) : String(it);
-      const btn = el("button", "pl-idx-item" + (val === selectedVal ? " active" : ""));
-      btn.type = "button";
-      btn.appendChild(el("span", "pl-idx-lbl", lbl));
-      if (typeof it === "object" && it.meta) {
-        btn.appendChild(el("span", "pl-idx-meta", String(it.meta)));
-      }
-      if (typeof it === "object" && (it.badge || it.badge_text)) {
-        const bCls = it.badge === "ok" ? " good" : it.badge === "warn" ? " warn" : it.badge === "err" ? " err" : "";
-        btn.appendChild(el("span", "pl-idx-badge" + bCls, String(it.badge_text || it.badge)));
-      }
-      btn.onclick = () => requestPluginPanel(pid, { [paramName]: val });
-      listWrap.appendChild(btn);
-    });
-    const wantCollapsible = itemsObj.collapsible !== undefined
-      ? Boolean(itemsObj.collapsible)
-      : (itemsObj.entries.length > 6 && Boolean(ev.markdown));
-    if (wantCollapsible) {
-      const det = document.createElement("details");
-      det.className = "pl-idx-box";
-      det.open = itemsObj.collapsed === undefined ? !ev.markdown : !itemsObj.collapsed;
-      const sum = document.createElement("summary");
-      sum.className = "pl-idx-sum";
-      sum.textContent = String(itemsObj.title || (currentLang === "en" ? `History (${itemsObj.entries.length})` : `历史索引 (${itemsObj.entries.length})`));
-      det.appendChild(sum);
-      det.appendChild(listWrap);
-      pane.appendChild(det);
-    } else {
-      const card = el("div", "ck-card");
-      if (itemsObj.title) card.appendChild(el("div", "ck-toggle", String(itemsObj.title)));
-      card.appendChild(listWrap);
-      pane.appendChild(card);
+  const renderItemSpecs = () => {
+    const itemSpecs = [];
+    const rawItems = ev.items;
+    if (Array.isArray(rawItems)) {
+      itemSpecs.push({ entries: rawItems, param: "selected", title: currentLang === "en" ? "Index" : "索引列表" });
+    } else if (rawItems && typeof rawItems === "object" && Array.isArray(rawItems.entries)) {
+      itemSpecs.push(rawItems);
     }
-    renderedAny = true;
-  });
+    if (Array.isArray(ev.extra_items)) {
+      ev.extra_items.forEach((g) => {
+        if (g && typeof g === "object" && Array.isArray(g.entries) && g.entries.length) itemSpecs.push(g);
+      });
+    }
+    itemSpecs.forEach((itemsObj) => {
+      if (!itemsObj.entries.length) return;
+      const paramName = String(itemsObj.param || "selected");
+      const selectedVal = itemsObj.selected != null
+        ? String(itemsObj.selected)
+        : String((pluginPanelParams.get(pid) || {})[paramName] ?? "");
+      const listWrap = el("div", "pl-idx-list");
+      itemsObj.entries.forEach((it) => {
+        const val = typeof it === "object" ? String(it.value ?? "") : String(it);
+        const lbl = typeof it === "object" ? String(it.label ?? val) : String(it);
+        const btn = el("button", "pl-idx-item" + (val === selectedVal ? " active" : ""));
+        btn.type = "button";
+        btn.appendChild(el("span", "pl-idx-lbl", lbl));
+        if (typeof it === "object" && it.meta) {
+          btn.appendChild(el("span", "pl-idx-meta", String(it.meta)));
+        }
+        if (typeof it === "object" && (it.badge || it.badge_text)) {
+          const bCls = it.badge === "ok" ? " good" : it.badge === "warn" ? " warn" : it.badge === "err" ? " err" : "";
+          btn.appendChild(el("span", "pl-idx-badge" + bCls, String(it.badge_text || it.badge)));
+        }
+        btn.onclick = () => requestPluginPanel(pid, { [paramName]: val });
+        listWrap.appendChild(btn);
+      });
+      const wantCollapsible = itemsObj.collapsible !== undefined
+        ? Boolean(itemsObj.collapsible)
+        : (itemsObj.entries.length > 6 && Boolean(ev.markdown));
+      if (wantCollapsible) {
+        const det = document.createElement("details");
+        det.className = "pl-idx-box";
+        det.open = itemsObj.collapsed === undefined ? !ev.markdown : !itemsObj.collapsed;
+        const sum = document.createElement("summary");
+        sum.className = "pl-idx-sum";
+        sum.textContent = String(itemsObj.title || (currentLang === "en" ? `History (${itemsObj.entries.length})` : `历史索引 (${itemsObj.entries.length})`));
+        det.appendChild(sum);
+        det.appendChild(listWrap);
+        pane.appendChild(det);
+      } else {
+        const card = el("div", "ck-card");
+        if (itemsObj.title) card.appendChild(el("div", "ck-toggle", String(itemsObj.title)));
+        card.appendChild(listWrap);
+        pane.appendChild(card);
+      }
+      renderedAny = true;
+    });
+  };
 
-  // Structured KPI / KV sections
-  if (Array.isArray(ev.sections) && ev.sections.length) {
+  // Structured KPI / KV sections (supports optional sub-line, clickable params, inline actions)
+  const renderSections = () => {
+    if (!Array.isArray(ev.sections) || !ev.sections.length) return;
     ev.sections.forEach((sec) => {
-      const card = el("div", "ck-card");
+      const card = el("div", "ck-card" + (sec.tone ? ` pl-tone-${sec.tone}` : ""));
       card.appendChild(el("div", "ck-toggle", sec.title || ""));
       const body = el("div", "ck-body");
       (sec.items || []).forEach((it) => {
-        const row = el("div", "kv");
-        row.appendChild(el("span", "kv-k", it.label || ""));
         const bCls = it.badge === "ok" ? " good" : it.badge === "warn" ? " warn" : it.badge === "err" ? " err" : "";
-        const val = el("span", "kv-v" + (it.mono ? " mono" : "") + bCls, it.value || "");
-        row.appendChild(val);
-        body.appendChild(row);
+        const hasRich = Boolean(it.sub) || (it.params && typeof it.params === "object") || (Array.isArray(it.actions) && it.actions.length);
+        if (!hasRich) {
+          const row = el("div", "kv");
+          row.appendChild(el("span", "kv-k", it.label || ""));
+          const val = el("span", "kv-v" + (it.mono ? " mono" : "") + bCls, it.value || "");
+          row.appendChild(val);
+          body.appendChild(row);
+          return;
+        }
+        const clickable = it.params && typeof it.params === "object";
+        const wrap = el("div", "pl-row" + (clickable ? " clickable" : ""));
+        const top = el("div", "kv");
+        top.appendChild(el("span", "kv-k", it.label || ""));
+        top.appendChild(el("span", "kv-v" + (it.mono ? " mono" : "") + bCls, it.value || ""));
+        wrap.appendChild(top);
+        if (it.sub) wrap.appendChild(el("div", "pl-row-sub", String(it.sub)));
+        if (Array.isArray(it.actions) && it.actions.length) {
+          const actWrap = el("div", "pl-row-acts");
+          it.actions.forEach((act) => {
+            if (!act || typeof act !== "object" || !act.label) return;
+            const stCls = act.style === "primary" ? " primary" : act.style === "danger" ? " danger" : "";
+            const btn = el("button", "pl-act-btn pl-row-btn" + stCls, String(act.label));
+            btn.type = "button";
+            if (act.title) btn.title = String(act.title);
+            if (act.disabled) btn.disabled = true;
+            btn.onclick = async (e) => {
+              e.stopPropagation();
+              if (act.disabled) return;
+              if (act.confirm) {
+                const ok = await askConfirm({
+                  title: String(act.label),
+                  message: String(act.confirm),
+                  okText: currentLang === "en" ? "Confirm" : "确认",
+                  danger: act.style === "danger",
+                });
+                if (!ok) return;
+              }
+              const ephemeral = act.ephemeral !== undefined ? Boolean(act.ephemeral) : Boolean(act.params && act.params.action);
+              if (requestPluginPanel(pid, act.params || {}, { ephemeral })) btn.disabled = true;
+            };
+            actWrap.appendChild(btn);
+          });
+          if (actWrap.childNodes.length) wrap.appendChild(actWrap);
+        }
+        if (clickable) {
+          wrap.tabIndex = 0;
+          wrap.setAttribute("role", "button");
+          wrap.onclick = () => requestPluginPanel(pid, it.params);
+          wrap.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); requestPluginPanel(pid, it.params); } };
+        }
+        body.appendChild(wrap);
       });
       card.appendChild(body);
       pane.appendChild(card);
     });
     renderedAny = true;
+  };
+
+  const hasMarkdown = typeof ev.markdown === "string" && ev.markdown.length > 0;
+  if (hasMarkdown) {
+    renderItemSpecs();
+    renderSections();
+  } else {
+    renderSections();
+    renderItemSpecs();
   }
 
   // Markdown report body with Copy + Download .md actions
-  if (typeof ev.markdown === "string" && ev.markdown.length > 0) {
+  if (hasMarkdown) {
     const wrap = el("div", "ck-card pl-md-card");
     const tools = el("div", "pl-md-tools");
     const copyBtn = el("button", "ck-mini-btn", currentLang === "en" ? "Copy" : "复制");

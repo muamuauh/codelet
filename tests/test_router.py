@@ -31,6 +31,11 @@ from codelet.tools.file_write import FileWriteTool
     ("Why is the build failing?", "command"),                # needs running, not read-only
     ("先别改代码，给我一个重构方案", "plan"),                  # plan beats the edit verb
     ("How should we split this module?", "plan"),
+    ("请根据以下对方案的审阅意见修订计划（仍保持在 Plan 模式，暂不修改文件）：", "plan"),
+    ("方案已批准，请按上述计划逐步开始实施。", "edit"),
+    ("方案已批准，请开始按计划实施，并在实现时落实以下补充意见：\n1. 针对片段：「先别改」\n评论：这里也要改", "edit"),
+    ("Plan approved. Please proceed with implementing the plan step by step.", "edit"),
+    ("按上述方案开始实施吧", "edit"),
     ("优化一下", "unclear"),
     ("fix it", "unclear"),
     ("hello there", None),                                   # no signal: unrouted
@@ -108,6 +113,16 @@ def test_edit_turn_runs_as_if_unrouted(tmp_path, monkeypatch):
     agent = _agent(client, tmp_path)
     agent.run("创建一个 new.py")
     assert (tmp_path / "new.py").exists()
+
+
+def test_plan_approval_prompt_is_not_blocked_by_router(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    client = _Scripted([_write("implemented.py")])
+    agent = _agent(client, tmp_path)
+    agent.run("方案已批准，请按上述计划逐步开始实施。")
+    assert agent._turn is not None
+    assert agent._turn.label == "edit" and not agent._turn.read_only
+    assert (tmp_path / "implemented.py").exists()
 
 
 def test_a_failing_policy_leaves_the_turn_unrouted(tmp_path, monkeypatch):

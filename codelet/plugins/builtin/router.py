@@ -57,6 +57,22 @@ def _vague(t: str) -> bool:
     short = cjk <= 8 and words <= 4
     return (short and bool(_VAGUE.search(t)) and not _TARGET.search(t)
             and not _EDIT_SHAPE.search(t))
+_NO_EDIT = re.compile(
+    r"先别改|先不要改|暂不修改|不要改代码|别改代码|别动代码|先别动|先不要动|先不要实现|先别实现|"
+    r"不用改|不需要改|不写代码|先不写|保持在\s*plan\s*模式|"
+    r"stay in plan mode|do not edit|don'?t (?:change|implement|edit|touch|write)|"
+    r"before (?:changing|implementing|you change)|no code (?:yet|changes)",
+    _I)
+# Explicit plan approval ("方案已批准...", "Plan approved...", "按计划开始实施") must
+# unlock edits instead of falling into _PLAN just because it mentions "方案/计划/plan".
+_PLAN_APPROVE_LEAD = re.compile(
+    r"^\s*(?:(?:方案|计划)已批准|批准(?:该|上述|这个)?(?:方案|计划)|plan\s+approved\b)",
+    _I)
+_PLAN_APPROVE_INLINE = re.compile(
+    r"按(?:上述|这个|该|此)?(?:方案|计划|步骤).{0,8}(?:逐步|开始)?(?:实施|执行|落地|实现|修改|改动|改)|"
+    r"(?:开始|逐步)(?:实施|执行|落地)(?:上述|这个|该|此)?(?:方案|计划)|"
+    r"\b(?:proceed with|begin|start)\s+implementing\s+(?:the\s+)?plan\b",
+    _I)
 _PLAN = re.compile(
     r"方案|计划|规划|思路|步骤|先别改|先不要改|不要改代码|别改代码|别动代码|先别动|先不要动|先不要实现|先别实现|设计一下|设计下|怎么设计|"
     r"不用改|不需要改|不写代码|先不写|利弊|优缺点|权衡|评估一下|想想怎么|想一想怎么|下一步|"
@@ -98,8 +114,12 @@ def classify(text: str, after_restricted: bool = False) -> tuple[str | None, str
     Y 吗？"); and only then other questions.
     """
     t = text.strip()
+    if _PLAN_APPROVE_LEAD.match(t) and not _NO_EDIT.search(t.splitlines()[0]):
+        return "edit", "plan approved for implementation"
     if after_restricted and _AFFIRM.match(t) and len(t) <= 40:
         return "edit", "confirmation after a restricted turn"
+    if _PLAN_APPROVE_INLINE.search(t) and not _NO_EDIT.search(t):
+        return "edit", "plan approved for implementation"
     if _vague(t):
         return "unclear", "short, vague, no target"
     for label, rx in (("plan", _PLAN), ("command", _RUN)):
