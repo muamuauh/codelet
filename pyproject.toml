@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "codelet"
-version = "0.1.23"
+version = "0.1.24"
 description = "Lightweight, transparent AI coding agent framework, 3-pane Web Workbench & Windows desktop app"
 requires-python = ">=3.10"
 readme = "README.md"
