@@ -212,3 +212,22 @@ def test_atomic_write_survives_a_concurrent_reader(tmp_path):
         t.join()
     import json
     assert json.loads(f.read_text(encoding="utf-8"))["x"] == 99
+
+
+def test_restore_into_refreshes_system_prompt_for_current_model(tmp_path: Path):
+    """Regression: resuming a session saved under an older model must not
+    overwrite the active agent's system prompt with the stale model name."""
+    old_cfg = Config(permission_mode=PermissionMode.AUTO, model="deepseek/deepseek-v4.1-flash")
+    old_agent = AgentLoop(config=old_cfg, registry=ToolRegistry(), client=StubLLM(), workspace=tmp_path)
+    old_agent.context.add_user_message("hello")
+    store = SessionStore(base_dir=tmp_path)
+    store.record(old_agent)
+
+    new_cfg = Config(permission_mode=PermissionMode.AUTO, model="google/gemini-4-neon")
+    new_agent = AgentLoop(config=new_cfg, registry=ToolRegistry(), client=StubLLM(), workspace=tmp_path)
+    snapshot = load_session(store.id, base_dir=tmp_path)
+    assert "deepseek/deepseek-v4.1-flash" in (snapshot.get("system_prompt") or "")
+
+    restore_into(new_agent, snapshot)
+    assert "google/gemini-4-neon" in new_agent.context.system_prompt
+    assert "deepseek/deepseek-v4.1-flash" not in new_agent.context.system_prompt

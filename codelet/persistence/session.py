@@ -666,12 +666,16 @@ def _telemetry_dump(agent: "AgentLoop") -> dict[str, Any]:
 def restore_into(agent: "AgentLoop", snapshot: dict[str, Any]) -> None:
     """Apply a loaded snapshot to an AgentLoop in place.
 
-    Only context state is restored. Tool registry, hooks, and skills come
-    from the *current* config (so resuming with a tweaked settings.json
-    picks up the change), not the snapshot.
+    Only conversation/context state is restored. Tool registry, hooks, skills,
+    and the active system prompt (including the current model line) come from
+    the *current* config so resuming after a model switch or settings change
+    never feeds a stale system prompt to the model.
     """
     agent.context.messages = list(snapshot.get("messages") or [])
-    agent.context.set_system_prompt(snapshot.get("system_prompt") or "")
+    if hasattr(agent, "rebuild_system_prompt"):
+        agent.rebuild_system_prompt()
+    elif not agent.context.system_prompt:
+        agent.context.set_system_prompt(snapshot.get("system_prompt") or "")
     agent.context.compactions = int(snapshot.get("compactions") or 0)
     agent.context.depth = int(snapshot.get("depth") or 0)
     agent.context._anchor = None
