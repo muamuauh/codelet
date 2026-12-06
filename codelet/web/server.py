@@ -285,14 +285,22 @@ class WebSocketSink:
         self.attached: bool = True
         self.recording: bool = False
         self.turn_events: list[dict[str, Any]] = []
+        self._pending_chunks: list[str] | None = None
 
     def start_turn(self) -> None:
         self.turn_events = []
+        self._pending_chunks = None
         self.recording = True
 
     def end_turn(self) -> None:
         self.turn_events = []
         self.recording = False
+        self._pending_chunks: list[str] | None = None
+
+    def _flush_pending(self) -> None:
+        if self._pending_chunks is not None and self.turn_events:
+            self.turn_events[-1]["text"] = "".join(self._pending_chunks)
+            self._pending_chunks = None
 
     def _emit(self, frame: dict[str, Any]) -> None:
         if self.recording:
@@ -302,12 +310,15 @@ class WebSocketSink:
                 and self.turn_events
                 and self.turn_events[-1].get("type") == ftype
             ):
-                self.turn_events[-1] = {
-                    **self.turn_events[-1],
-                    "text": str(self.turn_events[-1].get("text") or "") + str(frame.get("text") or ""),
-                }
+                if self._pending_chunks is None:
+                    self._pending_chunks = [str(self.turn_events[-1].get("text") or "")]
+                self._pending_chunks.append(str(frame.get("text") or ""))
             else:
-                self.turn_events.append(dict(frame))
+                self._flush_pending()
+                item = dict(frame)
+                self.turn_events.append(item)
+                if ftype in ("text_delta", "reasoning_delta"):
+                    self._pending_chunks = [str(item.get("text") or "")]
         if self.attached:
             self._out.put_nowait(frame)
 
@@ -671,7 +682,8 @@ class Connection:
         self.model = config.model
         self.mode = config.permission_mode.value
         self.effort = config.reasoning_effort
-        quiet = Console(file=open(os.devnull, "w"))  # sink handles all output
+        import io as _io
+        quiet = Console(file=_io.StringIO())  # sink handles all output; avoids leaking os.devnull fd
         bound_sink = self.sink
         self.agent = AgentLoop(
             config=config,
@@ -680,6 +692,7 @@ class Connection:
             confirm_callback=self._confirm,
             ask_user_callback=lambda qs, _s=bound_sink: self._ask_user(qs, _s),
             skill_index=load_skills(),
+            workspace=self.workspace,
         )
         self._wire_plugin_host(self.agent)
         for tname in ws_state.get("disabled_tools") or []:
@@ -689,7 +702,8 @@ class Connection:
             if isinstance(sname, str) and sname:
                 self.agent.set_skill_enabled(sname, False)
         try:
-            self.store = SessionStore(project_dir=Path.cwd() / ".codelet")
+            self.store = SessionStore(project_dir=Path(self.workspace) / ".codelet")
+            self.agent.set_cache_key(self.store.id)
         except Exception:
             self.store = None
         self._title_finalized = False
@@ -1247,25 +1261,27 @@ class Connection:
         # left sidebar right away, then asynchronously generate a concise LLM title.
         is_first_turn = len(run_agent.context.messages) == 0 and not self._title_finalized
         if run_store is not None:
-            with contextlib.suppress(Exception):
-                run_store.record(run_agent, initial_prompt=text or prompt)
-            _save_last_session_id(run_store.id)
-            self.send({
-                "type": "sessions_changed",
-                "active_session_id": run_store.id,
-                "running_sessions": self._running_session_ids(),
-            })
-            if is_first_turn and (text or "").strip():
-                asyncio.create_task(
-                    self._generate_session_title(run_store.id, text.strip(), self.workspace)
-                )
+            if is_first_turn:
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(run_store.record, run_agent, initial_prompt=text or prompt)
+                _save_last_session_id(run_store.id)
+                self.send({
+                    "type": "sessions_changed",
+                    "active_session_id": run_store.id,
+                    "running_sessions": self._running_session_ids(),
+                })
+                if (text or "").strip():
+                    task_title = asyncio.create_task(
+                        self._generate_session_title(run_store.id, text.strip(), self.workspace)
+                    )
+                    self._aux_tasks.add(task_title)
+                    task_title.add_done_callback(self._aux_tasks.discard)
 
-        # Snapshot tool, skill & panel sets so we can refresh the sidebar/inspector
-        # if the turn changed them (`create_tool`, `create_plugin_pack`, `install_skill`, `skill-creator`).
+        # Snapshot tool, skill & panel sets (O(1) plugin-name check avoids 2x full discover_plugins per turn).
         tools_before = set(run_agent.registry.names())
         skills_before = {(s["name"], s["source"], s.get("category", "")) for s in run_agent.skills_state()}
         panels_before = run_agent.panels_state()
-        plugins_before = [p["name"] for p in run_agent.plugins_state() if p["enabled"]]
+        plugins_before = list(run_agent._applied_plugins.names)
         bg_error: str | None = None
         bg_cancelled = False
         try:
@@ -1287,7 +1303,7 @@ class Connection:
             just_completed_todos = run_agent.todo_store.archive_completed()
             if run_store is not None:
                 with contextlib.suppress(Exception):
-                    run_store.record(run_agent)
+                    await asyncio.to_thread(run_store.record, run_agent)
             if self.agent is run_agent:
                 if plan_updated:
                     self.send({"type": "plan", "plan": run_agent.plan_state})
@@ -1334,11 +1350,11 @@ class Connection:
                 if set(run_agent.registry.names()) != tools_before:
                     self.send({"type": "tools", "tools": run_agent.tools_state()})
                 skills_after = run_agent.skills_state()
-                plugins_after = run_agent.plugins_state()
                 if {(s["name"], s["source"], s.get("category", "")) for s in skills_after} != skills_before:
                     self.send({"type": "skills", "skills": skills_after})
-                plugins_changed = [p["name"] for p in plugins_after if p["enabled"]] != plugins_before
+                plugins_changed = list(run_agent._applied_plugins.names) != plugins_before
                 if plugins_changed:
+                    plugins_after = run_agent.plugins_state()
                     self.send(self._plugins_frame(run_agent, plugins_after))
                     self.send({"type": "commands", "commands": self._commands_data()})
                 panels_after = run_agent.panels_state()
@@ -1511,7 +1527,7 @@ class Connection:
             self.send({"type": "turn_done"})
 
     async def _on_compact(self, focus: str = "") -> None:
-        if self.busy:
+        if self.busy or (self.managed is not None and self.managed.busy):
             self.send({"type": "notice", "message": "wait for the current turn before compacting",
                        "level": "warn"})
             return
@@ -1792,8 +1808,9 @@ class Connection:
     def _set_plugin_enabled(self, name: str, enabled: bool) -> None:
         """Hot-mount or hot-unmount a plugin in place via its reversible handle
         without rebuilding `AgentLoop` or losing any live session state."""
-        if not name or self.busy:
-            if self.busy:
+        eff_busy = self.busy or (self.managed is not None and self.managed.busy)
+        if not name or eff_busy:
+            if eff_busy:
                 self.send({"type": "notice", "message": "wait for the current turn before toggling plugins",
                            "level": "warn"})
             return
@@ -1965,6 +1982,7 @@ class Connection:
                 ts_list = getattr(self.agent.context, "message_timestamps", []) or []
                 u_ts = ts_list[bg.base_msg_count] if bg.base_msg_count < len(ts_list) else 0.0
                 base_msgs.append({"role": "user", "text": bg.pending_user_text, "tools": [], "steps": [], "ts": u_ts})
+            bg.sink._flush_pending()
             live_events = list(bg.sink.turn_events)
             bg.sink.attached = True
             _save_last_session_id(session_id)
@@ -2157,7 +2175,8 @@ class Connection:
 
         was_enabled = any(p["name"] == name and p["enabled"] for p in self.agent.plugins_state())
         reloaded = False
-        if was_enabled and not self.busy:
+        eff_busy = self.busy or (self.managed is not None and self.managed.busy)
+        if was_enabled and not eff_busy:
             self.agent.unmount_plugin(name)
             ok, msg = self.agent.mount_plugin(name)
             if not ok:
@@ -2786,10 +2805,17 @@ def create_app(
         ns = SimpleNamespace(profile=None, provider=None, model=model, base_url=None, api_key=None,
                              mode=valid_mode, effort=effort, max_turns=None, no_stream=False)
         config = _build_config(ns, cfg_settings)
-        quiet = Console(file=open(os.devnull, "w"))
+        import io as _io
+        quiet = Console(file=_io.StringIO())
         agent = AgentLoop(config=config, console=quiet, sink=sink,
                           confirm_callback=session.confirm, ask_user_callback=session.ask_user,
                           skill_index=load_skills(), workspace=workspace)
+        for tname in ws_state.get("disabled_tools") or []:
+            if isinstance(tname, str) and tname:
+                agent.set_tool_enabled(tname, False)
+        for sname in ws_state.get("disabled_skills") or []:
+            if isinstance(sname, str) and sname:
+                agent.set_skill_enabled(sname, False)
         snap = model_catalog.get_cached(config.base_url, provider=config.provider.value)
         if snap.models:
             merged = snap.pricing_map()
@@ -3361,6 +3387,23 @@ def create_app(
 
         for conn in list(connections):
             conn.apply_general_settings(settings)
+        seen_agents = {id(c.agent) for c in list(connections) if c.agent is not None}
+        for ms in list(managed.sessions.values()):
+            if ms.agent is not None and id(ms.agent) not in seen_agents:
+                cfg = ms.agent.config
+                if settings.get("max_turns") is not None:
+                    with contextlib.suppress(TypeError, ValueError):
+                        cfg.max_turns = max(1, int(settings["max_turns"]))
+                if settings.get("turn_cost_limit_usd") is not None:
+                    with contextlib.suppress(TypeError, ValueError):
+                        cfg.turn_cost_limit_usd = max(0.0, min(1000.0, float(settings["turn_cost_limit_usd"])))
+                if "compact_model" in settings:
+                    cm = str(settings.get("compact_model") or "").strip()
+                    cfg.compact_model = cm or (str(settings.get("aux_model") or "").strip() or cfg.model)
+                if "aux_model" in settings:
+                    cfg.aux_model = str(settings.get("aux_model") or "").strip()
+                if "subagent_model" in settings:
+                    cfg.subagent_model = str(settings.get("subagent_model") or "").strip()
 
         return {"ok": True, **_settings_view()}
 
@@ -3522,12 +3565,35 @@ def create_app(
             _save_workspace_state(os.getcwd(), {"model": model})
             _save_workspace_state("__defaults__", {"model": model})
 
+        seen_agents: set[int] = set()
         for conn in list(connections):
+            if conn.agent is not None:
+                seen_agents.add(id(conn.agent))
             conn.reload_settings(settings, force_model=model)
             c = conn.agent.config
             if _can_fetch_models(c.base_url, c.api_key, c.provider.value):
                 with contextlib.suppress(Exception):
                     await conn.refresh_models(force=True, notify=False)
+        prof_now = resolve_profile(settings, None)
+        for ms in list(managed.sessions.values()):
+            if ms.agent is None or id(ms.agent) in seen_agents:
+                continue
+            cfg = ms.agent.config
+            cfg.profile_name = prof_now.get("name")
+            with contextlib.suppress(KeyError, ValueError):
+                cfg.provider = LLMProvider(prof_now["provider"])
+            target_m = model or prof_now.get("model")
+            if target_m:
+                cfg.model = target_m
+            cfg.base_url = prof_now.get("base_url") or None
+            cfg.api_key = prof_now.get("api_key") or None
+            cfg.cost_source = prof_now.get("cost_source") or "auto"
+            ms.agent.telemetry.cost_mode = cfg.cost_source
+            with contextlib.suppress(Exception):
+                ms.agent.client = build_client(cfg)
+            if not ms.busy:
+                with contextlib.suppress(Exception):
+                    ms.agent.rebuild_system_prompt()
 
         return {"ok": True, **_settings_view()}
 
@@ -4034,18 +4100,46 @@ def create_app(
 
         for conn in list(connections):
             if conn.store is not None and conn.store.id == session_id and conn.agent is not None:
-                return conn._history_transcript(), False, None
+                ctx = conn.agent.context
+                sig = ("live", len(ctx.messages), len(getattr(ctx, "archived_messages", []) or []), ctx.compactions)
+                cached = _transcript_cache_get(session_id, sig)
+                if cached is not None:
+                    return cached[0], cached[1], None
+                all_ui = conn._history_transcript()
+                _transcript_cache_put(session_id, sig, all_ui, False)
+                return all_ui, False, None
             bg = conn._bg_sessions.get(session_id)
             if bg is not None:
-                msgs, ts = bg.agent.context.display_history()
-                costs = bg.agent.context.display_costs() if hasattr(bg.agent.context, "display_costs") else None
+                ctx = bg.agent.context
+                sig = ("bg", len(ctx.messages), len(getattr(ctx, "archived_messages", []) or []), ctx.compactions)
+                cached = _transcript_cache_get(session_id, sig)
+                if cached is not None:
+                    return cached[0], cached[1], None
+                msgs, ts = ctx.display_history()
+                costs = ctx.display_costs() if hasattr(ctx, "display_costs") else None
                 all_ui = _transcript(
                     msgs,
                     message_timestamps=ts,
                     message_costs=costs,
-                    tool_timestamps=getattr(bg.agent.context, "tool_timestamps", None),
+                    tool_timestamps=getattr(ctx, "tool_timestamps", None),
                 )
+                _transcript_cache_put(session_id, sig, all_ui, False)
                 return all_ui, False, None
+
+        from ..persistence.session import SESSION_DIR, archive_path
+        jpath = SESSION_DIR / f"{session_id}.json"
+        apath = archive_path(session_id)
+        npath = notes_path(session_id)
+        def _fstat(p: Path) -> tuple[int, int]:
+            try:
+                s = p.stat()
+                return (s.st_mtime_ns, s.st_size)
+            except OSError:
+                return (0, 0)
+        disk_sig = ("disk", _fstat(jpath), _fstat(apath), _fstat(npath))
+        cached = _transcript_cache_get(session_id, disk_sig)
+        if cached is not None:
+            return cached[0], cached[1], None
 
         try:
             snap = load_session(session_id)
@@ -4073,7 +4167,9 @@ def create_app(
             message_costs=full_costs,
             tool_timestamps=snap.get("tool_timestamps"),
         ), snap.get("plugin_notes"))
-        return all_ui, bool(snap.get("owner")), None
+        is_m = bool(snap.get("owner"))
+        _transcript_cache_put(session_id, disk_sig, all_ui, is_m)
+        return all_ui, is_m, None
 
     @app.get("/api/sessions/{session_id}/messages")
     def api_session_messages(
@@ -4216,68 +4312,51 @@ def create_app(
 
     @app.get("/api/tools")
     def api_tools() -> list[dict[str, str]]:
-        from ..plugins.loader import apply_plugins
+        for conn in list(connections):
+            if conn.agent is not None:
+                return [{"name": t.name, "description": t.description} for t in conn.agent.registry.all_tools()]
         from ..tools.base import ToolRegistry
         reg = ToolRegistry.default()
-        applied = None
-        with contextlib.suppress(Exception):
-            applied = apply_plugins(reg, settings.get("plugins") or {})  # reflect plugin tools
-        out = [{"name": t.name, "description": t.description} for t in reg.all_tools()]
-        if applied is not None:
-            with contextlib.suppress(Exception):
-                applied.dispose_all(reg)
-        return out
+        return [{"name": t.name, "description": t.description} for t in reg.all_tools()]
 
     @app.get("/api/plugins")
     def api_plugins() -> list[dict[str, Any]]:
-        from ..plugins.loader import apply_plugins, list_available_plugins
-        from ..tools.base import ToolRegistry
-        reg = ToolRegistry.default()
-        applied = None
-        with contextlib.suppress(Exception):
-            applied = apply_plugins(reg, settings.get("plugins") or {})
-        try:
-            return list_available_plugins(settings.get("plugins") or {}, applied=applied)
-        finally:
-            if applied is not None:
-                with contextlib.suppress(Exception):
-                    applied.dispose_all(reg)
+        from ..plugins.loader import list_available_plugins
+        for conn in list(connections):
+            if conn.agent is not None:
+                return list_available_plugins(conn.agent.config.plugins, applied=conn.agent._applied_plugins)
+        return list_available_plugins(settings.get("plugins") or {}, applied=None)
 
     @app.get("/api/skills")
     def api_skills() -> list[dict[str, Any]]:
-        from ..plugins.loader import apply_plugins
-        from ..tools.base import ToolRegistry
+        for conn in list(connections):
+            if conn.agent is not None:
+                idx = conn.agent.skill_index
+                return [
+                    {
+                        "name": name,
+                        "description": s.description,
+                        "source": str(s.source or (f"plugin:{s.plugin}" if s.plugin else s.scope)),
+                        "plugin": s.plugin,
+                        "scope": s.scope,
+                        "category": s.category,
+                    }
+                    for name in idx.names()
+                    if (s := idx.get(name)) is not None
+                ]
         idx = load_skills()
-        reg = ToolRegistry.default()
-        applied = None
-        with contextlib.suppress(Exception):
-            applied = apply_plugins(reg, settings.get("plugins") or {})
-        enabled_set = set(applied.names if applied else [])
-        for name in list(idx.names()):
-            sk = idx.get(name)
-            if sk is not None and sk.plugin and sk.plugin not in enabled_set:
-                idx.remove(name)
-        if applied:
-            for sk in applied.skills:
-                if sk.name not in idx.skills:
-                    idx.add(sk)
-        if applied is not None:
-            with contextlib.suppress(Exception):
-                applied.dispose_all(reg)
-        out = []
-        for name in idx.names():
-            s = idx.get(name)
-            if s is not None:
-                # source can be a Path -- stringify so response validation is happy.
-                out.append({
-                    "name": name,
-                    "description": s.description,
-                    "source": str(s.source or (f"plugin:{s.plugin}" if s.plugin else s.scope)),
-                    "plugin": s.plugin,
-                    "scope": s.scope,
-                    "category": s.category,
-                })
-        return out
+        return [
+            {
+                "name": name,
+                "description": s.description,
+                "source": str(s.source or (f"plugin:{s.plugin}" if s.plugin else s.scope)),
+                "plugin": s.plugin,
+                "scope": s.scope,
+                "category": s.category,
+            }
+            for name in idx.names()
+            if (s := idx.get(name)) is not None
+        ]
 
     @app.get("/api/commands")
     def api_commands() -> list[dict[str, str]]:

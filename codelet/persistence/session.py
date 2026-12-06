@@ -59,6 +59,9 @@ _NOTES_CACHE_MAX = 16
 _SESSION_META_CACHE: "OrderedDict[str, tuple[int, int, dict[str, Any]]]" = OrderedDict()
 # In-memory cache for `{id}.notes.jsonl`: path_str -> (mtime_ns, size, notes_list).
 _NOTES_CACHE: "OrderedDict[str, tuple[int, int, list[dict[str, Any]]]]" = OrderedDict()
+# In-memory cache for `{id}.archive.jsonl`: path_str -> (mtime_ns, size, (msgs, ts, costs)).
+_ARCHIVE_CACHE_MAX = 16
+_ARCHIVE_CACHE: "OrderedDict[str, tuple[int, int, tuple[list[dict[str, Any]], list[float], list[float]]]]" = OrderedDict()
 
 
 def _lru_set(cache: OrderedDict, key: str, value: Any, max_size: int) -> None:
@@ -147,11 +150,21 @@ def load_notes(
 
 
 def _load_archive_sidecar(path: Path) -> tuple[list[dict[str, Any]], list[float], list[float]]:
+    if not path.is_file():
+        return [], [], []
+    key = str(path)
+    try:
+        st = path.stat()
+        cached = _ARCHIVE_CACHE.get(key)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            _ARCHIVE_CACHE.move_to_end(key)
+            c_msgs, c_ts, c_costs = cached[2]
+            return list(c_msgs), list(c_ts), list(c_costs)
+    except OSError:
+        st = None
     msgs: list[dict[str, Any]] = []
     ts: list[float] = []
     costs: list[float] = []
-    if not path.is_file():
-        return msgs, ts, costs
     try:
         with path.open("r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -167,9 +180,11 @@ def _load_archive_sidecar(path: Path) -> tuple[list[dict[str, Any]], list[float]
                 msgs.append(row["msg"])
                 ts.append(float(row.get("ts") or 0.0))
                 costs.append(float(row.get("cost") or 0.0))
+        if st is not None:
+            _lru_set(_ARCHIVE_CACHE, key, (st.st_mtime_ns, st.st_size, (msgs, ts, costs)), _ARCHIVE_CACHE_MAX)
     except OSError:
         pass
-    return msgs, ts, costs
+    return list(msgs), list(ts), list(costs)
 
 
 def _count_archive_lines(path: Path) -> int:
@@ -672,6 +687,9 @@ def restore_into(agent: "AgentLoop", snapshot: dict[str, Any]) -> None:
     never feeds a stale system prompt to the model.
     """
     agent.context.messages = list(snapshot.get("messages") or [])
+    snap_id = snapshot.get("id")
+    if snap_id and hasattr(agent, "set_cache_key"):
+        agent.set_cache_key(str(snap_id))
     if hasattr(agent, "rebuild_system_prompt"):
         agent.rebuild_system_prompt()
     elif not agent.context.system_prompt:
@@ -857,7 +875,7 @@ def _replace_with_retry(src: str, dst: Path, *, attempts: int = 60, delay: float
 
 def _write_atomic(path: Path, data: dict[str, Any]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     # Write to a sibling tmp file then rename so a kill mid-write can't leave
     # a half-baked JSON file behind.
     fd, tmp_name = tempfile.mkstemp(prefix=f"{path.stem}-", suffix=".tmp", dir=str(path.parent))

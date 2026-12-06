@@ -177,6 +177,7 @@ class AgentLoop:
         trajectory: Trajectory | None = None,
         workspace: "str | Path | None" = None,
         _is_subagent: bool = False,
+        _depth: int = 0,
     ) -> None:
         # The directory this agent works in. Set as the active workspace for every
         # turn (see codelet.workspace), so file tools, shell commands and project
@@ -186,12 +187,12 @@ class AgentLoop:
         _ws_token = _ws.set(self.workspace)
         try:
             self._init(config, registry, client, console, sink, skill_index, todo_store, allowed_tools,
-                       hook_runner, telemetry, confirm_callback, ask_user_callback, trajectory, _is_subagent)
+                       hook_runner, telemetry, confirm_callback, ask_user_callback, trajectory, _is_subagent, _depth)
         finally:
             _ws.reset(_ws_token)
 
     def _init(self, config, registry, client, console, sink, skill_index, todo_store, allowed_tools,  # noqa: PLR0913
-              hook_runner, telemetry, confirm_callback, ask_user_callback, trajectory, _is_subagent) -> None:
+              hook_runner, telemetry, confirm_callback, ask_user_callback, trajectory, _is_subagent, _depth=0) -> None:
         self.config = config or Config()
         # Per-step record (evals, `--trace`). None = off; every call site is a
         # no-op then. Subagents get a child view from the SubAgent runner.
@@ -199,7 +200,7 @@ class AgentLoop:
         self._last_cost: float | None = None
         self.registry = registry or ToolRegistry.default()
         self.permission_gate = PermissionGate(self.config)
-        self.context = ConversationContext(config=self.config)
+        self.context = ConversationContext(config=self.config, depth=max(0, int(_depth or 0)))
         self.client = client or build_client(self.config)
         self.console = console or Console()
 
@@ -1640,7 +1641,7 @@ class AgentLoop:
         if not raw:
             return None
         try:
-            return "file:" + os.path.normcase(str(Path(str(raw)).expanduser().resolve()))
+            return "file:" + os.path.normcase(str(_ws.resolve(str(raw)).resolve()))
         except (OSError, ValueError):
             return "file:" + os.path.normcase(str(raw))
 
@@ -1733,8 +1734,8 @@ class AgentLoop:
                 self.config.permission_mode in (PermissionMode.ASK, PermissionMode.NORMAL)
                 and (call.name in _DIFF_CONFIRM_TOOLS or tool.confirm_in_ask)
             ):
-                preview = tool.preview_diff(tool_input)
-            elif self.permission_gate.needs_bash_confirmation(tool, tool_input):
+                preview = await asyncio.to_thread(tool.preview_diff, tool_input)
+            elif call.name == "bash" and await asyncio.to_thread(self.permission_gate.needs_bash_confirmation, tool, tool_input):
                 cmd = str(tool_input.get("command", "")).strip()
                 preview = f"$ {cmd}" if cmd else None
 
@@ -1765,7 +1766,15 @@ class AgentLoop:
         self.context.record_tool_timing(call.id, started_wall, duration_ms)
 
         self._tool_call_counts[call.name] = self._tool_call_counts.get(call.name, 0) + 1
-        self._sink.tool_result(call.name, result.output, result.is_error)
+        ui_output = result.output
+        if isinstance(ui_output, str) and len(ui_output) > 32_768:
+            omitted = len(ui_output) - 32_768
+            ui_output = (
+                ui_output[:8_192]
+                + f"\n\n[... {omitted:,} chars omitted in UI preview ...]\n\n"
+                + ui_output[-24_576:]
+            )
+        self._sink.tool_result(call.name, ui_output, result.is_error)
         if not result.is_error:
             if call.name == "todo_write":
                 emit_todos = getattr(self._sink, "todos_updated", None)

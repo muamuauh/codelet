@@ -59,22 +59,49 @@ class FanoutSink:
         self.turn_events: list[dict[str, Any]] = []
 
     def start_turn(self) -> None:
-        self.turn_events = []
+        self._turn_events_raw: list[dict[str, Any]] = []
+        self._pending_chunks: list[str] | None = None
         self.recording = True
 
     def end_turn(self) -> None:
-        self.turn_events = []
+        self._turn_events_raw = []
+        self._pending_chunks = None
         self.recording = False
+
+    def _flush_pending(self) -> None:
+        if self._pending_chunks is not None and self._turn_events_raw:
+            self._turn_events_raw[-1]["text"] = "".join(self._pending_chunks)
+            self._pending_chunks = None
+
+    @property
+    def turn_events(self) -> list[dict[str, Any]]:
+        self._flush_pending()
+        return getattr(self, "_turn_events_raw", [])
+
+    @turn_events.setter
+    def turn_events(self, value: list[dict[str, Any]]) -> None:
+        self._pending_chunks = None
+        self._turn_events_raw = list(value)
 
     def emit(self, frame: dict[str, Any], *, record: bool = True) -> None:
         frame = {**frame, "session_id": self._session.id}
         if record and self.recording:
+            raw = getattr(self, "_turn_events_raw", None)
+            if raw is None:
+                raw = []
+                self._turn_events_raw = raw
             ftype = frame.get("type")
-            last = self.turn_events[-1] if self.turn_events else None
+            last = raw[-1] if raw else None
             if ftype in ("text_delta", "reasoning_delta") and last and last.get("type") == ftype:
-                self.turn_events[-1] = {**last, "text": str(last.get("text") or "") + str(frame.get("text") or "")}
+                if self._pending_chunks is None:
+                    self._pending_chunks = [str(last.get("text") or "")]
+                self._pending_chunks.append(str(frame.get("text") or ""))
             else:
-                self.turn_events.append(dict(frame))
+                self._flush_pending()
+                item = dict(frame)
+                raw.append(item)
+                if ftype in ("text_delta", "reasoning_delta"):
+                    self._pending_chunks = [str(item.get("text") or "")]
         for q in list(self.subscribers):
             with contextlib.suppress(Exception):
                 q.put_nowait(frame)
@@ -414,6 +441,8 @@ class ManagedSessionManager:
                 agent = self._agent_factory(workspace=ws_path, mode=eff_mode, sink=sink, session=ms)
             if snapshot is not None:
                 restore_into(agent, snapshot)
+            if hasattr(agent, "set_cache_key"):
+                agent.set_cache_key(ms.id)
             ms.agent = agent
             ms.sink = sink
             ms._persist()
