@@ -1,9 +1,10 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>codelet</title>
+  <script>(function(){try{var t=localStorage.getItem("codelet_theme");if(t==="dark"||t==="light")document.documentElement.dataset.theme=t;}catch(_){}})();</script>
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
@@ -79,8 +80,8 @@
 
       <div class="side-foot">
         <span id="conn-dot" class="dot" title="Connecting…"></span>
-        <span class="avatar-sm" id="user-avatar">m</span>
-        <span id="user" class="prov" title="Signed-in user">muamuauh</span>
+        <span class="avatar-sm" id="user-avatar">U</span>
+        <span id="user" class="prov" title="Signed-in user">user</span>
         <button id="open-settings" class="side-settings-btn settings-btn" type="button" title="设置（通用 / 模型 / 插件）" aria-label="Settings">
           <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           <span id="settings-dot" class="settings-dot hidden" title="API Key not configured"></span>
@@ -1126,46 +1127,46 @@
                 </div>
               </div>
 
-              <div id="st-jev-editor" class="st-editor hidden">
+              <div id="st-jev-editor" class="st-prov-editor hidden">
                 <p class="st-hint">通过中转站（如 ZenMux）或 TypeSafe 原生接口调用 System-1 决策模型（如 <code>typesafe/jev-1.14</code>），用于毫秒级意图路由、动态思考深度与只读命令免确认；不可用时自动无感回退本地规则。</p>
 
-                <label class="st-check">
+                <label class="st-check-row">
                   <input id="st-jev-enabled" type="checkbox" />
                   <span>启用快速决策模型（Jev）</span>
                 </label>
 
                 <div class="st-row">
                   <label class="st-field">
-                    <span class="st-label">接口来源</span>
+                    <span class="st-lbl">接口来源</span>
                     <select id="st-jev-source" class="st-input">
                       <option value="profile">复用已有提供商（免重填密钥）</option>
                       <option value="custom">自定义中转站 / TypeSafe 直连</option>
                     </select>
                   </label>
                   <label id="st-jev-profile-wrap" class="st-field">
-                    <span class="st-label">选择提供商</span>
+                    <span class="st-lbl">选择提供商</span>
                     <select id="st-jev-profile" class="st-input"></select>
                   </label>
                 </div>
 
                 <div id="st-jev-custom-wrap" class="hidden">
                   <label class="st-field">
-                    <span class="st-label">中转站 Base URL</span>
+                    <span class="st-lbl">中转站 Base URL</span>
                     <input id="st-jev-base-url" class="st-input mono" type="text" placeholder="https://api.typesafe.ai/v1 或 https://zenmux.ai/api/v1" autocomplete="off" />
                   </label>
                   <label class="st-field">
-                    <span class="st-label">API 密钥 <span id="st-jev-key-status" class="st-key-status"></span></span>
+                    <span class="st-lbl">API 密钥 <span id="st-jev-key-status" class="st-key-status"></span></span>
                     <input id="st-jev-api-key" class="st-input mono" type="password" placeholder="留空则保留已保存的密钥" autocomplete="new-password" />
                   </label>
                 </div>
 
                 <div class="st-row">
                   <label class="st-field">
-                    <span class="st-label">决策模型 ID</span>
+                    <span class="st-lbl">决策模型 ID</span>
                     <input id="st-jev-model" class="st-input mono" type="text" placeholder="typesafe/jev-1.14" autocomplete="off" />
                   </label>
                   <label class="st-field">
-                    <span class="st-label">调用协议</span>
+                    <span class="st-lbl">调用协议</span>
                     <select id="st-jev-protocol" class="st-input">
                       <option value="auto">自动探测（推荐）</option>
                       <option value="systemone">System One 原生 (/v1/systemone)</option>
@@ -1176,20 +1177,20 @@
 
                 <div class="st-row">
                   <label class="st-field">
-                    <span class="st-label">置信度阈值 (0.50 - 0.99)</span>
+                    <span class="st-lbl">置信度阈值 (0.50 - 0.99)</span>
                     <input id="st-jev-threshold" class="st-input mono" type="number" min="0.50" max="0.99" step="0.05" value="0.80" />
                   </label>
                   <label class="st-field">
-                    <span class="st-label">超时上限（秒）</span>
+                    <span class="st-lbl">超时上限（秒）</span>
                     <input id="st-jev-timeout" class="st-input mono" type="number" min="0.5" max="30" step="0.5" value="4.0" />
                   </label>
                 </div>
 
                 <div class="st-jev-features">
-                  <span class="st-label">启用优化场景</span>
-                  <label class="st-check"><input id="st-jev-f-router" type="checkbox" checked /><span>灰区意图路由（防止问答误改代码）</span></label>
-                  <label class="st-check"><input id="st-jev-f-effort" type="checkbox" checked /><span>动态思考深度路由（简单任务降 reasoning_effort，不换主模型保缓存）</span></label>
-                  <label class="st-check"><input id="st-jev-f-bash" type="checkbox" checked /><span>NORMAL 模式高置信只读命令免确认（硬危险黑名单不变）</span></label>
+                  <span class="st-lbl">启用优化场景</span>
+                  <label class="st-check-row"><input id="st-jev-f-router" type="checkbox" checked /><span>灰区意图路由（防止问答误改代码）</span></label>
+                  <label class="st-check-row"><input id="st-jev-f-effort" type="checkbox" checked /><span>动态思考深度路由（简单任务降 reasoning_effort，不换主模型保缓存）</span></label>
+                  <label class="st-check-row"><input id="st-jev-f-bash" type="checkbox" checked /><span>NORMAL 模式高置信只读命令免确认（硬危险黑名单不变）</span></label>
                 </div>
 
                 <div id="st-jev-feedback" class="st-feedback hidden"></div>

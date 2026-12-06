@@ -630,13 +630,54 @@ async function copyText(text, btn, withLabel) {
   setTimeout(() => { btn.classList.remove("copied"); btn.innerHTML = prev; }, 1300);
 }
 
-// ---------- safe zero-dep Markdown renderer ----------
+// ---------- safe zero-dep Markdown renderer & lightweight syntax highlighter ----------
 function escHtml(s) {
   return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 function safeHref(url) {
   const u = (url || "").trim();
   return /^(https?:\/\/|mailto:)/i.test(u) ? escHtml(u) : "";
+}
+const _HL_KW = new Set([
+  "def","class","return","if","elif","else","for","while","try","except","finally","with","as","import","from",
+  "pass","break","continue","raise","yield","lambda","async","await","and","or","not","in","is","None","True","False",
+  "function","const","let","var","new","this","super","extends","implements","interface","type","export","default",
+  "switch","case","throw","catch","typeof","instanceof","void","null","undefined","true","false","of",
+  "func","package","struct","chan","go","defer","select","map","range","fn","pub","mut","impl","trait","enum","match","use","mod",
+  "SELECT","FROM","WHERE","INSERT","UPDATE","DELETE","JOIN","LEFT","RIGHT","GROUP","ORDER","BY","LIMIT","AS","CREATE","TABLE","DROP",
+]);
+function highlightCode(rawCode, lang) {
+  const l = String(lang || "").toLowerCase();
+  if (!rawCode || rawCode.length > 40000 || l === "text" || l === "txt" || l === "plain" || l === "diff") {
+    return escHtml(rawCode);
+  }
+  const src = String(rawCode);
+  const isHashCmt = /^(py|python|sh|bash|zsh|shell|powershell|ps1|pwsh|yaml|yml|toml|ruby|rb|r|dockerfile|makefile)$/.test(l);
+  const re = isHashCmt
+    ? /(#[^\n]*)|("""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|(@[A-Za-z_]\w*)|(\b\d+(?:\.\d+)?(?:e[+-]?\d+)?\b)|(\b[A-Za-z_]\w*\b)/g
+    : /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|(`(?:\\.|[^`\\])*`|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|(@[A-Za-z_]\w*)|(\b\d+(?:\.\d+)?(?:e[+-]?\d+)?\b)|(\b[A-Za-z_]\w*\b)/g;
+  let out = "";
+  let last = 0;
+  let m;
+  while ((m = re.exec(src)) !== null) {
+    if (m.index > last) out += escHtml(src.slice(last, m.index));
+    const [full, cmt, str, dec, num, ident] = m;
+    if (cmt) out += `<span class="hl-cmt">${escHtml(cmt)}</span>`;
+    else if (str) out += `<span class="hl-str">${escHtml(str)}</span>`;
+    else if (dec) out += `<span class="hl-dec">${escHtml(dec)}</span>`;
+    else if (num) out += `<span class="hl-num">${escHtml(num)}</span>`;
+    else if (ident) {
+      if (_HL_KW.has(ident)) out += `<span class="hl-kw">${escHtml(ident)}</span>`;
+      else if (src[re.lastIndex] === "(") out += `<span class="hl-fn">${escHtml(ident)}</span>`;
+      else if (/^[A-Z][A-Za-z0-9_]*$/.test(ident) && ident.length > 1) out += `<span class="hl-cls">${escHtml(ident)}</span>`;
+      else out += escHtml(ident);
+    } else {
+      out += escHtml(full);
+    }
+    last = re.lastIndex;
+  }
+  if (last < src.length) out += escHtml(src.slice(last));
+  return out;
 }
 function renderInline(src) {
   const codes = [];
@@ -648,24 +689,34 @@ function renderInline(src) {
     const href = safeHref(url);
     return href ? `<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>` : label;
   });
-  s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/\*\*((?:[^*]|\*(?!\*))+)\*\*/g, "<strong>$1</strong>");
   s = s.replace(/~~([^~]+)~~/g, "<del>$1</del>");
-  s = s.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?;:]|$)/g, "$1<em>$2</em>");
+  s = s.replace(/(^|[\s(\u4e00-\u9fff，。！？；：、])\*([^*\n]+)\*(?=[\s).,!?;:\u4e00-\u9fff，。！？；：、]|$)/g, "$1<em>$2</em>");
   return s.replace(/\x00C(\d+)\x00/g, (_, i) => codes[Number(i)]);
+}
+function _splitTableRow(row) {
+  const saved = [];
+  const masked = String(row || "").replace(/`[^`\n]+`/g, (m) => {
+    saved.push(m);
+    return `\x01T${saved.length - 1}\x01`;
+  }).replace(/\\\|/g, "\x01PIPE\x01");
+  return masked.trim().replace(/^\||\|$/g, "").split("|").map((c) =>
+    c.trim().replace(/\x01PIPE\x01/g, "|").replace(/\x01T(\d+)\x01/g, (_, i) => saved[Number(i)])
+  );
 }
 function renderMarkdown(md) {
   if (!md) return "";
   const blocks = [];
   const text = String(md).replace(/\r\n/g, "\n").replace(
-    /```([A-Za-z0-9_+-]*)[ \t]*\n([\s\S]*?)(?:\n```[ \t]*(?=\n|$)|$)/g,
-    (_, lang, code) => {
+    /(^|\n)(`{3,})([A-Za-z0-9_+#.-]*)[ \t]*\n([\s\S]*?)(?:\n\2[ \t]*(?=\n|$)|$)/g,
+    (_, lead, _fence, lang, code) => {
       const idx = blocks.length;
       blocks.push(
         `<div class="code-block"><div class="code-head"><span class="code-lang">${escHtml(lang || "text")}</span>` +
         `<button class="code-copy" type="button">${SVG_COPY}<span>Copy</span></button></div>` +
-        `<pre><code>${escHtml(code)}</code></pre></div>`
+        `<pre><code>${highlightCode(code, lang)}</code></pre></div>`
       );
-      return `\n\x00B${idx}\x00\n`;
+      return `${lead}\x00B${idx}\x00\n`;
     }
   );
   const lines = text.split("\n"), out = [];
@@ -690,17 +741,26 @@ function renderMarkdown(md) {
       continue;
     }
     if (line.includes("|") && i + 1 < lines.length && /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(lines[i + 1])) {
-      const splitRow = (r) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
-      const head = splitRow(line); i += 2;
+      const head = _splitTableRow(line); i += 2;
       const rows = [];
-      while (i < lines.length && lines[i].includes("|") && lines[i].trim()) { rows.push(splitRow(lines[i])); i++; }
-      out.push(`<table><thead><tr>${head.map((c) => `<th>${renderInline(c)}</th>`).join("")}</tr></thead>` +
-        `<tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${renderInline(c)}</td>`).join("")}</tr>`).join("")}</tbody></table>`);
+      while (i < lines.length && lines[i].includes("|") && lines[i].trim()) { rows.push(_splitTableRow(lines[i])); i++; }
+      out.push(`<div class="md-table-wrap"><table><thead><tr>${head.map((c) => `<th>${renderInline(c)}</th>`).join("")}</tr></thead>` +
+        `<tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${renderInline(c)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`);
       continue;
     }
     if (/^\s*[-*+]\s+/.test(line)) {
       const items = [];
-      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) { items.push(`<li>${renderInline(lines[i].replace(/^\s*[-*+]\s+/, ""))}</li>`); i++; }
+      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+        const rawItem = lines[i].replace(/^\s*[-*+]\s+/, "");
+        const taskM = rawItem.match(/^\[([ xX])\]\s+(.*)$/);
+        if (taskM) {
+          const checked = taskM[1].toLowerCase() === "x" ? " checked" : "";
+          items.push(`<li class="md-task"><input type="checkbox" disabled${checked} /><span>${renderInline(taskM[2])}</span></li>`);
+        } else {
+          items.push(`<li>${renderInline(rawItem)}</li>`);
+        }
+        i++;
+      }
       out.push(`<ul>${items.join("")}</ul>`);
       continue;
     }
@@ -727,19 +787,64 @@ function renderMarkdown(md) {
   }
   return out.join("");
 }
+function _splitStableMarkdown(md) {
+  const s = String(md || "").replace(/\r\n/g, "\n");
+  let inFence = false;
+  let fenceLen = 0;
+  let lastSplit = 0;
+  let pos = 0;
+  const lines = s.split("\n");
+  for (let idx = 0; idx < lines.length; idx++) {
+    const ln = lines[idx];
+    const fm = ln.match(/^(`{3,})/);
+    if (fm) {
+      if (!inFence) { inFence = true; fenceLen = fm[1].length; }
+      else if (fm[1].length >= fenceLen && /^`+\s*$/.test(ln)) { inFence = false; fenceLen = 0; }
+    } else if (!inFence && ln.trim() === "" && idx < lines.length - 1) {
+      lastSplit = pos + ln.length + 1;
+    }
+    pos += ln.length + 1;
+  }
+  return { stable: s.slice(0, lastSplit), tail: s.slice(lastSplit) };
+}
 function wireCodeCopies(container) {
-  container.querySelectorAll(".code-copy").forEach((btn) => {
-    btn.onclick = () => {
-      const codeEl = btn.closest(".code-block")?.querySelector("pre code");
-      if (codeEl) copyText(codeEl.textContent || "", btn, true);
-    };
+  if (!container || container._codeCopyDelegated) return;
+  container._codeCopyDelegated = true;
+  container.addEventListener("click", (e) => {
+    const btn = e.target && e.target.closest ? e.target.closest(".code-copy") : null;
+    if (!btn || !container.contains(btn)) return;
+    const codeEl = btn.closest(".code-block")?.querySelector("pre code");
+    if (codeEl) copyText(codeEl.textContent || "", btn, true);
   });
 }
 function setAssistantMarkdown(a) {
   if (a._mdRaf) { cancelAnimationFrame(a._mdRaf); a._mdRaf = 0; }
   a._mdDirty = false;
-  a.bubble.innerHTML = renderMarkdown(a.text);
   wireCodeCopies(a.bubble);
+  if (!a.finalized && a.text && a.text.length > 400) {
+    const { stable, tail } = _splitStableMarkdown(a.text);
+    if (stable) {
+      let stableEl = a.bubble.querySelector(":scope > .md-stable");
+      let tailEl = a.bubble.querySelector(":scope > .md-tail");
+      if (!stableEl || !tailEl) {
+        a.bubble.innerHTML = '<div class="md-stable"></div><div class="md-tail"></div>';
+        stableEl = a.bubble.querySelector(":scope > .md-stable");
+        tailEl = a.bubble.querySelector(":scope > .md-tail");
+        a._mdStableLen = 0;
+      }
+      if (stable.length > (a._mdStableLen || 0)) {
+        const chunk = stable.slice(a._mdStableLen || 0);
+        const fragWrap = document.createElement("div");
+        fragWrap.innerHTML = renderMarkdown(chunk);
+        while (fragWrap.firstChild) stableEl.appendChild(fragWrap.firstChild);
+        a._mdStableLen = stable.length;
+      }
+      tailEl.innerHTML = renderMarkdown(tail);
+      return;
+    }
+  }
+  a._mdStableLen = 0;
+  a.bubble.innerHTML = renderMarkdown(a.text);
 }
 function scheduleAssistantMarkdown(a) {
   a._mdDirty = true;
@@ -1153,6 +1258,7 @@ function render(ev) {
     case "workspace": return onWorkspace(ev);
     case "cleared":
       transcript.innerHTML = ""; current = null; activeSession = null;
+      if (typeof activeQuestionCards !== "undefined") activeQuestionCards.clear();
       historyViewMode = "flat";
       resetHistoryDays();
       historySessionMeta = { isManaged: false, multiDay: false, totalMessages: 0 };
@@ -2758,6 +2864,7 @@ function resetCockpitPoller() {
   const ms = Number($("ckPollSelect")?.value || 0);
   if (ms >= 1000) {
     cockpitPollTimer = setInterval(() => {
+      if (document.hidden) return;
       const cockpitOpen = $("app").classList.contains("insp-open") && activeInspectorTab === "cockpit";
       const telPopOpen = Boolean($("tel-popover") && !$("tel-popover").classList.contains("hidden"));
       if (cockpitOpen || telPopOpen || busy) {
@@ -2887,16 +2994,22 @@ function onBtwDelta(ev) {
   const slot = btwItems.get(ev.id);
   if (!slot) return;
   slot.text += ev.text;
-  slot.bub.innerHTML = renderMarkdown(slot.text);
-  wireCodeCopies(slot.bub);
-  const box = $("btw-messages");
-  box.scrollTop = box.scrollHeight;
+  if (slot._raf) return;
+  slot._raf = requestAnimationFrame(() => {
+    slot._raf = 0;
+    const box = $("btw-messages");
+    const wasBottom = box ? (box.scrollHeight - box.scrollTop - box.clientHeight <= 28) : true;
+    slot.bub.innerHTML = renderMarkdown(slot.text);
+    wireCodeCopies(slot.bub);
+    if (box && wasBottom) box.scrollTop = box.scrollHeight;
+  });
 }
 function onBtwDone(ev) {
   const slot = btwItems.get(ev.id);
   if (!slot) return;
-  if (ev.text && !slot.text) {
-    slot.text = ev.text;
+  if (slot._raf) { cancelAnimationFrame(slot._raf); slot._raf = 0; }
+  if (ev.text && !slot.text) slot.text = ev.text;
+  if (slot.text) {
     slot.bub.innerHTML = renderMarkdown(slot.text);
     wireCodeCopies(slot.bub);
   }
@@ -3375,6 +3488,7 @@ function fmtSessionTime(raw) {
 }
 // Live 1s ticker for running tool cards and active turn trace elapsed timers.
 setInterval(() => {
+  if (document.hidden) return;
   const runningTools = transcript?.querySelectorAll(".tool.is-running");
   if (runningTools && runningTools.length) {
     const now = Date.now();
@@ -4067,6 +4181,7 @@ function renderLoadOlderBar() {
 function onResumed(ev) {
   resetHistoryDays();
   transcript.innerHTML = ""; current = null;
+  if (typeof activeQuestionCards !== "undefined") activeQuestionCards.clear();
   revokeAllBlobUrls();
   historyBucketsGen += 1;
   historyBucketCache.clear();
@@ -4147,19 +4262,40 @@ function askConfirm({ title, message, okText = "Confirm", danger = false }) {
     modal.onclick = (e) => { if (e.target === modal) finish(false); };
   });
 }
-function showDiff(ev) {
-  $("modal-tool").textContent = ev.tool;
+const _approvalQueue = [];
+let _approvalActive = null;
+function _renderApprovalItem(ev) {
+  _approvalActive = ev;
+  const suffix = _approvalQueue.length > 0 ? ` (+${_approvalQueue.length})` : "";
+  $("modal-tool").textContent = `${ev.tool || "tool"}${suffix}`;
   const pre = $("modal-diff"); pre.innerHTML = "";
-  ev.diff.split("\n").forEach((line) => {
+  const frag = document.createDocumentFragment();
+  String(ev.diff || "").split("\n").forEach((line) => {
     let cls = "";
     if (line.startsWith("+") && !line.startsWith("+++")) cls = "add";
     else if (line.startsWith("-") && !line.startsWith("---")) cls = "del";
-    pre.appendChild(el("span", cls, line + "\n"));
+    frag.appendChild(el("span", cls, line + "\n"));
   });
+  pre.appendChild(frag);
   $("modal").classList.remove("hidden");
-  const decide = (ok) => { $("modal").classList.add("hidden"); send({ type: ok ? "approve" : "reject", id: ev.id }); };
+  const decide = (ok) => {
+    $("modal").classList.add("hidden");
+    send({ type: ok ? "approve" : "reject", id: ev.id });
+    _approvalActive = null;
+    if (_approvalQueue.length > 0) _renderApprovalItem(_approvalQueue.shift());
+  };
   $("approve").onclick = () => decide(true);
   $("reject").onclick = () => decide(false);
+}
+function showDiff(ev) {
+  if (!ev) return;
+  if (_approvalActive) {
+    _approvalQueue.push(ev);
+    const suffix = ` (+${_approvalQueue.length})`;
+    $("modal-tool").textContent = `${_approvalActive.tool || "tool"}${suffix}`;
+    return;
+  }
+  _renderApprovalItem(ev);
 }
 
 // ---------- socket & busy/stop button ----------
@@ -4659,6 +4795,12 @@ function submit({ modeOverride = null, fromStopButton = false } = {}) {
     return;
   }
 
+  if (!ws || ws.readyState !== 1) {
+    if (typeof showAppToast === "function") {
+      showAppToast(currentLang === "en" ? "Disconnected from backend — waiting to reconnect." : "后端连接已断开，请等待重连后再发送", "warn");
+    }
+    return;
+  }
   const atts = attachments.slice();
   $("input").value = ""; $("input").style.height = "auto"; attachments = []; renderAttachments();
   updateQueueSendBtn();
@@ -4708,9 +4850,14 @@ $("input").addEventListener("keydown", (e) => {
 });
 $("input").addEventListener("input", (e) => {
   e.target.style.height = "auto";
-  e.target.style.height = Math.min(e.target.scrollHeight, 200) + "px";
+  e.target.style.height = Math.min(e.target.scrollHeight, 220) + "px";
   slashIdx = 0; renderSlashMenu();
   updateQueueSendBtn();
+  try { localStorage.setItem("codelet_draft_" + (activeSession || "__new__"), e.target.value); } catch (_) {}
+});
+$("btw-input")?.addEventListener("input", (e) => {
+  e.target.style.height = "auto";
+  e.target.style.height = Math.min(e.target.scrollHeight, 140) + "px";
 });
 
 document.querySelectorAll(".starter").forEach((btn) => {
@@ -4748,18 +4895,52 @@ document.addEventListener("click", (e) => {
 });
 document.addEventListener("keydown", (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+    const blockingOpen = ["confirm-modal", "modal", "settings-modal"].some(
+      (id) => $(id) && !$(id).classList.contains("hidden")
+    );
+    if (blockingOpen) return;
     e.preventDefault();
     if ($("cmd-modal").classList.contains("hidden")) openCmdPalette();
     else $("cmd-modal").classList.add("hidden");
     return;
   }
+  if ((e.ctrlKey || e.metaKey) && e.key === "." && busy) {
+    e.preventDefault();
+    send({ type: "cancel" });
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && $("modal") && !$("modal").classList.contains("hidden")) {
+    e.preventDefault();
+    $("approve")?.click();
+    return;
+  }
   if (e.key === "Escape") {
+    // Layered Escape: dismiss only the topmost active modal / overlay per keypress.
+    if ($("confirm-modal") && !$("confirm-modal").classList.contains("hidden")) {
+      $("confirm-cancel")?.click();
+      return;
+    }
+    if ($("modal") && !$("modal").classList.contains("hidden")) {
+      $("reject")?.click();
+      return;
+    }
+    const searchBar = $("chat-search-bar");
+    if (searchBar && !searchBar.classList.contains("hidden")) {
+      closeChatSearch();
+      return;
+    }
+    const modalOrder = ["cmd-modal", "model-modal", "ws-modal", "discover-modal", "settings-modal"];
+    for (const mid of modalOrder) {
+      const m = $(mid);
+      if (m && !m.classList.contains("hidden")) {
+        m.classList.add("hidden");
+        return;
+      }
+    }
     closeModeMenu(); closeEffortMenu(); hideSlashMenu();
-    $("model-modal").classList.add("hidden");
-    $("ws-modal").classList.add("hidden");
-    $("cmd-modal").classList.add("hidden");
-    $("settings-modal").classList.add("hidden");
-    $("discover-modal").classList.add("hidden");
+    $("tel-popover")?.classList.add("hidden");
+    $("insp-add-menu")?.classList.add("hidden");
+    if (typeof hidePlanOverlays === "function") hidePlanOverlays();
   }
 });
 $("model-chip").addEventListener("click", openModelModal);
@@ -4767,11 +4948,31 @@ $("model-refresh").addEventListener("click", triggerModelRefresh);
 $("model-modal-refresh").addEventListener("click", triggerModelRefresh);
 $("model-close").addEventListener("click", () => $("model-modal").classList.add("hidden"));
 $("model-modal").addEventListener("click", (e) => { if (e.target === $("model-modal")) $("model-modal").classList.add("hidden"); });
-$("model-search").addEventListener("input", renderModelPicker);
+let _modelSearchTimer = 0;
+$("model-search").addEventListener("input", () => {
+  clearTimeout(_modelSearchTimer);
+  _modelSearchTimer = setTimeout(renderModelPicker, 80);
+});
 $("model-search").addEventListener("keydown", (e) => {
   if (e.isComposing || e.keyCode === 229) return;
   if (e.key === "Escape") { $("model-modal").classList.add("hidden"); return; }
-  if (e.key === "Enter") { e.preventDefault(); const first = $("model-list").querySelector(".m-row"); if (first) first.click(); }
+  const rows = [...$("model-list").querySelectorAll(".m-row")];
+  if (!rows.length) return;
+  const curIdx = rows.findIndex((r) => r.classList.contains("kbd-focus"));
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    if (curIdx >= 0) rows[curIdx].classList.remove("kbd-focus");
+    const nextIdx = e.key === "ArrowDown"
+      ? (curIdx + 1) % rows.length
+      : (curIdx <= 0 ? rows.length - 1 : curIdx - 1);
+    rows[nextIdx].classList.add("kbd-focus");
+    rows[nextIdx].scrollIntoView({ block: "nearest" });
+    return;
+  }
+  if (e.key === "Enter") {
+    e.preventDefault();
+    (curIdx >= 0 ? rows[curIdx] : rows[0]).click();
+  }
 });
 $("new-chat").addEventListener("click", () => send({ type: "new_conversation" }));
 
@@ -7209,7 +7410,7 @@ function attachPlanReview(entry) {
   openSideBtn.type = "button";
   openSideBtn.onclick = () => {
     if (!activePlan && entry.text && entry.text.trim()) {
-      const st = entry.planUi && entry.planUi.approved ? "approved" : "draft";
+      const st = entry.planApproved ? "approved" : "draft";
       send({ type: "save_plan", content: entry.text, status: st });
     }
     openInspector("plan");
@@ -7476,7 +7677,9 @@ function showUserQuestion(ev) {
   const reqId = String(ev.id || "");
   const questions = Array.isArray(ev.questions) ? ev.questions : [];
   if (!reqId || !questions.length) return;
-  if (activeQuestionCards.has(reqId)) return;
+  const existingQ = activeQuestionCards.get(reqId);
+  if (existingQ && existingQ.card && existingQ.card.isConnected) return;
+  activeQuestionCards.delete(reqId);
 
   const a = ensureAssistant();
   clearThinking(a);
@@ -8090,6 +8293,7 @@ function closeChatSearch() {
   if (res) { res.innerHTML = ""; res.classList.add("hidden"); }
 }
 
+let _chatSearchSeq = 0;
 async function runChatSearch() {
   const inp = $("chat-search-input");
   const cnt = $("chat-search-count");
@@ -8097,12 +8301,14 @@ async function runChatSearch() {
   if (!inp || !list) return;
   const q = inp.value.trim();
   if (!q || !activeSession) {
-    if (cnt) cnt.textContent = "";
+    if (cnt) cnt.textContent = !activeSession && q ? "请先打开一个会话" : "";
     list.innerHTML = "";
     list.classList.add("hidden");
     return;
   }
+  const seq = ++_chatSearchSeq;
   const data = await safe(`/api/sessions/${encodeURIComponent(activeSession)}/search?q=${encodeURIComponent(q)}&limit=30`);
+  if (seq !== _chatSearchSeq) return;
   const matches = (data && Array.isArray(data.matches)) ? data.matches : [];
   if (cnt) cnt.textContent = `${matches.length} 条命中`;
   list.innerHTML = "";
@@ -8118,14 +8324,26 @@ async function runChatSearch() {
     row.appendChild(el("span", "chat-search-meta mono", meta));
     row.appendChild(el("span", "chat-search-snip", m.snippet || ""));
     row.addEventListener("click", async () => {
-      // If bucketed view has a matching date bucket, open it automatically.
+      const needle = (m.snippet || q || "").replace(/^…|…$/g, "").trim().slice(0, 32).toLowerCase();
       const buckets = [...document.querySelectorAll(".hist-bucket")];
       const hitBucket = m.date_key
-        ? buckets.find((b) => (b.textContent || "").includes(m.date_key))
+        ? buckets.find((b) => (b.dataset.bucketKey || b.textContent || "").includes(m.date_key))
         : null;
       if (hitBucket) {
         hitBucket.open = true;
+        hitBucket.dispatchEvent(new Event("toggle"));
         hitBucket.scrollIntoView({ behavior: "smooth", block: "start" });
+        hitBucket.classList.add("chat-search-flash");
+        setTimeout(() => hitBucket.classList.remove("chat-search-flash"), 1000);
+        closeChatSearch();
+        return;
+      }
+      const msgs = [...transcript.querySelectorAll(".msg, .plugin-note")];
+      const hitEl = msgs.find((elNode) => (elNode.textContent || "").toLowerCase().includes(needle || q.toLowerCase()));
+      if (hitEl) {
+        hitEl.scrollIntoView({ behavior: "smooth", block: "center" });
+        hitEl.classList.add("chat-search-flash");
+        setTimeout(() => hitEl.classList.remove("chat-search-flash"), 1000);
       }
       closeChatSearch();
     });
@@ -8144,8 +8362,13 @@ async function forkActiveSession() {
     });
     const out = await res.json();
     if (out && out.ok && out.session_id) {
-      send({ type: "load_session", session_id: out.session_id });
+      activeSession = out.session_id;
+      rememberLastSession(out.session_id);
+      send({ type: "resume", id: out.session_id });
       if (typeof loadSessions === "function") loadSessions();
+      if (typeof showAppToast === "function") {
+        showAppToast(currentLang === "en" ? "Conversation forked" : "已分叉并切换到新会话", "info");
+      }
     }
   } catch (_) {}
 }
@@ -8257,15 +8480,15 @@ function renderSchedulesList(jobs, pluginJobs = []) {
   const rows = [...jobs.map((job) => [job, false]), ...pluginJobs.map((job) => [job, true])];
   for (const [job, pluginOwned] of rows) {
     const card = document.createElement("div");
-    card.className = "sched-card" + (job.enabled ? "" : " disabled");
+    card.className = "sched-card" + (job.enabled ? "" : " paused");
 
     const top = document.createElement("div");
     top.className = "sched-top";
     const title = document.createElement("div");
-    title.className = "sched-title";
+    title.className = "sched-name";
     title.textContent = job.name || job.id;
     const badge = document.createElement("span");
-    badge.className = "sched-badge mono";
+    badge.className = "sched-expr mono";
     badge.textContent = pluginOwned ? `Plugin: ${job.owner} · ${job.expr}` : `${job.mode || "auto"} · ${_schedExprSummary(job)}`;
     top.appendChild(title);
     top.appendChild(badge);
@@ -8331,9 +8554,16 @@ function renderSchedulesList(jobs, pluginJobs = []) {
     const delBtn = document.createElement("button");
     delBtn.type = "button";
     delBtn.className = "ck-mini-btn";
-    delBtn.style.color = "var(--red)";
+    delBtn.style.color = "var(--err)";
     delBtn.textContent = "删除";
     delBtn.addEventListener("click", async () => {
+      const ok = await askConfirm({
+        title: "删除定时任务",
+        message: `确定删除定时任务「${job.name || job.id}」吗？`,
+        okText: "删除",
+        danger: true,
+      });
+      if (!ok) return;
       delBtn.disabled = true;
       try {
         await fetch(`/api/schedules/${encodeURIComponent(job.id)}`, { method: "DELETE" });
