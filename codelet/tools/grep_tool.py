@@ -15,6 +15,7 @@ from .base import Tool, ToolResult
 MAX_MATCHES = 100
 MAX_LINE_CHARS = 300
 MAX_CONTEXT_LINES = 10
+_UNSET_RG = object()
 _SKIP_DIRS = frozenset({
     ".git", "node_modules", "__pycache__", ".venv", "venv",
     ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", "dist", "build",
@@ -68,7 +69,11 @@ class GrepTool(Tool):
         except (TypeError, ValueError):
             context_lines = 0
 
-        if shutil.which("rg"):
+        rg_bin = getattr(self, "_rg_bin", _UNSET_RG)
+        if rg_bin is _UNSET_RG:
+            rg_bin = shutil.which("rg")
+            self._rg_bin = rg_bin
+        if rg_bin:
             return self._rg_search(
                 pattern,
                 search_path,
@@ -171,6 +176,12 @@ class GrepTool(Tool):
 
         for fp in files:
             try:
+                if fp.stat().st_size > 2_000_000:
+                    continue
+                with fp.open("rb") as fh:
+                    sample = fh.read(4096)
+                    if b"\x00" in sample:
+                        continue
                 all_lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
             except Exception:
                 continue

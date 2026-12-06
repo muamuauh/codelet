@@ -168,6 +168,16 @@ class StdioMCPClient(MCPServerClient):
             env=merged_env,
             cwd=self.cwd,
         )
+        # Drain stderr in a daemon thread so verbose MCP servers never deadlock on a full pipe buffer.
+        if self._proc.stderr is not None:
+            stderr_stream = self._proc.stderr
+            def _drain_stderr() -> None:
+                try:
+                    for _ in stderr_stream:
+                        pass
+                except Exception:
+                    pass
+            threading.Thread(target=_drain_stderr, daemon=True, name=f"mcp-stderr-{self.name}").start()
         return self._proc
 
     def _write_msg(self, payload: dict[str, Any]) -> None:

@@ -204,11 +204,9 @@ class DecisionClient:
 
     def _post_json(self, url: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any], float]:
         t0 = time.perf_counter()
-        if self._http is not None:
-            resp = self._http.post(url, headers=self._headers(), json=payload, timeout=self.timeout_s)
-        else:
-            with httpx.Client(timeout=self.timeout_s) as client:
-                resp = client.post(url, headers=self._headers(), json=payload)
+        if self._http is None:
+            self._http = httpx.Client(timeout=self.timeout_s)
+        resp = self._http.post(url, headers=self._headers(), json=payload, timeout=self.timeout_s)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         try:
             data = resp.json()

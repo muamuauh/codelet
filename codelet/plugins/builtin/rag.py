@@ -65,15 +65,36 @@ class RagIndex:
         self._build()
 
     def _files(self):
-        seen: set[Path] = set()
-        for g in self.globs:
-            for p in self.root.glob(g):
-                if p in seen or not p.is_file():
-                    continue
-                if any(part in SKIP_DIRS for part in p.parts):
-                    continue
-                seen.add(p)
-                yield p
+        import fnmatch
+        import os
+        base = str(self.root)
+        if not os.path.isdir(base):
+            return
+        patterns = [g.replace("\\", "/") for g in self.globs]
+        base_exts = {
+            p.split("*")[-1].lower()
+            for p in patterns
+            if p.startswith("**/*.") and "/" not in p[5:] and "*" not in p[5:]
+        }
+        other_pats = [
+            p for p in patterns
+            if not (p.startswith("**/*.") and "/" not in p[5:] and "*" not in p[5:])
+        ]
+        base_len = len(base) + (0 if base.endswith(os.sep) else 1)
+        for root, dirs, files in os.walk(base):
+            dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+            rel_dir = root[base_len:].replace("\\", "/") if len(root) > base_len else ""
+            for fname in files:
+                low = fname.lower()
+                matched = any(low.endswith(ext) for ext in base_exts)
+                if not matched and other_pats:
+                    rel = f"{rel_dir}/{fname}" if rel_dir else fname
+                    matched = any(
+                        fnmatch.fnmatch(rel, pat) or (pat.startswith("**/") and fnmatch.fnmatch(rel, pat[3:]))
+                        for pat in other_pats
+                    )
+                if matched:
+                    yield Path(root) / fname
 
     def _build(self) -> None:
         files = []
@@ -168,8 +189,10 @@ class RagPlugin:
     name = "rag"
 
     def __init__(self) -> None:
-        self._index: RagIndex | None = None
-        self._index_cwd: str | None = None
+        from collections import OrderedDict
+        import threading
+        self._indexes: "OrderedDict[str, RagIndex]" = OrderedDict()
+        self._lock = threading.Lock()
         self._cfg: dict[str, Any] = {}
 
     def setup(self, ctx: PluginContext) -> None:
@@ -190,27 +213,36 @@ class RagPlugin:
         )
         ctx.register_command("rag", self._cmd)
         ctx.add_system_prompt_section(
-            "A `search_docs` tool is available: BM25 retrieval over this workspace's "
-            "files. Prefer it to locate relevant code/docs before reading files in full."
+            "Prefer `search_docs` (BM25 workspace retrieval) before reading whole files."
         )
         if bool(self._cfg.get("inject", False)):
             ctx.on_user_prompt(self._inject)
 
     def get_index(self) -> RagIndex:
         cwd = str(_ws.current())
-        if self._index is None or self._index_cwd != cwd:
-            self._index = RagIndex(
-                cwd,
-                list(self._cfg.get("globs") or DEFAULT_GLOBS),
-                int(self._cfg.get("chunk_lines") or 40),
-                int(self._cfg.get("max_files") or 800),
-                int(self._cfg.get("max_bytes") or 200_000),
-            )
-            self._index_cwd = cwd
-        return self._index
+        with self._lock:
+            cached = self._indexes.get(cwd)
+            if cached is not None:
+                self._indexes.move_to_end(cwd)
+                return cached
+        idx = RagIndex(
+            cwd,
+            list(self._cfg.get("globs") or DEFAULT_GLOBS),
+            int(self._cfg.get("chunk_lines") or 40),
+            int(self._cfg.get("max_files") or 800),
+            int(self._cfg.get("max_bytes") or 200_000),
+        )
+        with self._lock:
+            self._indexes[cwd] = idx
+            self._indexes.move_to_end(cwd)
+            while len(self._indexes) > 8:
+                self._indexes.popitem(last=False)
+        return idx
 
     def _cmd(self, args: str) -> str:
-        self._index = None  # force rebuild
+        cwd = str(_ws.current())
+        with self._lock:
+            self._indexes.pop(cwd, None)  # force rebuild for active workspace
         idx = self.get_index()
         return f"[rag] indexed {len(idx.chunks)} chunks from {idx.n_files} files under {idx.root}"
 

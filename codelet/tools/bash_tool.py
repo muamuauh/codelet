@@ -259,10 +259,25 @@ class BashTool(Tool):
                         proc.wait(timeout=5)
                     except subprocess.TimeoutExpired:
                         pass
-                out_f.seek(0)
-                err_f.seek(0)
-                stdout = clean_shell_output(decode_output(out_f.read()))
-                stderr = clean_shell_output(decode_output(err_f.read()))
+                def _read_bounded(fh, max_bytes: int = 240_000) -> bytes:
+                    try:
+                        size = os.fstat(fh.fileno()).st_size
+                    except OSError:
+                        size = 0
+                    if size > max_bytes:
+                        head_n = 48_000
+                        tail_n = max_bytes - head_n
+                        fh.seek(0)
+                        head = fh.read(head_n)
+                        fh.seek(max(0, size - tail_n))
+                        tail = fh.read(tail_n)
+                        marker = f"\n... ({size - max_bytes} bytes omitted in bash memory guard) ...\n".encode("utf-8")
+                        return head + marker + tail
+                    fh.seek(0)
+                    return fh.read()
+
+                stdout = clean_shell_output(decode_output(_read_bounded(out_f)))
+                stderr = clean_shell_output(decode_output(_read_bounded(err_f)))
 
             parts: list[str] = []
             if stdout:

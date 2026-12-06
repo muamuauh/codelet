@@ -538,27 +538,55 @@ def _load_from_dir(directory: Path) -> Plugin | None:
     return _DirectoryBundlePlugin(name=name, inner=inner, skills_dir=skills_dir if has_skills else None, description=desc)
 
 
+_EP_PLUGINS_CACHE: list[Any] | None = None
+_FILE_PLUGIN_CACHE: dict[str, tuple[int, int, Plugin | None]] = {}
+
+
+def _load_from_file_cached(entry: Path) -> Plugin | None:
+    key = str(entry.resolve())
+    try:
+        st = entry.stat()
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return _load_from_file(entry)
+    hit = _FILE_PLUGIN_CACHE.get(key)
+    if hit is not None and hit[0] == sig[0] and hit[1] == sig[1]:
+        return hit[2]
+    p = _load_from_file(entry)
+    _FILE_PLUGIN_CACHE[key] = (sig[0], sig[1], p)
+    return p
+
+
 def discover_plugins(
     *, extra: list[Plugin] | None = None, plugin_dirs: list[Path] | None = None
 ) -> list[Plugin]:
     """All discovered plugins. `extra` (used by tests) is appended verbatim."""
+    global _EP_PLUGINS_CACHE
     found: list[Plugin] = []
 
-    # 1. entry points
-    try:
-        from importlib.metadata import entry_points
-        eps = entry_points()
-        group = (eps.select(group="codelet.plugins")
-                 if hasattr(eps, "select") else eps.get("codelet.plugins", []))
-        for ep in group:
-            try:
-                p = _instantiate(ep.load())
-                if p is not None:
-                    found.append(p)
-            except Exception as exc:
-                _warn(f"entry point {ep!r} failed: {exc}")
-    except Exception:
-        pass
+    # 1. entry points (cached process-wide; installed dist-info does not change mid-process)
+    if _EP_PLUGINS_CACHE is None:
+        loaded_eps: list[Any] = []
+        try:
+            from importlib.metadata import entry_points
+            eps = entry_points()
+            group = (eps.select(group="codelet.plugins")
+                     if hasattr(eps, "select") else eps.get("codelet.plugins", []))
+            for ep in group:
+                try:
+                    loaded_eps.append(ep.load())
+                except Exception as exc:
+                    _warn(f"entry point {ep!r} failed: {exc}")
+        except Exception:
+            pass
+        _EP_PLUGINS_CACHE = loaded_eps
+    for target in _EP_PLUGINS_CACHE:
+        try:
+            p = _instantiate(target)
+            if p is not None:
+                found.append(p)
+        except Exception as exc:
+            _warn(f"entry point {target!r} failed: {exc}")
 
     # 2. local files & directory bundle plugins (`*.py` and `<name>/`)
     dirs = plugin_dirs if plugin_dirs is not None else [
@@ -572,7 +600,7 @@ def discover_plugins(
             if entry.name.startswith("_") or entry.name.startswith("."):
                 continue
             if entry.is_file() and entry.suffix == ".py":
-                p = _load_from_file(entry)
+                p = _load_from_file_cached(entry)
                 if p is not None:
                     found.append(p)
             elif entry.is_dir():
