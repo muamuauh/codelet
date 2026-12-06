@@ -152,8 +152,22 @@ _LLM_PROMPT = (
 
 
 def llm_classify(client: Any, model: str, text: str, telemetry: Any = None) -> str | None:
-    response = client.chat(messages=[{"role": "user", "content": _LLM_PROMPT.format(text=text)}],
-                           system="", tools=[], model=model, max_tokens=20)
+    import inspect
+    kwargs: dict[str, Any] = {
+        "messages": [{"role": "user", "content": _LLM_PROMPT.format(text=(text or "")[:1500])}],
+        "system": "",
+        "tools": [],
+        "model": model,
+        "max_tokens": 32,
+    }
+    try:
+        sig = inspect.signature(client.chat)
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if "reasoning_effort" in sig.parameters or has_varkw:
+            kwargs["reasoning_effort"] = "off"
+    except (TypeError, ValueError):
+        pass
+    response = client.chat(**kwargs)
     if telemetry is not None and getattr(response, "usage", None):
         telemetry.record_aux(model, response.usage, "router")
     words = re.findall(r"[a-z]+", " ".join(response.text_blocks).lower())

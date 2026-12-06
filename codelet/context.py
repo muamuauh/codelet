@@ -470,6 +470,9 @@ class ConversationContext:
                 ts_head = self.message_timestamps[:1] if self.message_timestamps else [0.0]
                 ts_tail = self.message_timestamps[tail_start:] if len(self.message_timestamps) >= tail_start else [0.0] * len(tail)
                 self.message_timestamps = ts_head + [time.time()] + ts_tail
+                c_head = self.message_costs[:1] if self.message_costs else [0.0]
+                c_tail = self.message_costs[tail_start:] if len(self.message_costs) >= tail_start else [0.0] * len(tail)
+                self.message_costs = c_head + [0.0] + c_tail
                 self._sync_msg_ts_len()
                 self.compactions += 1
                 self._anchor = None
@@ -524,10 +527,12 @@ class ConversationContext:
         if cache_hot:
             hot_clear_at = int(self.config.context_window * min(max(hot_ratio, 0.30), ratio))
             # Respect an explicit `compact_clear_max_tokens` cap when the provider
-            # has not reported active cache reads/writes (prevents silent deferral
-            # from overriding a 1M-window token cap on uncached calls).
+            # has not reported active cache reads/writes; even with explicit cache,
+            # cap 1M-window hot deferral at 180K to avoid crossing the 200K 2x surcharge tier.
             if not self._has_explicit_cache and max_cap > 0:
                 hot_clear_at = min(hot_clear_at, max_cap)
+            elif self._has_explicit_cache and self.config.context_window > 250_000:
+                hot_clear_at = min(hot_clear_at, 180_000)
             effective_clear_at = max(clear_at, hot_clear_at)
         else:
             effective_clear_at = clear_at
@@ -821,6 +826,15 @@ async def _summarize(client: "LLMClient", middle: list[dict[str, Any]], config: 
     import inspect
 
     events = "\n\n".join(_render_message(m) for m in middle)
+    _max_summary_input = 180_000
+    if len(events) > _max_summary_input:
+        head_n = _max_summary_input // 3
+        tail_n = _max_summary_input - head_n
+        events = (
+            events[:head_n]
+            + f"\n\n[... {len(events) - _max_summary_input} chars omitted for summary window ...]\n\n"
+            + events[-tail_n:]
+        )
     focus_note = f"<user_focus>\nPay extra attention to preserving: {focus.strip()}\n</user_focus>\n\n" if focus and focus.strip() else ""
     prompt = focus_note + (f"{_MERGE}<previous_summary>\n{previous}\n</previous_summary>\n\n" if previous else "") \
         + f"<events>\n{events}\n</events>"
@@ -844,7 +858,15 @@ async def _summarize(client: "LLMClient", middle: list[dict[str, Any]], config: 
             chat_kwargs["reasoning_effort"] = "off"
     except (TypeError, ValueError):
         pass
-    response = await asyncio.to_thread(client.chat, **chat_kwargs)
+    try:
+        response = await asyncio.to_thread(client.chat, **chat_kwargs)
+    except Exception:
+        if summary_model != config.model:
+            summary_model = config.model
+            chat_kwargs["model"] = summary_model
+            response = await asyncio.to_thread(client.chat, **chat_kwargs)
+        else:
+            raise
     if on_usage is not None and getattr(response, "usage", None):
         try:
             on_usage(summary_model, response.usage)  # billed: keep spend accounting honest
@@ -854,8 +876,8 @@ async def _summarize(client: "LLMClient", middle: list[dict[str, Any]], config: 
     return text or "(empty summary returned)"
 
 
-def load_project_instructions(project_dir: str | Path | None = None) -> str:
-    """Load CLAUDE.md from the project root (if present)."""
+def load_project_instructions(project_dir: str | Path | None = None, *, max_chars: int = 20_000) -> str:
+    """Load CLAUDE.md from the project root (if present), capped to prevent prompt bloat."""
     if project_dir is None:
         project_dir = _ws.current()
     else:
@@ -863,5 +885,12 @@ def load_project_instructions(project_dir: str | Path | None = None) -> str:
 
     claude_md = project_dir / "CLAUDE.md"
     if claude_md.exists() and claude_md.is_file():
-        return claude_md.read_text(errors="replace").strip()
+        text = claude_md.read_text(errors="replace").strip()
+        if max_chars > 0 and len(text) > max_chars:
+            omitted = len(text) - max_chars
+            return (
+                text[:max_chars].rstrip()
+                + f"\n\n[... {omitted} chars of CLAUDE.md omitted; use read_file on `{claude_md}` for full instructions ...]"
+            )
+        return text
     return ""

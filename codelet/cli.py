@@ -521,8 +521,7 @@ def _handle_slash(
     if cmd == "/mode":
         parts2 = line.split()
         if len(parts2) > 1 and parts2[1] in ("normal", "ask", "auto", "plan"):
-            agent.config.permission_mode = PermissionMode(parts2[1])
-            agent.rebuild_system_prompt()
+            agent.set_permission_mode(PermissionMode(parts2[1]))
             console.print(f"Mode -> [yellow]{parts2[1]}[/yellow]")
         else:
             console.print(f"Current mode: [yellow]{agent.config.permission_mode.value}[/yellow]")
@@ -600,8 +599,7 @@ def _handle_slash(
         return True, None
 
     if cmd == "/plan":
-        agent.config.permission_mode = PermissionMode.PLAN
-        agent.rebuild_system_prompt()
+        agent.set_permission_mode(PermissionMode.PLAN)
         console.print("Mode -> [yellow]plan[/yellow]")
         if rest.strip():
             return True, rest.strip()

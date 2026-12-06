@@ -118,13 +118,16 @@ def test_openai_compat_prompt_cache_key_and_claude_cache_control_fallback():
         prompt_cache_key="sess-42",
     )
     assert res.text_blocks == ["hi"]
-    # First attempt sent both prompt_cache_key and cache_control; fallback stripped them and remembered.
+    # First attempt sent both prompt_cache_key and cache_control; fallback strips
+    # ONLY prompt_cache_key first so Claude's cache_control stays alive!
     assert calls[0]["prompt_cache_key"] == "sess-42"
     assert isinstance(calls[0]["messages"][0]["content"], list)
     assert calls[0]["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral"}
     assert "prompt_cache_key" not in calls[1]
+    assert isinstance(calls[1]["messages"][0]["content"], list)
+    assert calls[1]["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral"}
     assert client._prompt_cache_key_unsupported is True
-    assert client._cache_control_unsupported is True
+    assert client._cache_control_unsupported is False
 
     # Second call skips unsupported hints immediately (only 1 API call).
     calls.clear()

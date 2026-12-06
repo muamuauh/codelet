@@ -320,10 +320,15 @@ class Telemetry:
             return
         for model, table in overrides.items():
             if isinstance(table, dict) and "input" in table and "output" in table:
-                self.pricing[model] = {
+                entry: dict[str, float] = {
                     "input": float(table["input"]),
                     "output": float(table["output"]),
                 }
+                if table.get("cache_read") is not None:
+                    entry["cache_read"] = float(table["cache_read"])
+                if table.get("cache_write") is not None:
+                    entry["cache_write"] = float(table["cache_write"])
+                self.pricing[model] = entry
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize full per-call telemetry + legacy summary fields for session snapshots."""

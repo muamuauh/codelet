@@ -64,17 +64,22 @@ class AnthropicClient(LLMClient):
 
         # Streaming: forward text & thinking deltas as they arrive, then assemble
         # the same LLMResponse from the final message.
+        emitted_any = False
+
         def _run_stream(req_kwargs: dict[str, Any]) -> LLMResponse:
+            nonlocal emitted_any
             ttft_ms: float | None = None
             with self._client.messages.stream(**req_kwargs) as stream:
                 for event in stream:
                     if getattr(event, "type", "") == "content_block_delta":
                         dtype = getattr(event.delta, "type", "")
                         if dtype == "text_delta":
+                            emitted_any = True
                             if ttft_ms is None:
                                 ttft_ms = round((time.perf_counter() - started) * 1000.0, 1)
                             on_text(event.delta.text)
                         elif dtype == "thinking_delta" and on_reasoning is not None:
+                            emitted_any = True
                             if ttft_ms is None:
                                 ttft_ms = round((time.perf_counter() - started) * 1000.0, 1)
                             thinking = getattr(event.delta, "thinking", "")
@@ -86,7 +91,10 @@ class AnthropicClient(LLMClient):
                     out_res.usage["ttft_ms"] = ttft_ms
                 return out_res
 
-        return self._stream_with_fallback(_run_stream, cached_kwargs, kwargs, max_tokens=max_tokens)
+        return self._stream_with_fallback(
+            _run_stream, cached_kwargs, kwargs, max_tokens=max_tokens,
+            was_emitted=lambda: emitted_any,
+        )
 
     @staticmethod
     def _sanitize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -121,22 +129,40 @@ class AnthropicClient(LLMClient):
             out["tools"] = tools_copy
 
         msgs = out.get("messages")
-        if isinstance(msgs, list) and msgs and isinstance(msgs[-1], dict):
+        if isinstance(msgs, list) and msgs:
             msgs_copy = list(msgs)
-            last = dict(msgs_copy[-1])
-            content = last.get("content")
-            if isinstance(content, str) and content:
-                last["content"] = [{"type": "text", "text": content, "cache_control": ephemeral}]
-                msgs_copy[-1] = last
-                out["messages"] = msgs_copy
-            elif isinstance(content, list) and content and isinstance(content[-1], dict):
-                blocks = list(content)
-                blocks[-1] = {**blocks[-1], "cache_control": ephemeral}
-                last["content"] = blocks
-                msgs_copy[-1] = last
-                out["messages"] = msgs_copy
+
+            def _mark_msg(idx: int) -> None:
+                if not isinstance(msgs_copy[idx], dict):
+                    return
+                m = dict(msgs_copy[idx])
+                content = m.get("content")
+                if isinstance(content, str) and content:
+                    m["content"] = [{"type": "text", "text": content, "cache_control": ephemeral}]
+                    msgs_copy[idx] = m
+                elif isinstance(content, list) and content and isinstance(content[-1], dict):
+                    blocks = list(content)
+                    blocks[-1] = {**blocks[-1], "cache_control": ephemeral}
+                    m["content"] = blocks
+                    msgs_copy[idx] = m
+
+            # Use up to 4 Anthropic breakpoints: system + tools[-1] + stable history boundary + tail.
+            if len(msgs_copy) >= 2:
+                _mark_msg(-2)
+            _mark_msg(-1)
+            out["messages"] = msgs_copy
 
         return out
+
+    @staticmethod
+    def _is_bad_request(exc: Exception) -> bool:
+        if isinstance(exc, getattr(anthropic, "BadRequestError", ())):
+            return True
+        status = getattr(exc, "status_code", None)
+        if status in (400, 422):
+            return True
+        msg = str(exc).lower()
+        return any(tok in msg for tok in ("400", "invalid_request", "cache_control", "thinking"))
 
     def _create_with_fallback(
         self,
@@ -147,12 +173,14 @@ class AnthropicClient(LLMClient):
     ) -> Any:
         try:
             return self._client.messages.create(**cached_kwargs)
-        except Exception:
+        except Exception as exc:
+            if not self._is_bad_request(exc):
+                raise
             if cached_kwargs is not plain_kwargs:
                 try:
                     return self._client.messages.create(**plain_kwargs)
-                except Exception:
-                    if "thinking" not in plain_kwargs:
+                except Exception as exc2:
+                    if not self._is_bad_request(exc2) or "thinking" not in plain_kwargs:
                         raise
             elif "thinking" not in plain_kwargs:
                 raise
@@ -160,22 +188,26 @@ class AnthropicClient(LLMClient):
             fb["max_tokens"] = max_tokens
             return self._client.messages.create(**fb)
 
-    @staticmethod
+    @classmethod
     def _stream_with_fallback(
+        cls,
         run_stream: "Callable[[dict[str, Any]], LLMResponse]",
         cached_kwargs: dict[str, Any],
         plain_kwargs: dict[str, Any],
         *,
         max_tokens: int,
+        was_emitted: "Callable[[], bool] | None" = None,
     ) -> LLMResponse:
         try:
             return run_stream(cached_kwargs)
-        except Exception:
+        except Exception as exc:
+            if (was_emitted and was_emitted()) or not cls._is_bad_request(exc):
+                raise
             if cached_kwargs is not plain_kwargs:
                 try:
                     return run_stream(plain_kwargs)
-                except Exception:
-                    if "thinking" not in plain_kwargs:
+                except Exception as exc2:
+                    if (was_emitted and was_emitted()) or not cls._is_bad_request(exc2) or "thinking" not in plain_kwargs:
                         raise
             elif "thinking" not in plain_kwargs:
                 raise
@@ -196,8 +228,16 @@ class AnthropicClient(LLMClient):
                 raw.append({"type": "text", "text": block.text})
             elif block.type == "thinking":
                 t = getattr(block, "thinking", "")
+                sig = getattr(block, "signature", None)
                 if t:
                     reasoning_blocks.append(t)
+                blk: dict[str, Any] = {"type": "thinking", "thinking": t}
+                if sig is not None:
+                    blk["signature"] = sig
+                raw.append(blk)
+            elif block.type == "redacted_thinking":
+                data = getattr(block, "data", "")
+                raw.append({"type": "redacted_thinking", "data": data})
             elif block.type == "tool_use":
                 tool_calls.append(ToolCall(id=block.id, name=block.name, input=dict(block.input)))
                 raw.append({

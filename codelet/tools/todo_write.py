@@ -73,7 +73,8 @@ class TodoStore:
             return "(no todos)"
         lines = ["Todo list (from todo_write):"]
         for i, t in enumerate(self.todos, 1):
-            lines.append(f"{i}. [{t.status}] {t.content}")
+            label = f"{t.content} ({t.active_form})" if t.status == "in_progress" and t.active_form else t.content
+            lines.append(f"{i}. [{t.status}] {label}")
         return "\n".join(lines)
 
     def render(self) -> str:
@@ -178,4 +179,4 @@ class TodoWriteTool(Tool):
             )
 
         self.store.replace(items)
-        return ToolResult(output=self.store.render())
+        return ToolResult(output=self.store.render_plain())

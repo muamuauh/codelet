@@ -53,7 +53,6 @@
   "context_window": 200000,
   "compact_threshold_ratio": 0.75,
   "compact_keep_recent": 4,
-  "compact_model": "claude-haiku-4-5",
   "max_skills_in_index": 30,
   "hooks": {
     "PreToolUse": [],

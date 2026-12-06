@@ -94,6 +94,16 @@ class OpenAICompatClient(LLMClient):
         # failed 400 round-trip more than once per endpoint.
         self._prompt_cache_key_unsupported = False
         self._cache_control_unsupported = False
+        self._unsupported_efforts: set[tuple[str, str]] = set()
+        self._stream_options_unsupported = False
+
+    @staticmethod
+    def _is_bad_request(exc: Exception) -> bool:
+        status = getattr(exc, "status_code", None)
+        if status in (400, 422):
+            return True
+        msg = str(exc).lower()
+        return any(tok in msg for tok in ("400", "422", "unknown parameter", "invalid_request", "unsupported", "unrecognized"))
 
     def chat(
         self,
@@ -131,17 +141,33 @@ class OpenAICompatClient(LLMClient):
             kwargs["tools"] = self._to_openai_tools(tools)
 
         eff = (reasoning_effort or "").strip().lower()
+        mapped_eff: str | None = None
         if eff == "off":
-            kwargs["reasoning_effort"] = "none"
+            mapped_eff = "none"
         elif eff in ("none", "minimal", "low", "medium", "high", "xhigh"):
-            kwargs["reasoning_effort"] = eff
+            mapped_eff = eff
+        if mapped_eff and (model, mapped_eff) in self._unsupported_efforts:
+            if mapped_eff == "none" and (model, "low") not in self._unsupported_efforts:
+                mapped_eff = "low"
+            else:
+                mapped_eff = None
+        if mapped_eff:
+            kwargs["reasoning_effort"] = mapped_eff
 
         if prompt_cache_key and not self._prompt_cache_key_unsupported:
             kwargs["prompt_cache_key"] = prompt_cache_key
 
-        def _strip_optional(kw: dict[str, Any], *, drop_effort: bool = False) -> dict[str, Any]:
-            cleaned = {k: v for k, v in kw.items() if k != "prompt_cache_key"}
-            if use_cc:
+        def _strip_optional(
+            kw: dict[str, Any],
+            *,
+            drop_cache_key: bool = True,
+            drop_cache_control: bool = True,
+            drop_effort: bool = False,
+        ) -> dict[str, Any]:
+            cleaned = dict(kw)
+            if drop_cache_key:
+                cleaned.pop("prompt_cache_key", None)
+            if drop_cache_control and use_cc:
                 cleaned["messages"] = raw_oa_messages
             if drop_effort:
                 cleaned.pop("reasoning_effort", None)
@@ -162,68 +188,89 @@ class OpenAICompatClient(LLMClient):
                     on_reasoning(delta)
 
             r_cb = _tracked_reasoning if on_reasoning is not None else None
+            use_stream_opts = not self._stream_options_unsupported
             try:
-                return self._chat_streaming(kwargs, _tracked_text, on_reasoning=r_cb)
-            except Exception:
-                # If partial text/reasoning already streamed to the UI, do NOT
-                # silently re-run the entire request from scratch (which would
-                # freeze mid-sentence and duplicate output).
-                if emitted_any:
+                return self._chat_streaming(kwargs, _tracked_text, on_reasoning=r_cb, include_usage=use_stream_opts)
+            except Exception as first_exc:
+                # If partial text/reasoning already streamed to the UI, or this is
+                # a transient network/5xx/429 error rather than a 400 param error,
+                # do NOT silently strip cache hints or duplicate output.
+                if emitted_any or not self._is_bad_request(first_exc):
                     raise
-                # Retry streaming without cache hints if the relay rejected them.
-                if "prompt_cache_key" in kwargs or use_cc:
-                    no_cache_kw = _strip_optional(kwargs, drop_effort=False)
+                cur_kw = dict(kwargs)
+                # 1) Independently strip prompt_cache_key first (never poison Claude cache_control).
+                if "prompt_cache_key" in cur_kw:
+                    cur_kw = _strip_optional(cur_kw, drop_cache_key=True, drop_cache_control=False, drop_effort=False)
                     try:
-                        res = self._chat_streaming(no_cache_kw, _tracked_text, on_reasoning=r_cb)
-                        if "prompt_cache_key" in kwargs:
-                            self._prompt_cache_key_unsupported = True
-                        if use_cc:
-                            self._cache_control_unsupported = True
+                        res = self._chat_streaming(cur_kw, _tracked_text, on_reasoning=r_cb, include_usage=use_stream_opts)
+                        self._prompt_cache_key_unsupported = True
                         return res
-                    except Exception:
-                        if emitted_any:
+                    except Exception as exc2:
+                        if emitted_any or not self._is_bad_request(exc2):
                             raise
-                # Retry streaming without `reasoning_effort` (and cache hints) if rejected.
-                if "reasoning_effort" in kwargs:
-                    fallback_kw = _strip_optional(kwargs, drop_effort=True)
+                # 2) Independently strip cache_control if still rejected.
+                if use_cc:
+                    cur_kw = _strip_optional(cur_kw, drop_cache_key=True, drop_cache_control=True, drop_effort=False)
                     try:
-                        return self._chat_streaming(fallback_kw, _tracked_text, on_reasoning=r_cb)
-                    except Exception:
-                        if emitted_any:
+                        res = self._chat_streaming(cur_kw, _tracked_text, on_reasoning=r_cb, include_usage=use_stream_opts)
+                        self._cache_control_unsupported = True
+                        return res
+                    except Exception as exc3:
+                        if emitted_any or not self._is_bad_request(exc3):
                             raise
-                # Some OpenAI-compatible relays reject `stream_options` — retry
-                # streaming without it before dropping to non-streaming.
-                try:
-                    return self._chat_streaming(
-                        _strip_optional(kwargs, drop_effort=False),
-                        _tracked_text,
-                        on_reasoning=r_cb,
-                        include_usage=False,
-                    )
-                except Exception:
-                    if emitted_any:
-                        raise
+                # 3) Retry streaming without `reasoning_effort` if rejected.
+                if "reasoning_effort" in cur_kw:
+                    rejected_eff = str(cur_kw["reasoning_effort"])
+                    cur_kw = _strip_optional(cur_kw, drop_cache_key=True, drop_cache_control=True, drop_effort=True)
+                    try:
+                        res = self._chat_streaming(cur_kw, _tracked_text, on_reasoning=r_cb, include_usage=use_stream_opts)
+                        self._unsupported_efforts.add((model, rejected_eff))
+                        return res
+                    except Exception as exc4:
+                        if emitted_any or not self._is_bad_request(exc4):
+                            raise
+                # 4) Retry streaming without `stream_options` before dropping to non-streaming.
+                if use_stream_opts:
+                    try:
+                        res = self._chat_streaming(cur_kw, _tracked_text, on_reasoning=r_cb, include_usage=False)
+                        self._stream_options_unsupported = True
+                        return res
+                    except Exception as exc5:
+                        if emitted_any or not self._is_bad_request(exc5):
+                            raise
                 # Final fallback: non-streaming call when upstream truly forbids streaming.
                 pass
 
         started = time.perf_counter()
         try:
             response = self._client.chat.completions.create(**kwargs)
-        except Exception:
-            if "prompt_cache_key" in kwargs or use_cc:
+        except Exception as first_exc:
+            if not self._is_bad_request(first_exc):
+                raise
+            cur_kw = dict(kwargs)
+            response = None
+            if "prompt_cache_key" in cur_kw:
+                cur_kw = _strip_optional(cur_kw, drop_cache_key=True, drop_cache_control=False, drop_effort=False)
                 try:
-                    response = self._client.chat.completions.create(**_strip_optional(kwargs, drop_effort=False))
-                    if "prompt_cache_key" in kwargs:
-                        self._prompt_cache_key_unsupported = True
-                    if use_cc:
-                        self._cache_control_unsupported = True
-                except Exception:
-                    if "reasoning_effort" not in kwargs:
+                    response = self._client.chat.completions.create(**cur_kw)
+                    self._prompt_cache_key_unsupported = True
+                except Exception as exc2:
+                    if not self._is_bad_request(exc2):
                         raise
-                    response = self._client.chat.completions.create(**_strip_optional(kwargs, drop_effort=True))
-            elif "reasoning_effort" in kwargs:
-                response = self._client.chat.completions.create(**_strip_optional(kwargs, drop_effort=True))
-            else:
+            if response is None and use_cc:
+                cur_kw = _strip_optional(cur_kw, drop_cache_key=True, drop_cache_control=True, drop_effort=False)
+                try:
+                    response = self._client.chat.completions.create(**cur_kw)
+                    self._cache_control_unsupported = True
+                except Exception as exc3:
+                    if not self._is_bad_request(exc3):
+                        raise
+            if response is None and "reasoning_effort" in cur_kw:
+                rejected_eff = str(cur_kw["reasoning_effort"])
+                cur_kw = _strip_optional(cur_kw, drop_cache_key=True, drop_cache_control=True, drop_effort=True)
+                response = self._client.chat.completions.create(**cur_kw)
+                self._unsupported_efforts.add((model, rejected_eff))
+            if response is None:
                 raise
         latency_ms = round((time.perf_counter() - started) * 1000.0, 1)
         out = self._to_internal_response(response)
@@ -256,10 +303,10 @@ class OpenAICompatClient(LLMClient):
 
         started = time.perf_counter()
         ttft_ms: float | None = None
-        text_acc = ""
-        reasoning_acc = ""
-        # index -> {"id", "name", "args"}
-        tool_acc: dict[int, dict[str, str]] = {}
+        text_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        # index -> {"id", "name", "args_parts"}
+        tool_acc: dict[int, dict[str, Any]] = {}
         usage: dict[str, Any] = {}
         finish = ""
 
@@ -277,20 +324,20 @@ class OpenAICompatClient(LLMClient):
                 if isinstance(reasoning, str) and reasoning:
                     if ttft_ms is None:
                         ttft_ms = round((time.perf_counter() - started) * 1000.0, 1)
-                    reasoning_acc += reasoning
+                    reasoning_parts.append(reasoning)
                     if on_reasoning is not None:
                         on_reasoning(reasoning)
                 content = getattr(delta, "content", None)
                 if content:
                     if ttft_ms is None:
                         ttft_ms = round((time.perf_counter() - started) * 1000.0, 1)
-                    text_acc += content
+                    text_parts.append(content)
                     on_text(content)
                 for tc in (getattr(delta, "tool_calls", None) or []):
                     if ttft_ms is None:
                         ttft_ms = round((time.perf_counter() - started) * 1000.0, 1)
                     idx = getattr(tc, "index", 0) or 0
-                    slot = tool_acc.setdefault(idx, {"id": "", "name": "", "args": ""})
+                    slot = tool_acc.setdefault(idx, {"id": "", "name": "", "args_parts": []})
                     if getattr(tc, "id", None):
                         slot["id"] = tc.id
                     fn = getattr(tc, "function", None)
@@ -298,14 +345,24 @@ class OpenAICompatClient(LLMClient):
                         if getattr(fn, "name", None):
                             slot["name"] = fn.name
                         if getattr(fn, "arguments", None):
-                            slot["args"] += fn.arguments
+                            slot["args_parts"].append(fn.arguments)
             if getattr(choice, "finish_reason", None):
                 finish = choice.finish_reason
 
         usage["latency_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
         if ttft_ms is not None:
             usage["ttft_ms"] = ttft_ms
-        return self._assemble_streamed(text_acc, tool_acc, usage, finish, reasoning=reasoning_acc)
+        joined_tools = {
+            idx: {"id": s["id"], "name": s["name"], "args": "".join(s["args_parts"])}
+            for idx, s in tool_acc.items()
+        }
+        return self._assemble_streamed(
+            "".join(text_parts),
+            joined_tools,
+            usage,
+            finish,
+            reasoning="".join(reasoning_parts),
+        )
 
     @staticmethod
     def _extract_usage(usage_obj: Any) -> dict[str, Any]:
@@ -467,9 +524,17 @@ class OpenAICompatClient(LLMClient):
 
         if out[0].get("role") == "system":
             _mark(0)
-        # Mark a trailing breakpoint on the penultimate message when present.
-        if len(out) >= 3:
-            _mark(len(out) - 2)
+        # Walk backwards to find the nearest non-empty user/assistant message
+        # (never skip onto a content=None tool_calls assistant or mutate role="tool" to list).
+        for idx in range(len(out) - 1, 0, -1):
+            role = out[idx].get("role")
+            content = out[idx].get("content")
+            if role in ("user", "assistant") and (
+                (isinstance(content, str) and content)
+                or (isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "text" for b in content))
+            ):
+                _mark(idx)
+                break
         return out
 
     @classmethod
@@ -568,6 +633,15 @@ class OpenAICompatClient(LLMClient):
                             "tool_call_id": tr.get("tool_use_id", ""),
                             "content": str(body if body is not None else ""),
                         })
+                    # Preserve trailing text blocks (e.g. `<mode_change>`, `<todo_reminder>`,
+                    # `<turn_note>`) attached alongside tool_results.
+                    trailing_text = "\n\n".join(
+                        str(b.get("text", "")).strip()
+                        for b in content
+                        if isinstance(b, dict) and b.get("type") == "text" and str(b.get("text", "")).strip()
+                    )
+                    if trailing_text:
+                        out.append({"role": "user", "content": trailing_text})
                 elif any(isinstance(b, dict) and b.get("type") == "image" for b in content):
                     # Multimodal user turn: text + image parts (OpenAI vision shape).
                     parts: list[dict[str, Any]] = []

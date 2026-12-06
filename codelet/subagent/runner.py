@@ -97,14 +97,17 @@ def _build_subagent_prompt(
     registry: ToolRegistry,
     skill_index: SkillIndex | None,
     max_depth: int = MAX_SUBAGENT_DEPTH,
+    disabled_skills: "set[str] | None" = None,
 ) -> str:
+    from ..system_prompt import _compact_tool_summary
     tool_list = "\n".join(
-        f"- **{t.name}**: {t.description}" for t in registry.all_tools()
+        f"- **{t.name}**: {_compact_tool_summary(t.description)}"
+        for t in sorted(registry.all_tools(), key=lambda t: t.name)
     ) or "(no tools)"
 
     skill_section = ""
     if skill_index is not None:
-        summary = skill_index.index_summary()
+        summary = skill_index.index_summary(exclude=disabled_skills)
         if summary:
             skill_section = (
                 "## Skills available (fetch on demand via the `skill` tool)\n\n"
@@ -216,24 +219,30 @@ class SubAgentSession:
             hook_runner=self._hook_runner,
             telemetry=self._telemetry,
             _is_subagent=True,
+            _depth=self._parent_depth + 1,
         )
-        # Inherit the parent's plugin middleware/commands so a sandbox/audit
-        # plugin also wraps the subagent's tool calls (tools already come via
-        # the copied registry).
+        # Inherit the parent's plugin middleware/commands and disabled tools/skills.
+        disabled_skills: set[str] | None = None
         if self._parent_loop is not None:
             child.inherit_plugins_from(self._parent_loop)
+            child._disabled_tools = set(getattr(self._parent_loop, "_disabled_tools", set()))
+            child._disabled_skills = set(getattr(self._parent_loop, "_disabled_skills", set()))
+            disabled_skills = child._disabled_skills
+            parent_key = getattr(self._parent_loop, "_cache_key", None)
+            if parent_key:
+                child.set_cache_key(f"{parent_key}:sub:{spec.agent_type}")
             parent_trace = getattr(self._parent_loop, "trajectory", None)
             if parent_trace is not None:
                 child.trajectory = parent_trace.child(
                     f"sub{self._parent_depth + 1}:{spec.agent_type}")
 
-        child.context = ConversationContext(config=child_config)
         child.context.depth = self._parent_depth + 1
         child.context.set_system_prompt(_build_subagent_prompt(
             agent_type=spec.agent_type,
             registry=child.registry,
             skill_index=self._skill_index,
             max_depth=self.max_depth,
+            disabled_skills=disabled_skills,
         ))
 
         summary_text = await child.run_async(spec.prompt)

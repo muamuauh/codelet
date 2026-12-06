@@ -131,6 +131,18 @@ def format_mode_notice(permission_mode: str) -> str:
     )
 
 
+def _compact_tool_summary(desc: str, limit: int = 72) -> str:
+    """Keep a terse one-line summary in system prompt (full schemas live in API `tools`)."""
+    text = " ".join((desc or "").split())
+    if not text:
+        return ""
+    for sep in (". ", "。", "\n"):
+        idx = text.find(sep)
+        if 0 < idx <= limit:
+            return text[: idx + (0 if sep == "\n" else 1)].strip()
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
 def build_system_prompt(
     registry: ToolRegistry,
     permission_mode: str = "ask",
@@ -141,7 +153,7 @@ def build_system_prompt(
     disabled_skills: "set[str] | None" = None,
 ) -> str:
     tool_list = "\n".join(
-        f"- **{t.name}**: {t.description}"
+        f"- **{t.name}**: {_compact_tool_summary(t.description)}"
         for t in sorted(registry.all_tools(), key=lambda t: t.name)
     )
 
