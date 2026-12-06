@@ -16,12 +16,12 @@
     }
     @media (prefers-color-scheme: light) {
       :root {
-        --bg: #f8fafc;
-        --card: #ffffff;
-        --border: #e2e8f0;
-        --fg: #0f172a;
-        --muted: #64748b;
-        --accent: #059669;
+        --bg: #ffffff;
+        --card: #f7f7f9;
+        --border: #e4e5ea;
+        --fg: #18181b;
+        --muted: #52525b;
+        --accent: #0b7d61;
         --danger: #dc2626;
       }
     }
@@ -82,22 +82,40 @@
       padding: 14px;
       margin-top: 8px;
       user-select: text;
+      -webkit-app-region: no-drag;
+    }
+    .err-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 8px;
     }
     .err-title {
       color: var(--danger);
       font-weight: 600;
       font-size: 13px;
-      margin-bottom: 8px;
     }
+    .err-copy {
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--muted);
+      border-radius: 6px;
+      padding: 2px 8px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .err-copy:hover { color: var(--fg); border-color: var(--accent); }
     .err-log {
-      font-family: Consolas, "Cascadia Code", monospace;
-      font-size: 11.5px;
-      line-height: 1.45;
+      font-family: "Cascadia Code", Consolas, "Sarasa Mono SC", "PingFang SC", "Microsoft YaHei", monospace;
+      font-size: 12px;
+      line-height: 1.5;
       color: var(--muted);
       white-space: pre-wrap;
       word-break: break-word;
       max-height: 180px;
       overflow: auto;
+      user-select: text;
+      -webkit-app-region: no-drag;
     }
   </style>
 </head>
@@ -126,11 +144,22 @@
       <span id="status-text">正在启动本地 AI 工作台后端…</span>
     </div>
     <div class="err-box" id="err-box">
-      <div class="err-title">后端启动失败</div>
+      <div class="err-head">
+        <div class="err-title">后端启动失败</div>
+        <button class="err-copy" id="err-copy" type="button">复制日志</button>
+      </div>
       <pre class="err-log" id="err-log"></pre>
     </div>
   </div>
   <script>
+    document.getElementById("err-copy")?.addEventListener("click", function () {
+      var log = document.getElementById("err-log");
+      if (!log || !navigator.clipboard) return;
+      navigator.clipboard.writeText(log.textContent || "").then(() => {
+        this.textContent = "已复制";
+        setTimeout(() => { this.textContent = "复制日志"; }, 1400);
+      }).catch(() => {});
+    });
     window.__setSplashStatus = function (text) {
       var el = document.getElementById("status-text");
       if (el) el.textContent = text;

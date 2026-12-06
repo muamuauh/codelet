@@ -3,7 +3,7 @@
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const { app, BrowserWindow, dialog, ipcMain, screen, shell } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain, nativeTheme, screen, shell } = require("electron");
 const { BackendManager } = require("./backend");
 const { SecretVault } = require("./secrets");
 const { createAppTray } = require("./tray");
@@ -353,6 +353,9 @@ function createWindow() {
   const saved = loadState();
   const bounds = clampBounds(saved.bounds);
   const iconFile = process.platform === "win32" ? "icon.ico" : "icon.png";
+  const isDark = nativeTheme.shouldUseDarkColors;
+  const initBg = isDark ? "#131418" : "#f7f7f9";
+  const initSym = isDark ? "#b0b2be" : "#52525b";
 
   mainWindow = new BrowserWindow({
     ...bounds,
@@ -361,13 +364,13 @@ function createWindow() {
     show: false,
     title: "codelet",
     icon: resolveAsset(iconFile),
-    backgroundColor: "#131418",
+    backgroundColor: initBg,
     titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "hidden",
     ...(process.platform !== "darwin"
       ? {
           titleBarOverlay: {
-            color: "#131418",
-            symbolColor: "#b0b2be",
+            color: initBg,
+            symbolColor: initSym,
             height: 34,
           },
         }
@@ -498,9 +501,12 @@ async function bootBackendAndLoad() {
     });
     backendOrigin = info.origin;
     if (mainWindow && !mainWindow.isDestroyed()) {
-      // Clear HTTP disk cache on startup (preserves localStorage/cookies) so
-      // in-place desktop upgrades on the same localhost port never load stale UI.
-      await mainWindow.webContents.session.clearCache().catch(() => {});
+      // Clear HTTP disk cache only when app version changed to keep cold starts fast.
+      const curVer = app.getVersion();
+      if (saved.lastCachedVersion !== curVer) {
+        await mainWindow.webContents.session.clearCache().catch(() => {});
+        saveState({ lastCachedVersion: curVer });
+      }
       await mainWindow.loadURL(info.entryUrl);
     }
   } catch (err) {

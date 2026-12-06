@@ -13,10 +13,10 @@ function createAppTray({
   onQuit,
 }) {
   let img = nativeImage.createFromPath(iconPath);
-  if (!img.isEmpty() && process.platform === "win32") {
+  if (!img.isEmpty() && process.platform === "win32" && !String(iconPath).toLowerCase().endsWith(".ico")) {
     img = img.resize({ width: 16, height: 16, quality: "best" });
   }
-  const tray = new Tray(img);
+  const tray = new Tray(process.platform === "win32" && String(iconPath).toLowerCase().endsWith(".ico") ? iconPath : img);
   tray.setToolTip("codelet — Local AI Coding Workbench");
 
   const menu = Menu.buildFromTemplate([
@@ -54,7 +54,7 @@ function createAppTray({
 
   tray.setContextMenu(menu);
   tray.on("click", () => onToggleWindow());
-  tray.on("double-click", () => onToggleWindow());
+  // Avoid binding double-click to toggle (Windows fires click then double-click, causing flash-hide).
 
   return tray;
 }

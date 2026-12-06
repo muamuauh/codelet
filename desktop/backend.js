@@ -171,6 +171,7 @@ class BackendManager {
     });
 
     const deadline = Date.now() + 40000;
+    let pollMs = 40;
     while (Date.now() < deadline) {
       if (spawnError) {
         throw new Error(`Failed to launch backend (${exe}): ${spawnError.message}`);
@@ -199,7 +200,8 @@ class BackendManager {
       } catch (_) {
         // Still booting
       }
-      await new Promise((r) => setTimeout(r, 250));
+      await new Promise((r) => setTimeout(r, pollMs));
+      pollMs = Math.min(160, Math.round(pollMs * 1.5));
     }
 
     await this.stop();
