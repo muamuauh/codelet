@@ -198,6 +198,26 @@ function persistCloseBehavior(cb) {
   } catch (_) {}
 }
 
+const PALETTE_CHROME = {
+  warm:   { dark: { bg: "#141311", sym: "#aba498" }, light: { bg: "#f3efe9", sym: "#5f5a52" } },
+  indigo: { dark: { bg: "#0e0f12", sym: "#9aa0b0" }, light: { bg: "#f0f2f6", sym: "#535a6e" } },
+  nordic: { dark: { bg: "#151820", sym: "#a5b0c2" }, light: { bg: "#eaeef4", sym: "#535e70" } },
+  sage:   { dark: { bg: "#111312", sym: "#a1aba5" }, light: { bg: "#eff1ef", sym: "#525b56" } },
+};
+
+function resolveChromeColors(theme, palette, overrideBg, overrideSym) {
+  const palKey = Object.prototype.hasOwnProperty.call(PALETTE_CHROME, palette) ? palette : "warm";
+  const isDark = theme === "light" ? false : (theme === "dark" ? true : nativeTheme.shouldUseDarkColors);
+  const fallback = PALETTE_CHROME[palKey][isDark ? "dark" : "light"];
+  const hexRe = /^#[0-9a-f]{6}$/i;
+  return {
+    isDark,
+    palette: palKey,
+    bg: hexRe.test(String(overrideBg || "").trim()) ? String(overrideBg).trim() : fallback.bg,
+    sym: hexRe.test(String(overrideSym || "").trim()) ? String(overrideSym).trim() : fallback.sym,
+  };
+}
+
 function registerIpc() {
   ipcMain.handle("desktop:pick-workspace", async (_event, defaultPath) => {
     const startDir =
@@ -274,19 +294,23 @@ function registerIpc() {
     }
   });
 
-  ipcMain.on("desktop:set-theme", (_event, theme) => {
+  ipcMain.on("desktop:set-theme", (_event, payload) => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
-    const isDark = String(theme || "").toLowerCase() !== "light";
+    const isObj = payload && typeof payload === "object";
+    const themeStr = isObj ? String(payload.theme || "").toLowerCase() : String(payload || "").toLowerCase();
+    const palStr = isObj ? String(payload.palette || "warm").toLowerCase() : (loadState().palette || "warm");
+    const c = resolveChromeColors(themeStr, palStr, isObj ? payload.bgColor : "", isObj ? payload.symbolColor : "");
+    saveState({ theme: themeStr === "light" || themeStr === "dark" ? themeStr : "", palette: c.palette });
     try {
       if (process.platform !== "darwin" && typeof mainWindow.setTitleBarOverlay === "function") {
         mainWindow.setTitleBarOverlay({
-          color: isDark ? "#131418" : "#f7f7f9",
-          symbolColor: isDark ? "#b0b2be" : "#52525b",
+          color: c.bg,
+          symbolColor: c.sym,
           height: 34,
         });
       }
       if (typeof mainWindow.setBackgroundColor === "function") {
-        mainWindow.setBackgroundColor(isDark ? "#131418" : "#f7f7f9");
+        mainWindow.setBackgroundColor(c.bg);
       }
     } catch (_) {}
   });
@@ -353,9 +377,9 @@ function createWindow() {
   const saved = loadState();
   const bounds = clampBounds(saved.bounds);
   const iconFile = process.platform === "win32" ? "icon.ico" : "icon.png";
-  const isDark = nativeTheme.shouldUseDarkColors;
-  const initBg = isDark ? "#141311" : "#f3efe9";
-  const initSym = isDark ? "#aba498" : "#5f5a52";
+  const chrome = resolveChromeColors(saved.theme || "", saved.palette || "warm", "", "");
+  const initBg = chrome.bg;
+  const initSym = chrome.sym;
 
   mainWindow = new BrowserWindow({
     ...bounds,
@@ -471,7 +495,9 @@ function createWindow() {
     });
   });
 
-  mainWindow.loadFile(path.join(__dirname, "splash.html"));
+  mainWindow.loadFile(path.join(__dirname, "splash.html"), {
+    query: { theme: chrome.isDark ? "dark" : "light", palette: chrome.palette },
+  });
 }
 
 async function bootBackendAndLoad() {

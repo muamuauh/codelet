@@ -19,7 +19,18 @@ contextBridge.exposeInMainWorld("codeletDesktop", {
     ipcRenderer.send("desktop:set-branding", {
       app_name: String((branding && branding.app_name) || "codelet").slice(0, 40),
     }),
-  setTheme: (theme) => ipcRenderer.send("desktop:set-theme", String(theme || "dark")),
+  setTheme: (theme) => {
+    if (theme && typeof theme === "object") {
+      ipcRenderer.send("desktop:set-theme", {
+        theme: String(theme.theme || "dark"),
+        palette: String(theme.palette || "warm"),
+        bgColor: typeof theme.bgColor === "string" ? theme.bgColor : "",
+        symbolColor: typeof theme.symbolColor === "string" ? theme.symbolColor : "",
+      });
+    } else {
+      ipcRenderer.send("desktop:set-theme", String(theme || "dark"));
+    }
+  },
   reportWorkspace: (cwd) => ipcRenderer.send("desktop:workspace-changed", String(cwd || "")),
   quitApp: () => ipcRenderer.invoke("desktop:quit"),
   getVersion: () => ipcRenderer.invoke("desktop:version"),
