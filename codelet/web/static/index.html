@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>codelet</title>
-  <script>(function(){try{var t=localStorage.getItem("codelet_theme");if(t==="dark"||t==="light")document.documentElement.dataset.theme=t;var p=localStorage.getItem("codelet_palette");if(p==="warm"||p==="indigo"||p==="nordic"||p==="sage")document.documentElement.dataset.palette=p;}catch(_){}})();</script>
+  <script>(function(){try{var t=localStorage.getItem("codelet_theme");if(t==="dark"||t==="light")document.documentElement.dataset.theme=t;var p=localStorage.getItem("codelet_palette");if(p==="warm"||p==="indigo"||p==="nordic"||p==="sage")document.documentElement.dataset.palette=p;var fsMap={compact:"13.5px",standard:"14.5px",comfortable:"15.5px",large:"16.5px"};var fs=localStorage.getItem("codelet_font_size");if(fs&&fsMap[fs])document.documentElement.style.setProperty("--user-fs",fsMap[fs]);}catch(_){}})();</script>
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
@@ -40,6 +40,9 @@
             <span id="cnt-sessions" class="nav-cnt">0</span>
             <svg class="chev" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
           </summary>
+          <div class="side-filter">
+            <input id="session-filter" type="search" placeholder="筛选对话…" autocomplete="off" aria-label="Filter conversations" />
+          </div>
           <ul id="sessions" class="list"></ul>
         </details>
 
@@ -147,6 +150,12 @@
         </div>
       </header>
 
+      <div id="conn-banner" class="conn-banner hidden" role="status" aria-live="polite">
+        <span class="conn-b-dot"></span>
+        <span id="conn-banner-msg">与本地后端连接已断开，正在尝试重连…</span>
+        <button id="conn-retry-btn" class="btn ghost sm" type="button">立即重试</button>
+      </div>
+
       <div id="hist-mode-bar" class="hist-mode-bar hidden" role="toolbar" aria-label="History view controls"></div>
 
       <div id="scroller">
@@ -170,12 +179,13 @@
             </button>
           </div>
         </div>
-        <button id="scroll-bottom" class="scroll-bottom hidden" type="button" title="Scroll to bottom" aria-label="Scroll to bottom">
-          <svg class="ic" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg>
-        </button>
       </div>
 
       <div id="dock">
+        <button id="scroll-bottom" class="scroll-bottom hidden" type="button" title="回到底部" aria-label="Scroll to bottom">
+          <span class="sb-new-label">有新内容</span>
+          <svg class="ic" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg>
+        </button>
         <!-- Sticky live todo bar (appears when agent uses todo_write) -->
         <div id="todo-bar" class="todo-bar hidden" role="button" tabindex="0" title="Click to open Tasks panel">
           <span class="tb-dot"></span>
@@ -696,7 +706,7 @@
   </div>
 
   <!-- diff / command approval -->
-  <div id="modal" class="modal hidden">
+  <div id="modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-tool">
     <div class="modal-card">
       <h3>Approve <span id="modal-tool"></span>?</h3>
       <pre id="modal-diff" class="diff"></pre>
@@ -708,7 +718,7 @@
   </div>
 
   <!-- workspace picker -->
-  <div id="ws-modal" class="modal hidden">
+  <div id="ws-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Switch workspace">
     <div class="modal-card">
       <h3>Choose a workspace</h3>
       <div class="ws-input-row">
@@ -725,7 +735,7 @@
   </div>
 
   <!-- model picker -->
-  <div id="model-modal" class="modal hidden">
+  <div id="model-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Select model">
     <div class="modal-card model-card">
       <div class="modal-head">
         <h3>Select a model</h3>
@@ -747,7 +757,7 @@
   </div>
 
   <!-- Ctrl+K global command palette -->
-  <div id="cmd-modal" class="modal hidden">
+  <div id="cmd-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Command palette">
     <div class="modal-card cmd-card">
       <input id="cmd-input" type="text" placeholder="Type a command or action… (↑↓ navigate · Enter run · Esc close)" autocomplete="off" />
       <ul id="cmd-list" class="cmd-list"></ul>
@@ -755,7 +765,7 @@
   </div>
 
   <!-- Settings Center modal (General / Models & API / Plugins / About) -->
-  <div id="settings-modal" class="modal hidden">
+  <div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Settings">
     <div class="modal-card settings-center">
       <nav class="st-nav" aria-label="Settings sections">
         <div class="st-nav-brand" data-i18n="st.title">设置</div>
@@ -803,14 +813,69 @@
                   <option value="dark" data-i18n="st.gen.theme_dark">深色 (Dark)</option>
                 </select>
               </div>
-              <div class="st-opt-row">
-                <div class="st-opt-info"><b>配色与字体方案</b><small>切换内置视觉风格与字体排印（立即生效并自动保存）</small></div>
-                <select id="st-gen-palette" class="st-input st-opt-ctl">
-                  <option value="warm">暖曜石与纸感（默认）</option>
-                  <option value="indigo">石墨靛蓝（工程极简）</option>
-                  <option value="nordic">北欧雾蓝（低饱和护眼）</option>
-                  <option value="sage">鼠尾草工作室（柔和品牌绿）</option>
+              <div class="st-pal-wrap">
+                <div class="st-opt-info"><b>配色与字体方案</b><small>切换内置视觉风格与排印预设（点击卡片立即生效并保存）</small></div>
+                <select id="st-gen-palette" class="hidden" aria-hidden="true">
+                  <option value="warm">暖曜石与纸感</option>
+                  <option value="indigo">石墨靛蓝</option>
+                  <option value="nordic">北欧雾蓝</option>
+                  <option value="sage">鼠尾草工作室</option>
                 </select>
+                <div id="st-gen-palette-cards" class="st-pal-grid" role="group" aria-label="Color palette presets">
+                  <button type="button" class="st-pal-card active" data-palette="warm" aria-pressed="true">
+                    <div class="st-pal-info">
+                      <div class="st-pal-name">暖曜石与纸感</div>
+                      <div class="st-pal-sub">温润低蓝光 · 久看不累</div>
+                    </div>
+                    <span class="st-pal-swatches" aria-hidden="true">
+                      <span class="st-pal-dot" style="background:#191816"></span>
+                      <span class="st-pal-dot" style="background:#faf8f5"></span>
+                      <span class="st-pal-dot" style="background:#d97757"></span>
+                    </span>
+                  </button>
+                  <button type="button" class="st-pal-card" data-palette="indigo" aria-pressed="false">
+                    <div class="st-pal-info">
+                      <div class="st-pal-name">石墨靛蓝</div>
+                      <div class="st-pal-sub">工程极简 · Linear 风格</div>
+                    </div>
+                    <span class="st-pal-swatches" aria-hidden="true">
+                      <span class="st-pal-dot" style="background:#121316"></span>
+                      <span class="st-pal-dot" style="background:#f8f9fb"></span>
+                      <span class="st-pal-dot" style="background:#6382f7"></span>
+                    </span>
+                  </button>
+                  <button type="button" class="st-pal-card" data-palette="nordic" aria-pressed="false">
+                    <div class="st-pal-info">
+                      <div class="st-pal-name">北欧雾蓝</div>
+                      <div class="st-pal-sub">低饱和护眼 · 夜间舒适</div>
+                    </div>
+                    <span class="st-pal-swatches" aria-hidden="true">
+                      <span class="st-pal-dot" style="background:#1b1f27"></span>
+                      <span class="st-pal-dot" style="background:#f4f6f9"></span>
+                      <span class="st-pal-dot" style="background:#73b2c4"></span>
+                    </span>
+                  </button>
+                  <button type="button" class="st-pal-card" data-palette="sage" aria-pressed="false">
+                    <div class="st-pal-info">
+                      <div class="st-pal-name">鼠尾草工作室</div>
+                      <div class="st-pal-sub">保留品牌绿 · 柔和去荧光</div>
+                    </div>
+                    <span class="st-pal-swatches" aria-hidden="true">
+                      <span class="st-pal-dot" style="background:#161817"></span>
+                      <span class="st-pal-dot" style="background:#f7f8f7"></span>
+                      <span class="st-pal-dot" style="background:#4ea885"></span>
+                    </span>
+                  </button>
+                </div>
+              </div>
+              <div class="st-opt-row">
+                <div class="st-opt-info"><b>对话正文字号</b><small>实时调整消息与输入框字号，立即生效</small></div>
+                <div id="st-gen-fontsize-seg" class="st-seg" role="radiogroup" aria-label="Font size">
+                  <button type="button" class="st-seg-btn" data-fontsize="compact">紧凑</button>
+                  <button type="button" class="st-seg-btn active" data-fontsize="standard">标准</button>
+                  <button type="button" class="st-seg-btn" data-fontsize="comfortable">舒适</button>
+                  <button type="button" class="st-seg-btn" data-fontsize="large">大号</button>
+                </div>
               </div>
               <div class="st-opt-row">
                 <div class="st-opt-info"><b data-i18n="st.gen.lang">语言 (Language)</b><small data-i18n="st.gen.lang_desc">切换界面显示语言（立即生效）</small></div>
@@ -1003,7 +1068,8 @@
             </details>
 
             <div id="st-gen-feedback" class="st-feedback hidden"></div>
-            <div class="modal-actions st-actions">
+            <div class="modal-actions st-actions st-actions-sticky">
+              <span id="st-gen-dirty" class="st-dirty-badge hidden">有未保存的更改</span>
               <span class="st-spacer"></span>
               <button id="st-gen-save" class="btn primary" type="button" data-i18n="st.gen.save">保存通用设置</button>
             </div>
@@ -1277,7 +1343,7 @@
   </div>
 
   <!-- Relay docs auto-discovery prompt modal -->
-  <div id="discover-modal" class="modal hidden">
+  <div id="discover-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Discover models">
     <div class="modal-card discover-card">
       <div class="modal-head">
         <h3>通过当前模型自动发现可用模型？</h3>
@@ -1296,7 +1362,7 @@
   </div>
 
   <!-- in-app confirm dialog -->
-  <div id="confirm-modal" class="modal hidden">
+  <div id="confirm-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
     <div class="modal-card confirm-card">
       <h3 id="confirm-title">Confirm</h3>
       <p id="confirm-msg" class="confirm-msg"></p>

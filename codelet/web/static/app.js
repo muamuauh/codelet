@@ -711,10 +711,17 @@ function renderMarkdown(md) {
     /(^|\n)(`{3,})([A-Za-z0-9_+#.-]*)[ \t]*\n([\s\S]*?)(?:\n\2[ \t]*(?=\n|$)|$)/g,
     (_, lead, _fence, lang, code) => {
       const idx = blocks.length;
+      const lineCount = code ? code.split("\n").length : 0;
+      const isLong = lineCount > 25;
       blocks.push(
-        `<div class="code-block"><div class="code-head"><span class="code-lang">${escHtml(lang || "text")}</span>` +
-        `<button class="code-copy" type="button">${SVG_COPY}<span>Copy</span></button></div>` +
-        `<pre><code>${highlightCode(code, lang)}</code></pre></div>`
+        `<div class="code-block${isLong ? " collapsible" : ""}"><div class="code-head">` +
+        `<span class="code-lang">${escHtml(lang || "text")}${lineCount > 1 ? `<span class="code-lines">${lineCount}L</span>` : ""}</span>` +
+        `<div class="code-head-acts">` +
+        `<button class="code-wrap" type="button" title="切换自动换行">Wrap</button>` +
+        `<button class="code-copy" type="button">${SVG_COPY}<span>Copy</span></button></div></div>` +
+        `<pre><code>${highlightCode(code, lang)}</code></pre>` +
+        (isLong ? `<button class="code-expand-btn" type="button" data-lines="${lineCount}">展开全部 (${lineCount} 行)</button>` : "") +
+        `</div>`
       );
       return `${lead}\x00B${idx}\x00\n`;
     }
@@ -928,13 +935,40 @@ function addMessage(role, { ts = null, container = null } = {}) {
     isPlan: false, planApproved: false, planComments: [], planUi: null,
   };
   if (typeof msgEntryMap !== "undefined") msgEntryMap.set(msg, entry);
+  const acts = el("div", "msg-acts");
   if (role === "assistant") {
     const copyBtn = el("button", "msg-copy");
     copyBtn.type = "button";
     copyBtn.innerHTML = SVG_COPY + "<span>Copy</span>";
     copyBtn.onclick = () => copyText(entry.text || entry.fallbackNotes.join("\n\n"), copyBtn, true);
-    head.appendChild(copyBtn);
+    acts.appendChild(copyBtn);
+    const forkBtn = el("button", "msg-act-btn", "Fork");
+    forkBtn.type = "button";
+    forkBtn.title = currentLang === "en" ? "Fork conversation" : "分叉当前会话";
+    forkBtn.onclick = () => { if (typeof forkActiveSession === "function") forkActiveSession(); };
+    acts.appendChild(forkBtn);
+  } else {
+    const copyBtn = el("button", "msg-copy");
+    copyBtn.type = "button";
+    copyBtn.innerHTML = SVG_COPY + "<span>Copy</span>";
+    copyBtn.onclick = () => copyText(entry.bubble ? (entry.bubble.textContent || "") : "", copyBtn, true);
+    acts.appendChild(copyBtn);
+    const editBtn = el("button", "msg-act-btn", currentLang === "en" ? "Edit" : "编辑重发");
+    editBtn.type = "button";
+    editBtn.title = currentLang === "en" ? "Load into composer to edit & resend" : "填回输入框编辑并重发";
+    editBtn.onclick = () => {
+      const inp = $("input");
+      if (!inp) return;
+      const rawTxt = (entry.bubble && entry.bubble.childNodes[0] && entry.bubble.childNodes[0].nodeType === 3)
+        ? entry.bubble.childNodes[0].textContent
+        : (entry.bubble ? entry.bubble.textContent : "");
+      inp.value = (rawTxt || "").trim();
+      inp.dispatchEvent(new Event("input"));
+      inp.focus();
+    };
+    acts.appendChild(editBtn);
   }
+  head.appendChild(acts);
   body.appendChild(head);
   const bubble = el("div", role === "assistant" ? "bubble md" : "bubble");
   entry.bubble = bubble;
@@ -1167,7 +1201,8 @@ function appendToolCard(a, { name, input, output = "", is_error = false, status 
   ensureTrace(a, { open: !a.finalized, running: !a.finalized });
   const isRunning = status === "running";
   const card = el("div", "tool" + (isRunning ? " is-running" : ""));
-  const head = el("div", "head");
+  const head = el("button", "head");
+  head.type = "button";
   head.innerHTML = SVG_CHEV_R;
   head.appendChild(el("span", "tname", name || "?"));
   const summary = summarizeToolInput(name, input);
@@ -1201,7 +1236,13 @@ function appendToolCard(a, { name, input, output = "", is_error = false, status 
     tbody.appendChild(el("div", "args", JSON.stringify(input, null, 2)));
   }
   if (output) {
-    tbody.appendChild(el("div", "t-sec-lbl", "Output"));
+    const outHead = el("div", "t-sec-head");
+    outHead.appendChild(el("div", "t-sec-lbl", "Output"));
+    const outCopy = el("button", "t-copy-btn", "Copy");
+    outCopy.type = "button";
+    outCopy.onclick = (e) => { e.stopPropagation(); copyText(output, outCopy, false); };
+    outHead.appendChild(outCopy);
+    tbody.appendChild(outHead);
     tbody.appendChild(el("div", "out", output));
   }
   card.appendChild(head);
@@ -2116,7 +2157,10 @@ function syncPluginPanels(panels) {
       refBtn.title = currentLang === "en" ? "Refresh" : "刷新";
       refBtn.setAttribute("aria-label", refBtn.title);
       refBtn.innerHTML = `<svg class="ic" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>`;
-      refBtn.onclick = () => requestPluginPanel(p.id);
+      refBtn.onclick = () => {
+        refBtn.classList.add("spinning");
+        if (!requestPluginPanel(p.id)) refBtn.classList.remove("spinning");
+      };
       right.appendChild(refBtn);
       bar.appendChild(right);
       pane.appendChild(bar);
@@ -2159,7 +2203,9 @@ function renderPluginPanelRefreshControl(id, bar) {
 function renderPluginPanelData(ev) {
   const pid = ev.id || "";
   const key = "plugin:" + pid;
-  const pane = document.querySelector(`.insp-pane[data-pane="${CSS.escape(key)}"] .plugin-pane-body`);
+  const paneRoot = document.querySelector(`.insp-pane[data-pane="${CSS.escape(key)}"]`);
+  paneRoot?.querySelector(".pl-refresh-btn")?.classList.remove("spinning");
+  const pane = paneRoot ? paneRoot.querySelector(".plugin-pane-body") : null;
   if (!pane) return;
   pane.innerHTML = "";
   if (ev.error) {
@@ -4251,10 +4297,13 @@ function askConfirm({ title, message, okText = "Confirm", danger = false }) {
     const okBtn = $("confirm-ok");
     okBtn.textContent = okText;
     okBtn.className = "btn " + (danger ? "danger" : "primary");
+    const prevFocus = document.activeElement;
     const modal = $("confirm-modal"); modal.classList.remove("hidden");
+    setTimeout(() => okBtn.focus(), 0);
     const finish = (val) => {
       modal.classList.add("hidden");
       okBtn.onclick = null; $("confirm-cancel").onclick = null; modal.onclick = null;
+      if (prevFocus && typeof prevFocus.focus === "function") try { prevFocus.focus(); } catch (_) {}
       resolve(val);
     };
     okBtn.onclick = () => finish(true);
@@ -4278,6 +4327,7 @@ function _renderApprovalItem(ev) {
   });
   pre.appendChild(frag);
   $("modal").classList.remove("hidden");
+  setTimeout(() => $("approve")?.focus(), 0);
   const decide = (ok) => {
     $("modal").classList.add("hidden");
     send({ type: ok ? "approve" : "reject", id: ev.id });
@@ -4299,12 +4349,33 @@ function showDiff(ev) {
 }
 
 // ---------- socket & busy/stop button ----------
+let _wsRetryMs = 1500;
+let _wsReconnectTimer = 0;
+let _wsBannerTimer = 0;
+
 function setConnState(state) {
   const dot = $("conn-dot");
-  if (!dot) return;
-  dot.className = "dot" + (state === "on" ? " on" : state === "err" ? " err" : "");
-  dot.title = state === "on" ? "Connected" : state === "err" ? "Disconnected" : "Reconnecting…";
+  if (dot) {
+    dot.className = "dot" + (state === "on" ? " on" : state === "err" ? " err" : "");
+    dot.title = state === "on" ? "Connected" : state === "err" ? "Disconnected" : "Reconnecting…";
+  }
+  const banner = $("conn-banner");
+  if (!banner) return;
+  if (state === "on") {
+    if (_wsBannerTimer) { clearTimeout(_wsBannerTimer); _wsBannerTimer = 0; }
+    banner.classList.add("hidden");
+  } else if (wsEverConnected && !_wsBannerTimer && banner.classList.contains("hidden")) {
+    _wsBannerTimer = setTimeout(() => {
+      _wsBannerTimer = 0;
+      if (!ws || ws.readyState !== 1) banner.classList.remove("hidden");
+    }, 3000);
+  }
 }
+$("conn-retry-btn")?.addEventListener("click", () => {
+  if (_wsReconnectTimer) { clearTimeout(_wsReconnectTimer); _wsReconnectTimer = 0; }
+  _wsRetryMs = 1500;
+  connect();
+});
 let wsPingTimer = null;
 let wsEverConnected = false;
 function send(o) {
@@ -4315,11 +4386,13 @@ function send(o) {
   return false;
 }
 function connect() {
+  if (_wsReconnectTimer) { clearTimeout(_wsReconnectTimer); _wsReconnectTimer = 0; }
   setConnState("wait");
   if (wsPingTimer) { clearInterval(wsPingTimer); wsPingTimer = null; }
   const proto = location.protocol === "https:" ? "wss" : "ws";
   ws = new WebSocket(`${proto}://${location.host}/ws`);
   ws.onopen = () => {
+    _wsRetryMs = 1500;
     setConnState("on");
     const isReconnect = wsEverConnected;
     wsEverConnected = true;
@@ -4336,7 +4409,9 @@ function connect() {
     stopPluginPanelRefresh();
     setConnState("wait");
     if (wsPingTimer) { clearInterval(wsPingTimer); wsPingTimer = null; }
-    setTimeout(connect, 1500);
+    const wait = _wsRetryMs;
+    _wsRetryMs = Math.min(15000, Math.round(_wsRetryMs * 1.6));
+    _wsReconnectTimer = setTimeout(connect, wait);
   };
   ws.onerror = () => setConnState("err");
   ws.onmessage = (e) => render(JSON.parse(e.data));
@@ -4360,6 +4435,23 @@ function setBusy(b) {
 }
 
 // ---------- theme & sidebar ----------
+function syncDesktopTheme() {
+  const dApi = desktopApi();
+  if (!dApi || typeof dApi.setTheme !== "function") return;
+  const root = document.documentElement;
+  const attr = root.getAttribute("data-theme");
+  const isDark = attr === "dark" || (!attr && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  const pal = root.getAttribute("data-palette") || "warm";
+  let bgColor = "";
+  let symbolColor = "";
+  try {
+    const cs = getComputedStyle(root);
+    bgColor = (cs.getPropertyValue("--sidebar") || "").trim();
+    symbolColor = (cs.getPropertyValue("--muted") || "").trim();
+  } catch (_) {}
+  dApi.setTheme({ theme: isDark ? "dark" : "light", palette: pal, bgColor, symbolColor });
+}
+
 function applyTheme(theme) {
   const root = document.documentElement;
   if (theme === "dark" || theme === "light") root.setAttribute("data-theme", theme);
@@ -4369,10 +4461,7 @@ function applyTheme(theme) {
   $("theme-toggle").title = isDark ? "Switch to light theme" : "Switch to dark theme";
   const genTheme = $("st-gen-theme");
   if (genTheme) genTheme.value = (theme === "dark" || theme === "light") ? theme : "system";
-  const dApi = desktopApi();
-  if (dApi && typeof dApi.setTheme === "function") {
-    dApi.setTheme(isDark ? "dark" : "light");
-  }
+  syncDesktopTheme();
 }
 if (desktopApi()?.isDesktop) {
   document.documentElement.classList.add("is-desktop");
@@ -4473,6 +4562,14 @@ scroller.addEventListener("touchmove", (e) => {
     if (e.touches[0].clientY > _touchStartY + 4) _pauseAutoFollow(600);
   }
 }, { passive: true });
+let _smoothScrollTimer = 0;
+function updateScrollBottomBtn(dist) {
+  const btn = $("scroll-bottom");
+  if (!btn) return;
+  const far = dist > 120;
+  btn.classList.toggle("hidden", !far);
+  btn.classList.toggle("has-new", far && busy && !autoFollow);
+}
 scroller.addEventListener("scroll", () => {
   const curTop = scroller.scrollTop;
   const dist = scroller.scrollHeight - curTop - scroller.clientHeight;
@@ -4486,43 +4583,153 @@ scroller.addEventListener("scroll", () => {
     } else if (dist > 24) {
       autoFollow = false;
     }
+  } else if (dist <= 8) {
+    _programmaticScroll = false;
+    if (_smoothScrollTimer) { clearTimeout(_smoothScrollTimer); _smoothScrollTimer = 0; }
   }
   _lastScrollTop = curTop;
-  $("scroll-bottom").classList.toggle("hidden", dist <= 120);
+  updateScrollBottomBtn(dist);
 }, { passive: true });
 $("scroll-bottom").addEventListener("click", () => {
   autoFollow = true;
   _userScrollLockUntil = 0;
+  _programmaticScroll = true;
+  if (_smoothScrollTimer) clearTimeout(_smoothScrollTimer);
+  _smoothScrollTimer = setTimeout(() => { _programmaticScroll = false; _smoothScrollTimer = 0; }, 500);
   scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
-  $("scroll-bottom").classList.add("hidden");
+  const btn = $("scroll-bottom");
+  btn.classList.add("hidden");
+  btn.classList.remove("has-new");
 });
 if (typeof ResizeObserver === "function") {
   new ResizeObserver(() => {
-    if (autoFollow && Date.now() >= _userScrollLockUntil) scroll();
+    if (autoFollow && Date.now() >= _userScrollLockUntil) {
+      scroll();
+    } else if (busy) {
+      const dist = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+      updateScrollBottomBtn(dist);
+    }
   }).observe(transcript);
 }
 
-// ---------- uploads / paste / drag-drop ----------
+// ---------- uploads / paste / drag-drop & image lightbox ----------
+function openImageLightbox(src, alt = "") {
+  if (!src) return;
+  let lb = $("img-lightbox");
+  if (!lb) {
+    lb = el("div", "img-lightbox hidden");
+    lb.id = "img-lightbox";
+    lb.setAttribute("role", "dialog");
+    lb.setAttribute("aria-modal", "true");
+    lb.setAttribute("aria-label", "Image preview");
+    const closeBtn = el("button", "img-lb-close", "×");
+    closeBtn.type = "button";
+    closeBtn.setAttribute("aria-label", "Close preview");
+    const img = document.createElement("img");
+    img.className = "img-lb-img";
+    const cap = el("div", "img-lb-cap");
+    lb.appendChild(closeBtn);
+    lb.appendChild(img);
+    lb.appendChild(cap);
+    const hide = () => lb.classList.add("hidden");
+    closeBtn.onclick = hide;
+    lb.onclick = (e) => { if (e.target === lb) hide(); };
+    document.body.appendChild(lb);
+  }
+  lb.querySelector(".img-lb-img").src = src;
+  lb.querySelector(".img-lb-img").alt = alt || "preview";
+  lb.querySelector(".img-lb-cap").textContent = alt || "";
+  lb.classList.remove("hidden");
+}
+
+document.addEventListener("click", (e) => {
+  const wrapBtn = e.target && e.target.closest ? e.target.closest(".code-wrap") : null;
+  if (wrapBtn) {
+    const blk = wrapBtn.closest(".code-block");
+    if (blk) {
+      const wrapped = blk.classList.toggle("wrapped");
+      wrapBtn.classList.toggle("active", wrapped);
+    }
+    return;
+  }
+  const expBtn = e.target && e.target.closest ? e.target.closest(".code-expand-btn") : null;
+  if (expBtn) {
+    const blk = expBtn.closest(".code-block");
+    if (blk) {
+      const expanded = blk.classList.toggle("expanded");
+      const n = expBtn.dataset.lines || "";
+      expBtn.textContent = expanded ? "收起代码" : `展开全部 (${n} 行)`;
+    }
+    return;
+  }
+  const img = e.target && e.target.closest ? e.target.closest(".att-chip img, .msg.user .att img") : null;
+  if (img && img.src) {
+    openImageLightbox(img.src, img.alt || "");
+  }
+});
+
+let _uploadingChips = [];
 async function uploadFiles(fileList) {
   const files = [...fileList];
   if (!files.length) return;
+  const placeholders = files.map((f) => ({
+    name: f.name || "file",
+    is_image: f.type.startsWith("image/"),
+    url: trackBlobUrl(f),
+    uploading: true,
+  }));
+  _uploadingChips.push(...placeholders);
+  renderAttachments();
   const fd = new FormData();
   files.forEach((f) => fd.append("files", f));
-  const locals = files.map((f) => ({ is_image: f.type.startsWith("image/"), url: trackBlobUrl(f) }));
   let res;
-  try { res = await (await fetch("/api/upload", { method: "POST", body: fd })).json(); }
-  catch (_) { appendLiveHistory(el("div", "note error", "upload failed")); return; }
-  (res.files || []).forEach((sv, i) => attachments.push({ ...sv, url: locals[i] && locals[i].url }));
+  try {
+    const httpRes = await fetch("/api/upload", { method: "POST", body: fd });
+    if (!httpRes.ok) throw new Error(`HTTP ${httpRes.status}`);
+    res = await httpRes.json();
+  } catch (err) {
+    _uploadingChips = _uploadingChips.filter((p) => !placeholders.includes(p));
+    placeholders.forEach((p) => { try { if (p.url) URL.revokeObjectURL(p.url); } catch (_) {} });
+    renderAttachments();
+    showToast(
+      (currentLang === "en" ? "Upload failed: " : "附件上传失败：") + (err && err.message ? err.message : "network error"),
+      { level: "err" }
+    );
+    return;
+  }
+  _uploadingChips = _uploadingChips.filter((p) => !placeholders.includes(p));
+  (res.files || []).forEach((sv, i) => attachments.push({ ...sv, url: placeholders[i] && placeholders[i].url }));
   renderAttachments();
 }
 function renderAttachments() {
   const box = $("attachments"); box.innerHTML = "";
   attachments.forEach((a, idx) => {
     const chip = el("div", "att-chip");
-    if (a.is_image && a.url) { const im = document.createElement("img"); im.src = a.url; chip.appendChild(im); }
+    if (a.is_image && a.url) {
+      const im = document.createElement("img");
+      im.src = a.url;
+      im.alt = a.name || "image";
+      im.title = currentLang === "en" ? "Click to preview" : "点击放大预览";
+      chip.appendChild(im);
+    }
     chip.appendChild(el("span", null, a.name));
-    const x = el("span", "x", "×"); x.onclick = () => { attachments.splice(idx, 1); renderAttachments(); };
+    const x = el("button", "x", "×");
+    x.type = "button";
+    x.setAttribute("aria-label", `Remove ${a.name || "attachment"}`);
+    x.onclick = () => {
+      const removed = attachments.splice(idx, 1)[0];
+      if (removed && removed.url && removed.url.startsWith("blob:")) {
+        try { URL.revokeObjectURL(removed.url); } catch (_) {}
+      }
+      renderAttachments();
+    };
     chip.appendChild(x); box.appendChild(chip);
+  });
+  _uploadingChips.forEach((p) => {
+    const chip = el("div", "att-chip uploading");
+    chip.appendChild(el("span", "att-spin"));
+    chip.appendChild(el("span", null, p.name));
+    box.appendChild(chip);
   });
   if (typeof updateQueueSendBtn === "function") updateQueueSendBtn();
 }
@@ -4577,8 +4784,11 @@ function renderSlashMenu() {
   slashIdx = Math.min(slashIdx, list.length - 1);
   menu.innerHTML = "";
   list.forEach((c, i) => {
-    const b = el("button", "slash-item" + (i === slashIdx ? " active" : ""));
+    const isAct = i === slashIdx;
+    const b = el("button", "slash-item" + (isAct ? " active" : ""));
     b.type = "button";
+    b.setAttribute("role", "option");
+    b.setAttribute("aria-selected", isAct ? "true" : "false");
     b.appendChild(el("span", "s-cmd", "/" + c.name));
     b.appendChild(el("span", "s-desc", c.description || ""));
     if (c.source) b.appendChild(el("span", "s-src", c.source));
@@ -4586,6 +4796,10 @@ function renderSlashMenu() {
     menu.appendChild(b);
   });
   menu.classList.remove("hidden");
+  const activeItem = menu.querySelector(".slash-item.active");
+  if (activeItem && typeof activeItem.scrollIntoView === "function") {
+    activeItem.scrollIntoView({ block: "nearest" });
+  }
 }
 
 // ---------- queued messages & composer ----------
@@ -4796,9 +5010,10 @@ function submit({ modeOverride = null, fromStopButton = false } = {}) {
   }
 
   if (!ws || ws.readyState !== 1) {
-    if (typeof showAppToast === "function") {
-      showAppToast(currentLang === "en" ? "Disconnected from backend — waiting to reconnect." : "后端连接已断开，请等待重连后再发送", "warn");
-    }
+    showToast(
+      currentLang === "en" ? "Disconnected from backend — waiting to reconnect." : "后端连接已断开，请等待重连后再发送",
+      { level: "warn" }
+    );
     return;
   }
   const atts = attachments.slice();
@@ -4929,11 +5144,17 @@ document.addEventListener("keydown", (e) => {
       closeChatSearch();
       return;
     }
+    const lb = $("img-lightbox");
+    if (lb && !lb.classList.contains("hidden")) {
+      lb.classList.add("hidden");
+      return;
+    }
     const modalOrder = ["cmd-modal", "model-modal", "ws-modal", "discover-modal", "settings-modal"];
     for (const mid of modalOrder) {
       const m = $(mid);
       if (m && !m.classList.contains("hidden")) {
-        m.classList.add("hidden");
+        if (mid === "settings-modal") requestCloseSettingsModal();
+        else m.classList.add("hidden");
         return;
       }
     }
@@ -5048,13 +5269,28 @@ function syncManagedSessions(list) {
   (Array.isArray(list) ? list : []).forEach((m) => { if (m.busy) runningSessions.add(m.id); });
   highlight();
 }
-function showToast(message, { onClick = null, level = "info" } = {}) {
+function showToast(message, opts = {}) {
+  const norm = typeof opts === "string" ? { level: opts } : (opts || {});
+  const { onClick = null, level = "info", duration = 8000 } = norm;
   let box = $("app-toasts");
   if (!box) { box = el("div", "app-toasts"); box.id = "app-toasts"; document.body.appendChild(box); }
-  const t = el("div", "app-toast " + level, message);
+  const t = el("div", "app-toast " + level);
+  t.setAttribute("role", level === "warn" || level === "err" ? "alert" : "status");
+  const txt = el("span", "app-toast-msg", message);
+  const close = el("button", "app-toast-close", "×");
+  close.type = "button";
+  close.setAttribute("aria-label", "Close notification");
+  close.onclick = (e) => { e.stopPropagation(); t.remove(); };
+  t.appendChild(txt);
+  t.appendChild(close);
   if (onClick) { t.classList.add("clickable"); t.onclick = () => { onClick(); t.remove(); }; }
   box.appendChild(t);
-  setTimeout(() => t.remove(), 12000);
+  let timer = setTimeout(() => t.remove(), duration);
+  t.addEventListener("mouseenter", () => { if (timer) { clearTimeout(timer); timer = 0; } });
+  t.addEventListener("mouseleave", () => { timer = setTimeout(() => t.remove(), 3000); });
+}
+function showAppToast(message, level = "info") {
+  showToast(message, { level });
 }
 function onManagedSessions(ev) {
   syncManagedSessions(ev.sessions || []);
@@ -5086,8 +5322,13 @@ function addPluginNote(n, container = null) {
 function buildSessionRow(r) {
   const li = el("li", "session");
   const main = el("div", "s-main");
+  const titleRow = el("div", "s-title-row");
   const titleEl = el("span", "title", r.title || r.summary || "(untitled)");
-  main.appendChild(titleEl);
+  const badgeEl = el("span", "s-status-badge");
+  badgeEl.setAttribute("aria-hidden", "true");
+  titleRow.appendChild(titleEl);
+  titleRow.appendChild(badgeEl);
+  main.appendChild(titleRow);
   const startRaw = r.created_at || r.updated_at;
   const when = fmtSessionTime(startRaw);
   const metaEl = el("span", "meta", `${when}${when ? " · " : ""}${r.message_count ?? "?"} msgs`);
@@ -5194,14 +5435,69 @@ function syncRunningSessions(ids) {
   runningSessions = new Set(Array.isArray(ids) ? ids.filter(Boolean) : []);
   highlight();
 }
+function applySessionFilter() {
+  const inp = $("session-filter");
+  const q = inp ? inp.value.trim().toLowerCase() : "";
+  const root = $("sessions");
+  if (!root) return;
+  root.querySelectorAll("li.session").forEach((li) => {
+    const title = (li.querySelector(".title")?.textContent || "").toLowerCase();
+    const owner = (li.querySelector(".s-owner")?.textContent || "").toLowerCase();
+    const match = !q || title.includes(q) || owner.includes(q);
+    li.classList.toggle("hidden", !match);
+  });
+  root.querySelectorAll("li.ws-grp-li").forEach((wrap) => {
+    const det = wrap.querySelector("details.ws-grp");
+    if (!det) return;
+    if (!q) {
+      wrap.classList.remove("hidden");
+      return;
+    }
+    const visible = det.querySelectorAll("li.session:not(.hidden)").length;
+    wrap.classList.toggle("hidden", visible === 0);
+    if (visible > 0) det.open = true;
+  });
+}
+$("session-filter")?.addEventListener("input", applySessionFilter);
+
+// Map vertical mouse wheel to horizontal scroll on overflowing inspector tab bar.
+document.querySelector(".insp-tabs")?.addEventListener("wheel", (e) => {
+  const bar = e.currentTarget;
+  if (bar && bar.scrollWidth > bar.clientWidth && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+    e.preventDefault();
+    bar.scrollLeft += e.deltaY;
+  }
+}, { passive: false });
+
 function highlight() {
   $("sessions").querySelectorAll("li.session").forEach((li) => {
     li.classList.toggle("active", li._id === activeSession);
     li.classList.toggle("running", runningSessions.has(li._id));
     const m = managedSessions.get(li._id);
-    li.classList.toggle("attention", Boolean(m && m.attention));
-    li.classList.toggle("unread", Boolean(m && m.unread && li._id !== activeSession));
+    const hasAttn = Boolean(m && m.attention);
+    const hasUnread = Boolean(m && m.unread && li._id !== activeSession);
+    li.classList.toggle("attention", hasAttn);
+    li.classList.toggle("unread", hasUnread);
+    const badge = li.querySelector(".s-status-badge");
+    if (badge) {
+      badge.textContent = hasAttn ? "⚠" : (hasUnread ? "•" : "");
+      badge.title = hasAttn ? "需要审批" : (hasUnread ? "有未读更新" : "");
+    }
   });
+  // Aggregate attention / unread / running indicators on collapsed workspace groups.
+  $("sessions").querySelectorAll("details.ws-grp").forEach((det) => {
+    const items = det.querySelectorAll("li.session");
+    let anyAttn = false, anyUnread = false, anyRun = false;
+    items.forEach((li) => {
+      if (li.classList.contains("attention")) anyAttn = true;
+      if (li.classList.contains("unread")) anyUnread = true;
+      if (li.classList.contains("running")) anyRun = true;
+    });
+    det.classList.toggle("grp-attention", anyAttn);
+    det.classList.toggle("grp-unread", anyUnread);
+    det.classList.toggle("grp-running", anyRun);
+  });
+  applySessionFilter();
 }
 
 function renderPluginsList(rows) {
@@ -5319,7 +5615,7 @@ async function triggerQuitApp() {
   stopPluginPanelRefresh();
   if (ws) { ws.onclose = null; ws.close(); }
   setConnState("err");
-  document.body.innerHTML = '<div style="display:grid;place-items:center;height:100vh;font:15px system-ui;color:#888;background:#18191c">codelet server stopped — you can close this tab.</div>';
+  document.body.innerHTML = '<div style="display:grid;place-items:center;height:100vh;font:15px var(--sans,system-ui);color:var(--muted,#857e74);background:var(--bg,#191816)">codelet server stopped — you can close this tab.</div>';
 }
 $("st-quit-app")?.addEventListener("click", triggerQuitApp);
 
@@ -5849,9 +6145,53 @@ function applyPalette(pal) {
   }
   const sel = $("st-gen-palette");
   if (sel) sel.value = v;
+  document.querySelectorAll("#st-gen-palette-cards .st-pal-card").forEach((c) => {
+    const on = c.dataset.palette === v;
+    c.classList.toggle("active", on);
+    c.setAttribute("aria-pressed", on ? "true" : "false");
+  });
+  syncDesktopTheme();
+}
+
+const FONT_SIZE_MAP = { compact: "13.5px", standard: "14.5px", comfortable: "15.5px", large: "16.5px" };
+let generalSettingsDirty = false;
+function setGeneralDirty(dirty) {
+  generalSettingsDirty = Boolean(dirty);
+  const badge = $("st-gen-dirty");
+  if (badge) badge.classList.toggle("hidden", !generalSettingsDirty);
+}
+function applyFontSize(key) {
+  const k = Object.prototype.hasOwnProperty.call(FONT_SIZE_MAP, key) ? key : "standard";
+  if (k === "standard") {
+    document.documentElement.style.removeProperty("--user-fs");
+  } else {
+    document.documentElement.style.setProperty("--user-fs", FONT_SIZE_MAP[k]);
+  }
+  document.querySelectorAll("#st-gen-fontsize-seg .st-seg-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.fontsize === k);
+  });
+}
+
+async function requestCloseSettingsModal() {
+  const modal = $("settings-modal");
+  if (!modal || modal.classList.contains("hidden")) return;
+  if (generalSettingsDirty) {
+    const discard = await askConfirm({
+      title: currentLang === "en" ? "Discard unsaved changes?" : "放弃未保存的通用设置？",
+      message: currentLang === "en"
+        ? "You modified fields in General settings without saving."
+        : "「通用」设置中有尚未保存的更改，关闭将丢失这些修改。",
+      okText: currentLang === "en" ? "Discard & Close" : "放弃并关闭",
+      danger: true,
+    });
+    if (!discard) return;
+    setGeneralDirty(false);
+  }
+  modal.classList.add("hidden");
 }
 
 function populateGeneralSettings(gen) {
+  setGeneralDirty(false);
   const g = gen || {};
   const savedTheme = (() => { try { return localStorage.getItem("codelet_theme"); } catch (_) { return null; } })();
   if ($("st-gen-theme")) $("st-gen-theme").value = (savedTheme === "dark" || savedTheme === "light") ? savedTheme : "system";
@@ -5859,6 +6199,8 @@ function populateGeneralSettings(gen) {
   const effPal = VALID_PALETTES.has(g.color_palette) ? g.color_palette : (VALID_PALETTES.has(savedPal) ? savedPal : "warm");
   try { localStorage.setItem("codelet_palette", effPal); } catch (_) {}
   applyPalette(effPal);
+  const savedFs = (() => { try { return localStorage.getItem("codelet_font_size"); } catch (_) { return null; } })();
+  applyFontSize(savedFs || "standard");
   if (g.language && (g.language === "zh" || g.language === "en")) {
     try { localStorage.setItem("codelet_lang", g.language); } catch (_) {}
     if (g.language !== currentLang) applyLanguage(g.language);
@@ -6382,9 +6724,9 @@ async function openSettingsModal(initialTab = null, pluginName = null) {
 }
 
 $("open-settings")?.addEventListener("click", () => openSettingsModal());
-$("st-close-x")?.addEventListener("click", () => $("settings-modal").classList.add("hidden"));
+$("st-close-x")?.addEventListener("click", () => { requestCloseSettingsModal(); });
 $("st-cancel")?.addEventListener("click", closeProviderEditor);
-$("settings-modal").addEventListener("click", (e) => { if (e.target === $("settings-modal")) $("settings-modal").classList.add("hidden"); });
+$("settings-modal").addEventListener("click", (e) => { if (e.target === $("settings-modal")) requestCloseSettingsModal(); });
 
 // ---------- Fast Decision Model (System-1 / Jev) Card ----------
 function setJevFeedback(msg, cls = "") {
@@ -6564,8 +6906,7 @@ $("st-gen-theme")?.addEventListener("change", () => {
   applyTheme(val === "system" ? null : val);
 });
 
-$("st-gen-palette")?.addEventListener("change", async () => {
-  const raw = $("st-gen-palette").value;
+async function selectColorPalette(raw) {
   const val = VALID_PALETTES.has(raw) ? raw : "warm";
   try { localStorage.setItem("codelet_palette", val); } catch (_) {}
   applyPalette(val);
@@ -6580,6 +6921,31 @@ $("st-gen-palette")?.addEventListener("change", async () => {
       setGeneralFeedback("✓ 配色方案已切换并保存", "ok");
     }
   } catch (_) {}
+}
+$("st-gen-palette")?.addEventListener("change", () => selectColorPalette($("st-gen-palette").value));
+document.querySelectorAll("#st-gen-palette-cards .st-pal-card").forEach((btn) => {
+  btn.addEventListener("click", () => selectColorPalette(btn.dataset.palette));
+});
+document.querySelectorAll("#st-gen-fontsize-seg .st-seg-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const key = btn.dataset.fontsize || "standard";
+    try { localStorage.setItem("codelet_font_size", key); } catch (_) {}
+    applyFontSize(key);
+  });
+});
+// Mark General settings dirty when manual-save fields change.
+[
+  "st-gen-startup-view", "st-gen-open-at-login", "st-gen-windows-wake",
+  "st-gen-max-turns", "st-gen-max-tokens", "st-gen-ctx-win", "st-gen-compact-ratio",
+  "st-gen-keep-recent", "st-gen-keep-recent-tok", "st-gen-clear-max-tok",
+  "st-gen-max-ctx-msgs", "st-gen-cache-ttl", "st-gen-auto-continue", "st-gen-auto-continue-max",
+  "st-gen-auto-refresh", "st-gen-sub-turns", "st-gen-sub-depth", "st-gen-sub-summary",
+  "st-gen-sub-effort", "st-gen-compact-model", "st-gen-sub-model", "st-gen-aux-model", "st-gen-cost-limit"
+].forEach((id) => {
+  const node = $(id);
+  if (!node) return;
+  node.addEventListener("input", () => setGeneralDirty(true));
+  node.addEventListener("change", () => setGeneralDirty(true));
 });
 
 $("st-gen-lang")?.addEventListener("change", async () => {
@@ -8266,11 +8632,17 @@ try {
   applyTheme(null);
   applyLanguage("zh");
 }
-// Sync language preference from backend settings.json on initial load
+// Sync language & color palette preference from backend settings.json on initial load
 safe("/api/settings").then((d) => {
-  if (d && d.general && (d.general.language === "en" || d.general.language === "zh")) {
-    try { localStorage.setItem("codelet_lang", d.general.language); } catch (_) {}
-    if (d.general.language !== currentLang) applyLanguage(d.general.language);
+  if (d && d.general) {
+    if (d.general.language === "en" || d.general.language === "zh") {
+      try { localStorage.setItem("codelet_lang", d.general.language); } catch (_) {}
+      if (d.general.language !== currentLang) applyLanguage(d.general.language);
+    }
+    if (VALID_PALETTES.has(d.general.color_palette)) {
+      try { localStorage.setItem("codelet_palette", d.general.color_palette); } catch (_) {}
+      applyPalette(d.general.color_palette);
+    }
   }
 });
 updateModeUI("ask");
@@ -8402,9 +8774,7 @@ async function forkActiveSession() {
       rememberLastSession(out.session_id);
       send({ type: "resume", id: out.session_id });
       if (typeof loadSessions === "function") loadSessions();
-      if (typeof showAppToast === "function") {
-        showAppToast(currentLang === "en" ? "Conversation forked" : "已分叉并切换到新会话", "info");
-      }
+      showToast(currentLang === "en" ? "Conversation forked" : "已分叉并切换到新会话", { level: "info" });
     }
   } catch (_) {}
 }
