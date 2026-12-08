@@ -283,6 +283,22 @@ check 仍然全部基于执行结果（命令退出码、文件内容），不�
 
 ---
 
+## 8. 真实会话审计与离线 Harness 优化（Harness² 闭环）
+
+离线基准题之外，日常真实使用中积累的 `~/.codelet/sessions/*.json`、`*.archive.jsonl`、`tool_errors.jsonl` 与 `cockpit_usage.jsonl` 同样包含大量高价值摩擦信号。codelet 吸收 Harness²（递归 Agent Harness 优化）思路，补齐了三条闭环能力：
+
+1. **结构化经验库与 SurfaceSpec 护栏（`codelet/experience.py`、`codelet/harness_surface.py`）**：
+   - `evolve` 插件提供 `experience` 工具，按 `inv`（用户级 `~/.codelet/experience/`）与 `dom`（项目级 `.codelet/experience/`）双层沉淀经验卡，强制包含 `cue / lesson / evidence / confidence`；
+   - `SurfaceSpec` 约束允许改动的表面路径、常驻注入字符预算（`always_on_max_chars = 12_000`），并拦截密钥与 grader-leakage（评测内部词泄露）；每次更新原子重建有界 `INDEX.md`。
+2. **零 LLM 成本真实会话审计（`codelet/session_audit.py`、`evals/session_audit.py`）**：
+   - 在对话中直接执行 `/evolve audit [N]` 或 `/evolve reflect [N|session_id]`（已打包进主包，桌面端可用），或在终端运行 `python -m evals.session_audit --recent 10 [--reflect-brief] [--save]`；
+   - 聚合计算 `read_before_edit`、`verified_after_edit`、`repeat_calls`、`tool_error_rate`、缓存命中率与花费，输出可交由 Agent 复盘的 INV / DOM 反思简报。
+3. **离线对比式 Harness 优化器（`evals/harness_opt.py`）**：
+   - 读取 `evals/reports/<stamp>.json` 中的失败或高摩擦任务，按 `[ASSISTANT]/[ACTION]/[OBSERVATION]/[ERROR]` 渲染轨迹；
+   - 沿 INV（`CLAUDE.md`）与 DOM（`.codelet/skills/<name>/SKILL.md`）两条正交维度提出候选改动，经 `SurfaceSpec` 与防作弊护栏校验后探测对比，将 `summary.md`、`proposed_patch/` 与候选经验卡写入 `evals/reports/harness_opt/<stamp>/` 供人工审阅（绝不原地修改主仓库）。
+
+---
+
 ## 怎么运行
 
 ```powershell
@@ -296,8 +312,10 @@ python -m evals.runner --filter fix_ --budget 1
 $env:CODELET_EVAL_PRICE_INPUT="0.1"; $env:CODELET_EVAL_PRICE_OUTPUT="0.5"
 python -m evals.runner --model openai/gpt-6-luna --repeat 3 --budget 0.6
 python -m evals.trajectory_metrics evals/reports/traj/<stamp>     # 从轨迹重算过程指标，$0
+python -m evals.session_audit --recent 10                         # 零成本审计真实会话
+python -m evals.harness_opt --dry-run --max-tasks 2               # 离线 Harness 优化器冒烟
 python -m codelet --trace                     # 日常会话也录轨迹
 $env:CODELET_SHELL="cmd"                      # 强制 bash 工具用 cmd（默认：有 pwsh 就用 pwsh）
 ```
 
-测试：`tests/test_trajectory.py`、`tests/test_trajectory_metrics.py`、`tests/test_eval_tasks.py`（不调用模型）。
+测试：`tests/test_trajectory.py`、`tests/test_trajectory_metrics.py`、`tests/test_eval_tasks.py`、`tests/test_experience_and_evolve.py`、`tests/test_session_audit.py`、`tests/test_harness_opt.py`（全部离线，不调用模型）。

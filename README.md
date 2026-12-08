@@ -12,7 +12,7 @@
 
 <p>
   <img src="https://img.shields.io/static/v1?label=Version&message=v0.1.26&color=10b981&style=flat-square" alt="Version" />
-  <img src="https://img.shields.io/static/v1?label=Tests&message=467+passed&color=22c55e&style=flat-square" alt="Tests" />
+  <img src="https://img.shields.io/static/v1?label=Tests&message=554+passed&color=22c55e&style=flat-square" alt="Tests" />
   <img src="https://img.shields.io/static/v1?label=License&message=MIT&color=2563eb&style=flat-square" alt="License" />
   <img src="https://img.shields.io/static/v1?label=Python&message=3.10%2B&color=0f172a&style=flat-square" alt="Python" />
   <img src="https://img.shields.io/static/v1?label=UI&message=CLI+%7C+Web+%7C+Desktop&color=0284c7&style=flat-square" alt="UI" />
@@ -55,7 +55,7 @@
 | **异步并行 Agent Loop** | 原生 `asyncio` 驱动，单轮多 `tool_use` 经 `asyncio.gather` 并发执行并严格按原始顺序回填（同文件并发写自动串行防覆盖），单个工具异常自动隔离；支持 `edit_file` 批量 `edits`/`replace_all`、实时 Token / 推理链流式输出、随时 **Stop** 中断，以及 `AUTO` 模式下未完成 todo 自动续跑（带 `auto_continue_max` 与暂停原因提示）。 |
 | **原生 Cockpit 驾驶舱** | 内置 `cockpit` 插件（默认启用）：顶部支持按项目筛选、历史会话检视与 3s 级自动刷新；SVG 上下文环形仪表盘 + 5 段悬浮构成明细 + 一键 `/compact`；精确解析缓存读写（含 `cacheCreationInputTokens` / `ephemeral_*`）与中转站实付 `cost`（支持按 profile 切换计费来源），将摘要/标题/`/btw`/router 等辅助调用独立记账；TTFT / 均值 / P95 延迟与 `tok/s` 近 24 轮趋势图及跨会话今日 / 7 日消费统计。 |
 | **CLI 终端模式（Rich REPL & 单次执行）** | 零浏览器依赖的终端交互模式（`codelet` 或 `python -m codelet`），支持交互式 REPL 与单次命令行任务（`codelet "任务描述"`），完整复用核心 `AgentLoop`、流式输出、diff 审批、`--mode` / `--effort` / `--profile` / `--resume` / `--trace` 及绝大多数 `/slash` 命令，适合 SSH 远程开发、纯终端工作流与脚本集成；与 Web / 桌面端共享 `~/.codelet/` 配置、会话与定时任务列表。 |
-| **桌面客户端与三栏工作台** | 提供 **Windows 独立桌面版**（Electron + 内置 PyInstaller 后端，零 Python 环境开箱即用）：支持关闭窗口询问（托盘 / 退出）、开机静默自启（`--hidden` 托盘常驻）、可选 Windows 定时唤醒（`CodeletAutoWake`）、右键 **Open with codelet**、`electron-updater` 实时进度自动更新与 CI 门禁发布；支持用户级通用定时任务（Cron / 固定间隔 / 一次性提醒 + 错点补跑宽限与右侧 `Schedules` 卡片面板）；每个会话拥有独立工作目录与消息/工具时间戳；左下角四分区 **设置中心（通用 / 模型与接口 / 插件 / 关于）**，支持启动视图（恢复上次会话 / 空白主界面）、中英双语即时切换、Agent/上下文/SubAgent 参数调优、Windows DPAPI 加密存储 API Key 与插件密钥。 |
+| **桌面客户端与三栏工作台** | 提供 **Windows 独立桌面版**（Electron + 内置 PyInstaller 后端，零 Python 环境开箱即用）：支持 4 套内置配色与排印预设（**暖曜石与纸感**默认 / 石墨靛蓝 / 北欧雾蓝 / 鼠尾草工作室，同步标题栏与启动页）及 4 档对话字号、历史按天自动折叠与全文搜索（`Ctrl+Shift+F`）、消息复制/编辑重发/分叉、>25 行代码块折叠与 Wrap、图片 Lightbox 预览、关闭窗口询问（托盘 / 退出）、开机静默自启（`--hidden`）、可选 Windows 定时唤醒（`CodeletAutoWake`）、右键 **Open with codelet**、`electron-updater` 实时进度自动更新；支持用户级定时任务（Cron / 固定间隔 / 一次性提醒 + 右侧 `Schedules` 面板）与四分区 **设置中心（通用 / 模型与接口 / 插件 / 关于）**，支持花费与轻量模型路由（`compact_model` / `subagent_model` / `aux_model`）及 Windows DPAPI 加密存储 API Key 与插件密钥。 |
 | **`/btw` 隔离侧栏问答** | 独立上下文旁路提问面板（Web 右侧 `Side /btw` Tab + CLI `/btw`），支持直接粘贴、选择或拖入图片与文本文件，可附带主对话只读快照但**绝不污染主上下文**，即使主回合正在运行中也可以并发提问。 |
 | **动态模型目录与多 Provider** | 自动从 OpenAI 兼容端点（`GET /v1/models`）拉取最新模型目录并本地 TTL 缓存（默认 24h），带搜索、厂商分组、上下文窗口 / 价格 / Vision / Reasoning 能力标签与一键刷新；定价与上下文上限自动同步到遥测与压缩预算。 |
 | **四层上下文压缩与 SubAgent** | L0 超长输出落盘 → L1 保留区防震荡零 LLM 清理旧工具结果 → L2 七节结构化滚动摘要（归档完整 UI 历史、对话页折叠展示不丢前文，保留 todo 与最新任务）→ L3 保持 `tool_use/tool_result` 配对的硬上限（默认 400 条）；`task` 并行子代理支持在通用设置调整步数/深度/摘要上限，耗尽步数时自动触发无工具汇总防止空返回。 |
@@ -107,7 +107,7 @@ codelet 采用清晰的两层能力架构，左侧栏直观分区、全部支持
 | **`mcp`** | 可选 | `mcp__<server>__*` · `✦ mcp-usage` · `/mcp` · `◫ MCP` | 零外部依赖 MCP 桥接（支持 `stdio` 本地子进程与 `http`/SSE），卸载自动清理子进程 |
 | **`rag`** | 可选 | `search_docs` · `✦ workspace-research` · `/rag` | 本地纯 Python BM25 全文检索（无外部 embedding API 依赖） |
 | **`memory`** | 可选 | `memory` · `✦ memory-hygiene` · `/memory` | 跨会话有类型 Markdown 记忆（项目级 / 用户级），按 key 覆写、拒存密钥 |
-| **`evolve`** | 可选 | `create_tool` · `create_plugin_pack` · `/evolve` | 自进化与 Creator 模式：现场编写单工具或完整目录型插件包并原地热挂载 |
+| **`evolve`** | 可选 | `create_tool` · `create_plugin_pack` · `experience` · `/evolve` | 自进化与经验闭环：热挂载自建工具/插件包（失败原子回滚）、`inv`/`dom` 结构化经验库（含 SurfaceSpec 防密钥/防泄露护栏）及零成本 `/evolve audit\|reflect` 真实会话审计 |
 | **`sandbox`** | 可选 | `sandbox` | 在一次性无网络 Docker 容器中隔离执行高风险命令（挂载 `/workspace`） |
 | **`router`** | 可选 | `TurnPolicy` | 意图路由：自动将问答 / 规划类回合收紧为只读，防止擅自改文件 |
 
@@ -197,6 +197,7 @@ python -m codelet.web
 | `/schedule` | 打开右侧 `Schedules` 定时任务面板（Web / 桌面端；CLI 可直接对话调用 `schedule_task`） |
 | `/cockpit [refresh]` · `/cost` · `/usage` | 打开 Cockpit 监控面板 / 查看会话与 7 日消费统计 |
 | `/diff` · `/todos` · `/export` | 查看 Git 变更 / 任务清单 / 导出对话为 Markdown |
+| `/evolve [exp\|audit [N]\|reflect]` | 查看经验卡与自进化工具 / 零成本审计真实会话 / 生成反思简报（需启用 `evolve`） |
 | `/tools` · `/skills` · `/commands` · `/sessions` · `/resume <id>` | 查看能力集与会话管理 |
 
 ---
@@ -253,6 +254,8 @@ codelet/
 │   ├── telemetry.py                   # Token / 缓存读写 / TTFT / P95 / tok/s / 中转站实付成本统计
 │   ├── secret_store.py                # 跨平台加密密钥库（Windows DPAPI / Keychain / 0600 文件）与输出脱敏
 │   ├── workspace.py                   # 会话级工作目录隔离（ContextVar，防止多会话并发窜目录）
+│   ├── experience.py / harness_surface.py # 结构化经验库（inv/dom）与 SurfaceSpec 护栏
+│   ├── session_audit.py               # 零 LLM 成本真实会话过程审计与反思简报生成
 │   ├── events.py                      # AgentSink 协议（CLI 与 Web 解耦边界）
 │   ├── llm/                           # Anthropic / OpenAI-compat 客户端与动态 ModelCatalog
 │   ├── plugins/                       # Plugin API v4（base / runtime / app / loader）与 7 个内置插件
@@ -264,9 +267,9 @@ codelet/
 │   └── web/                           # FastAPI + WebSocket 后端（含 managed 后台值守会话）与零构建链三栏前端
 ├── desktop/                           # Electron Windows 桌面客户端（DPAPI 密钥库 / 托盘 / 实时进度更新 / 打包脚本）
 ├── scripts/                           # 版本同步校验脚本（bump-version.py）等工程工具
-├── evals/                             # 本地任务评测、压缩保留评测、记忆/路由评测、SWE-bench Lite 适配器
-├── docs/                              # 架构图、时序图、技术细节、插件架构、发版指南与面试 Q&A
-└── tests/                             # 467 项单元与 WebSocket 端到端测试
+├── evals/                             # 本地任务评测、压缩/记忆/路由评测、离线 Harness 优化器（harness_opt）、SWE-bench Lite 适配器
+├── docs/                              # 完整使用手册、架构图、时序图、技术细节、插件架构、评测与发版指南
+└── tests/                             # 554 项单元与 WebSocket 端到端测试（+ 11 项 Node 前端回归测试）
 ```
 
 ---
@@ -274,11 +277,18 @@ codelet/
 ## 评测与测试
 
 ```bash
-# 运行全部单元与端到端集成测试（467 passed）
+# 运行全部单元与端到端集成测试（554 passed）
 pytest -q
+
+# 运行前端交互与历史折叠回归测试（11 passed）
+node --test tests/history_rollover.test.cjs tests/plugin_panel_refresh.test.cjs
 
 # 校验多文件版本号一致性（CI 每次 push/PR 自动检查）
 python scripts/bump-version.py --check
+
+# 零成本审计近期真实会话 / 运行离线 Harness 优化器冒烟测试
+python -m evals.session_audit --recent 10
+python -m evals.harness_opt --dry-run --max-tasks 2
 
 # 运行本地执行式任务评测（evals/tasks/*.yaml）
 python -m evals.runner
@@ -287,7 +297,7 @@ python -m evals.runner
 python -m evals.swebench.run_swebench --gold --limit 5
 ```
 
-- **全量回归测试**：`467 passed`（覆盖核心 Loop、权限与 AUTO 自动续跑、批量编辑与同文件写串行、L0–L3 压缩与归档、中转站 Token/费用核算、模型目录、设置中心、Cockpit、MCP stdio 桥接、Plugin API v2/v3/v4、DPAPI 加密密钥脱敏、程序级后台值守会话与工作区隔离、Windows 并发原子写重试、Plan 交互澄清与划线批注、`/btw` 多模态附件、GitHub Skill 安装器与 WebSocket 端到端流程）。
+- **全量回归测试**：`554 passed`（pytest）+ `11 passed`（Node），覆盖核心 Loop、权限与 AUTO 自动续跑、批量编辑与同文件写串行、L0–L3 压缩与归档、历史按天折叠与全文搜索、中转站 Token/费用核算、模型目录、设置中心、Cockpit、MCP stdio 桥接、Plugin API v2/v3/v4、DPAPI 加密密钥脱敏、程序级后台值守会话与工作区隔离、Windows 并发原子写重试、Plan 交互澄清与划线批注、`/btw` 多模态附件、结构化经验库与 SurfaceSpec 护栏、真实会话审计与离线 Harness 优化器。
 - **专项评测成果**：上下文结构化压缩保留率 `59/60`（摘要输入省约 80%）；跨会话记忆纠偏遵守率 `3/20 → 19/20`；意图路由误改率 `1/16 → 0/16`；SWE-bench Lite 实测详见 [`evals/swebench/README.md`](./evals/swebench/README.md)。
 
 ---
@@ -296,6 +306,7 @@ python -m evals.swebench.run_swebench --gold --limit 5
 
 | 文档 | 内容 |
 | :--- | :--- |
+| [docs/user-manual.md](./docs/user-manual.md) | 完整使用手册（桌面端 / Web 工作台 / CLI / 主题 / 插件 / 自进化） |
 | [USAGE.md](./USAGE.md) | Windows + miniconda 实操指南与常见排坑 |
 | [docs/architecture.md](./docs/architecture.md) | 模块责任划分与扩展点 |
 | [docs/plugin-architecture.md](./docs/plugin-architecture.md) | Plugin API v2–v4、两层能力集与七大内置插件详解 |

@@ -1,6 +1,6 @@
 # codelet 使用说明（CLI 终端模式 & 本地 Web）
 
-> Windows + miniconda 环境下的实操指南，重点介绍 **CLI 终端模式**（交互式 REPL 与单次命令）及本地 Web 启动方式。codelet 的 CLI、Web 与 Windows 桌面客户端共用同一套核心引擎、`~/.codelet/` 配置与会话存档。桌面端安装包与完整特性见 [README.md](README.md)。
+> Windows + miniconda 环境下的实操指南，重点介绍 **CLI 终端模式**（交互式 REPL 与单次命令）及本地 Web 启动方式。codelet 的 CLI、Web 与 Windows 桌面客户端共用同一套核心引擎、`~/.codelet/` 配置与会话存档。桌面端、三栏工作台、4 套配色方案与自进化经验库等**完整使用手册**见 [docs/user-manual.md](docs/user-manual.md)。
 
 ## 1. 启动前（每次开新终端）
 
@@ -74,6 +74,7 @@ python -m codelet.web   # 启动本地三栏 Web 工作台
 /usage  /cost                       当前会话及跨会话 token / 成本统计
 /profile                            当前激活的 LLM (provider, model, base_url)
 /todos                              查看任务清单
+/evolve [exp|audit [N]|reflect]     查看自进化工具/经验库、零成本会话审计或生成反思简报（需启用 evolve）
 /sessions  /resume <id>  /save      会话列表 / 恢复 / 手动存档
 /quit                               退出
 ```
@@ -139,6 +140,8 @@ python -m codelet --no-stream "..."      # 等整段生成完再一次性输出
 
 ```powershell
 pytest -q                                       # 跑测试
+python -m evals.session_audit --recent 10       # 零 LLM 成本审计近期真实会话过程指标
+python -m evals.harness_opt --dry-run           # 离线 Harness 优化器冒烟测试（不改主仓）
 python -m codelet --no-telemetry "..."   # 关掉成本面板
 python -m codelet --no-persist "..."     # 不自动存会话
 ```
