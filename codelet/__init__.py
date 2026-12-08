@@ -1,3 +1,3 @@
 """codelet -- enhanced fork with subagent / parallel / skill systems."""
 
-__version__ = "0.1.26"
+__version__ = "0.1.27"
