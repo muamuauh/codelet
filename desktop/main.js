@@ -354,8 +354,8 @@ function createWindow() {
   const bounds = clampBounds(saved.bounds);
   const iconFile = process.platform === "win32" ? "icon.ico" : "icon.png";
   const isDark = nativeTheme.shouldUseDarkColors;
-  const initBg = isDark ? "#131418" : "#f7f7f9";
-  const initSym = isDark ? "#b0b2be" : "#52525b";
+  const initBg = isDark ? "#141311" : "#f3efe9";
+  const initSym = isDark ? "#aba498" : "#5f5a52";
 
   mainWindow = new BrowserWindow({
     ...bounds,

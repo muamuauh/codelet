@@ -5838,10 +5838,27 @@ function collectPluginSettingsForm(plugin) {
 
 function setAboutFeedback(msg, kind = "") { setBoxFeedback("st-about-feedback", msg, kind); }
 
+const VALID_PALETTES = new Set(["warm", "indigo", "nordic", "sage"]);
+
+function applyPalette(pal) {
+  const v = VALID_PALETTES.has(pal) ? pal : "warm";
+  if (v === "warm") {
+    delete document.documentElement.dataset.palette;
+  } else {
+    document.documentElement.dataset.palette = v;
+  }
+  const sel = $("st-gen-palette");
+  if (sel) sel.value = v;
+}
+
 function populateGeneralSettings(gen) {
   const g = gen || {};
   const savedTheme = (() => { try { return localStorage.getItem("codelet_theme"); } catch (_) { return null; } })();
   if ($("st-gen-theme")) $("st-gen-theme").value = (savedTheme === "dark" || savedTheme === "light") ? savedTheme : "system";
+  const savedPal = (() => { try { return localStorage.getItem("codelet_palette"); } catch (_) { return null; } })();
+  const effPal = VALID_PALETTES.has(g.color_palette) ? g.color_palette : (VALID_PALETTES.has(savedPal) ? savedPal : "warm");
+  try { localStorage.setItem("codelet_palette", effPal); } catch (_) {}
+  applyPalette(effPal);
   if (g.language && (g.language === "zh" || g.language === "en")) {
     try { localStorage.setItem("codelet_lang", g.language); } catch (_) {}
     if (g.language !== currentLang) applyLanguage(g.language);
@@ -6547,6 +6564,24 @@ $("st-gen-theme")?.addEventListener("change", () => {
   applyTheme(val === "system" ? null : val);
 });
 
+$("st-gen-palette")?.addEventListener("change", async () => {
+  const raw = $("st-gen-palette").value;
+  const val = VALID_PALETTES.has(raw) ? raw : "warm";
+  try { localStorage.setItem("codelet_palette", val); } catch (_) {}
+  applyPalette(val);
+  try {
+    const r = await (await fetch("/api/settings/general", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ color_palette: val }),
+    })).json();
+    if (r && r.ok) {
+      settingsState = r;
+      setGeneralFeedback("✓ 配色方案已切换并保存", "ok");
+    }
+  } catch (_) {}
+});
+
 $("st-gen-lang")?.addEventListener("change", async () => {
   const val = $("st-gen-lang").value === "en" ? "en" : "zh";
   try { localStorage.setItem("codelet_lang", val); } catch (_) {}
@@ -6655,6 +6690,7 @@ $("st-gen-save")?.addEventListener("click", async () => {
     }
     const payload = {
       language: langVal,
+      color_palette: ($("st-gen-palette") && VALID_PALETTES.has($("st-gen-palette").value)) ? $("st-gen-palette").value : "warm",
       startup_view: startupViewVal,
       close_behavior: closeVal,
       windows_wake: windowsWakeVal,

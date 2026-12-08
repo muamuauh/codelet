@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>codelet</title>
-  <script>(function(){try{var t=localStorage.getItem("codelet_theme");if(t==="dark"||t==="light")document.documentElement.dataset.theme=t;}catch(_){}})();</script>
+  <script>(function(){try{var t=localStorage.getItem("codelet_theme");if(t==="dark"||t==="light")document.documentElement.dataset.theme=t;var p=localStorage.getItem("codelet_palette");if(p==="warm"||p==="indigo"||p==="nordic"||p==="sage")document.documentElement.dataset.palette=p;}catch(_){}})();</script>
   <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
@@ -801,6 +801,15 @@
                   <option value="system" data-i18n="st.gen.theme_sys">跟随系统</option>
                   <option value="light" data-i18n="st.gen.theme_light">浅色 (Light)</option>
                   <option value="dark" data-i18n="st.gen.theme_dark">深色 (Dark)</option>
+                </select>
+              </div>
+              <div class="st-opt-row">
+                <div class="st-opt-info"><b>配色与字体方案</b><small>切换内置视觉风格与字体排印（立即生效并自动保存）</small></div>
+                <select id="st-gen-palette" class="st-input st-opt-ctl">
+                  <option value="warm">暖曜石与纸感（默认）</option>
+                  <option value="indigo">石墨靛蓝（工程极简）</option>
+                  <option value="nordic">北欧雾蓝（低饱和护眼）</option>
+                  <option value="sage">鼠尾草工作室（柔和品牌绿）</option>
                 </select>
               </div>
               <div class="st-opt-row">

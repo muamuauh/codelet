@@ -3114,8 +3114,11 @@ def create_app(
         language = lang_raw if lang_raw in ("zh", "en") else "zh"
         qmb_raw = str(settings.get("queued_message_behavior") or "queue").strip().lower()
         queued_message_behavior = qmb_raw if qmb_raw in ("queue", "immediate") else "queue"
+        pal_raw = str(settings.get("color_palette") or "warm").strip().lower()
+        color_palette = pal_raw if pal_raw in ("warm", "indigo", "nordic", "sage") else "warm"
         general_view = {
             "language": language,
+            "color_palette": color_palette,
             "close_behavior": close_behavior,
             "queued_message_behavior": queued_message_behavior,
             "max_turns": int(settings.get("max_turns") or c.max_turns),
@@ -3354,6 +3357,11 @@ def create_app(
             if lang_val not in ("zh", "en"):
                 return JSONResponse({"ok": False, "error": f"Invalid language: {lang_val}"}, status_code=400)
             user_raw["language"] = lang_val
+        if "color_palette" in body and body["color_palette"] not in (None, ""):
+            pal_val = str(body["color_palette"]).strip().lower()
+            if pal_val not in ("warm", "indigo", "nordic", "sage"):
+                return JSONResponse({"ok": False, "error": f"Invalid color_palette: {pal_val}"}, status_code=400)
+            user_raw["color_palette"] = pal_val
         if "queued_message_behavior" in body and body["queued_message_behavior"] not in (None, ""):
             qmb_val = str(body["queued_message_behavior"]).strip().lower()
             if qmb_val not in ("queue", "immediate"):
