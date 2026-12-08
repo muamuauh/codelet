@@ -21,12 +21,31 @@ from __future__ import annotations
 
 from ... import workspace as _ws
 
+import difflib
 import keyword
 import re
+import shutil
 import textwrap
 from pathlib import Path
 from typing import Any
 
+from ...experience import (
+    CONFIDENCES,
+    DEFAULT_PROJECT_DIR as DEFAULT_EXP_PROJECT_DIR,
+    DEFAULT_USER_DIR as DEFAULT_EXP_USER_DIR,
+    SCOPES as EXP_SCOPES,
+    ExperienceEntry,
+    ExperienceLibrary,
+    normalize_key,
+    render_card,
+    validate_entry,
+)
+from ...harness_surface import (
+    DEFAULT_SURFACE,
+    contains_secret,
+    find_grader_leakage,
+    validate_skill_metadata,
+)
 from ...plugins.base import PluginContext
 from ...tools.base import Tool, ToolResult
 
@@ -35,10 +54,7 @@ DEFAULT_DIR = ".codelet/evolved"
 # Names the agent must not clobber via create_tool -- the meta-tool itself and the
 # core capabilities the loop depends on. (Overriding e.g. `bash` is a job for a
 # deliberate plugin, not an in-conversation improvisation.)
-PROTECTED_NAMES = {
-    "create_tool", "create_plugin_pack", "bash", "read_file", "write_file", "edit_file",
-    "glob", "grep", "task", "skill", "todo_write", "web_fetch", "install_skill",
-}
+PROTECTED_NAMES = set(DEFAULT_SURFACE.protected_tools)
 
 _FILE_HEADER = '''"""Evolved tool `{name}`, authored by codelet's self-evolution.
 
@@ -219,6 +235,12 @@ class CreateToolTool(Tool):
             return f"Error: '{name}' is a protected core tool and cannot be created/overridden."
         if not overwrite and (self._dir / f"{name}.py").exists():
             return f"Error: a tool named '{name}' already exists; pass overwrite=true to replace it."
+        combined = f"{description}\n{code}"
+        if contains_secret(combined):
+            return "Error: refused because tool source appears to contain a secret or credential."
+        leaks = find_grader_leakage(combined)
+        if leaks:
+            return f"Error: tool source references evaluation/grader internals ({', '.join(leaks)})."
         schema = _normalize_schema(params.get("parameters"))
         return name, description, schema, code, overwrite
 
@@ -249,6 +271,7 @@ class CreateToolTool(Tool):
 
         self._dir.mkdir(parents=True, exist_ok=True)
         path = self._dir / f"{name}.py"
+        prev_bytes = path.read_bytes() if path.exists() else None
         path.write_text(src, encoding="utf-8")
 
         if self._host is None:  # no live loop (listing registry / tests): file only
@@ -256,8 +279,19 @@ class CreateToolTool(Tool):
         try:
             added = self._host.activate_plugin_file(path)
         except Exception as exc:
+            # Roll back so a broken evolved file never lingers on disk.
+            try:
+                if prev_bytes is not None:
+                    path.write_bytes(prev_bytes)
+                elif path.exists():
+                    path.unlink()
+            except OSError:
+                pass
             return ToolResult(
-                output=f"Wrote {path} but activation failed: {exc}. It will load on next start.",
+                output=(
+                    f"Activation failed and rolled back {path.name}: {exc}. "
+                    "Fix the tool body/imports and retry."
+                ),
                 is_error=True,
             )
         added_str = ", ".join(added) or name
@@ -473,6 +507,11 @@ class CreatePluginPackTool(Tool):
                 return "Error: pass either `plugin_source` or `tools`/`command_name`, not both."
             if "PLUGIN" not in source:
                 return "Error: plugin_source must define a module-level `PLUGIN` object."
+            if contains_secret(source):
+                return "Error: plugin_source appears to contain a secret or credential."
+            leaks = find_grader_leakage(source)
+            if leaks:
+                return f"Error: plugin_source references evaluation/grader internals ({', '.join(leaks)})."
             try:
                 compile(source, f"<plugin-pack:{pack}>", "exec")
             except SyntaxError as exc:
@@ -485,6 +524,16 @@ class CreatePluginPackTool(Tool):
                 return f"Error: invalid tool identifier '{tname}'."
             if tname in PROTECTED_NAMES:
                 return f"Error: '{tname}' is a protected core tool."
+            if contains_secret(str(t.get("code") or "")):
+                return f"Error: tool '{tname}' appears to contain a secret or credential."
+        for sk in skills:
+            sk_errs = validate_skill_metadata(
+                str(sk.get("name") or ""),
+                str(sk.get("description") or ""),
+                str(sk.get("body") or ""),
+            )
+            if sk_errs:
+                return "Error: " + "; ".join(sk_errs)
         reqs = tuple(str(r).strip() for r in (params.get("requires") or []) if str(r).strip())
         if not bool(params.get("overwrite", False)) and (self._base_dir() / pack).exists():
             return f"Error: plugin pack '{pack}' already exists; pass overwrite=true to replace."
@@ -533,6 +582,13 @@ class CreatePluginPackTool(Tool):
                 return ToolResult(output=f"plugin.py failed to compile: {exc}", is_error=True)
 
         pack_dir = self._base_dir() / pack
+        backup_dir: Path | None = None
+        if pack_dir.exists():
+            backup_dir = self._base_dir() / f".{pack}.bak"
+            if backup_dir.exists():
+                shutil.rmtree(backup_dir, ignore_errors=True)
+            shutil.copytree(pack_dir, backup_dir)
+
         pack_dir.mkdir(parents=True, exist_ok=True)
         written: list[str] = []
         if src is not None:
@@ -562,19 +618,187 @@ class CreatePluginPackTool(Tool):
                 self._host.unmount_plugin(pack)
             ok, msg = self._host.mount_plugin(pack, plugin_dirs=[self._base_dir()])
             if not ok:
+                # Roll back disk state so broken plugin packs do not break future startups.
+                shutil.rmtree(pack_dir, ignore_errors=True)
+                if backup_dir is not None and backup_dir.exists():
+                    shutil.move(str(backup_dir), str(pack_dir))
+                    if bool(params.get("overwrite", False)):
+                        self._host.mount_plugin(pack, plugin_dirs=[self._base_dir()])
                 hint = ""
                 if params.get("plugin_source"):
                     hint = (f" Check that PLUGIN.name == {pack!r}, setup() does not raise, and only "
                             "stdlib/codelet imports are used (the desktop build has no numpy/pandas).")
                 return ToolResult(
-                    output=f"Created pack at {pack_dir} ({len(written)} files) but mount reported: {msg}.{hint}",
+                    output=f"Mount failed and rolled back '{pack}': {msg}.{hint}",
                     is_error=True,
                 )
+            if backup_dir is not None and backup_dir.exists():
+                shutil.rmtree(backup_dir, ignore_errors=True)
             return ToolResult(
                 output=f"Created and hot-mounted plugin pack '{pack}' ({len(written)} files at {pack_dir}).\n"
                        + self._mount_report(pack)
             )
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
         return ToolResult(output=f"Created plugin pack '{pack}' at {pack_dir} ({len(written)} files).")
+
+
+class ExperienceTool(Tool):
+    """Structured, evidence-backed experience library tool (index / view / record / delete)."""
+
+    def __init__(self, library: ExperienceLibrary) -> None:
+        self._lib = library
+
+    @property
+    def name(self) -> str:
+        return "experience"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Read or record structured, evidence-backed lessons across sessions. "
+            "Actions: 'index' (list cues), 'view' (read full card by key), "
+            "'record' (upsert card with required cue, lesson, evidence, scope='inv'|'dom'), "
+            "'delete' (remove obsolete card). "
+            "Use scope='inv' for general engineering habits and scope='dom' for project-specific facts."
+        )
+
+    def is_read_only(self, params: dict[str, Any]) -> bool:
+        return str(params.get("action") or "index").strip().lower() in ("index", "view")
+
+    @property
+    def input_schema(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["index", "view", "record", "delete"],
+                    "description": "Operation to perform.",
+                },
+                "key": {
+                    "type": "string",
+                    "description": "Short kebab/snake identifier (required for view/record/delete).",
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": list(EXP_SCOPES),
+                    "description": "'inv' (general/user-level) or 'dom' (project/domain-level).",
+                },
+                "category": {
+                    "type": "string",
+                    "description": "Optional category tag (e.g. 'coding', 'triage', 'tooling').",
+                },
+                "cue": {
+                    "type": "string",
+                    "description": "When this lesson applies (symptoms, step, tool/file pattern).",
+                },
+                "lesson": {
+                    "type": "string",
+                    "description": "Actionable guidance for future sessions.",
+                },
+                "evidence": {
+                    "type": "string",
+                    "description": "Concrete proof: session/run id, error message, or observed contrast.",
+                },
+                "confidence": {
+                    "type": "string",
+                    "enum": list(CONFIDENCES),
+                    "description": "Confidence level (default 'medium').",
+                },
+                "notes": {"type": "string", "description": "Optional extra details."},
+                "query": {"type": "string", "description": "Optional substring filter for 'index'."},
+            },
+            "required": ["action"],
+        }
+
+    def preview_diff(self, params: dict[str, Any]) -> str | None:
+        action = str(params.get("action") or "").strip().lower()
+        if action not in ("record", "delete"):
+            return None
+        key = normalize_key(str(params.get("key") or ""))
+        scope = str(params.get("scope") or "dom").strip().lower()
+        if scope not in EXP_SCOPES:
+            scope = "dom"
+        if action == "delete":
+            existing = self._lib.view(key, scope=params.get("scope"))
+            if existing is None:
+                return None
+            return f"# Delete experience card: {existing.path}\n{existing.index_line()}"
+        candidate = ExperienceEntry(
+            key=key,
+            scope=scope,
+            category=str(params.get("category") or "general"),
+            cue=str(params.get("cue") or ""),
+            lesson=str(params.get("lesson") or ""),
+            evidence=str(params.get("evidence") or ""),
+            confidence=str(params.get("confidence") or "medium"),
+            notes=str(params.get("notes") or ""),
+        )
+        if validate_entry(candidate):
+            return None
+        new_text = render_card(candidate)
+        existing = self._lib.view(key, scope=scope)
+        old_text = existing.path.read_text(encoding="utf-8", errors="replace") if (existing and existing.path and existing.path.is_file()) else ""
+        diff = "".join(difflib.unified_diff(
+            old_text.splitlines(keepends=True),
+            new_text.splitlines(keepends=True),
+            fromfile=f"{scope}/{key}.md (before)",
+            tofile=f"{scope}/{key}.md (after)",
+        ))
+        return diff or new_text
+
+    def execute(self, params: dict[str, Any]) -> ToolResult:
+        action = str(params.get("action") or "index").strip().lower()
+        if action == "index":
+            entries = self._lib.list_entries(
+                scope=params.get("scope") or None,
+                category=params.get("category") or None,
+                query=str(params.get("query") or ""),
+            )
+            if not entries:
+                return ToolResult(output="(no experience entries recorded yet)")
+            lines = [e.index_line() for e in entries]
+            return ToolResult(output="\n".join(lines))
+
+        if action == "view":
+            key = str(params.get("key") or "").strip()
+            if not key:
+                return ToolResult(output="Error: 'key' is required for action='view'.", is_error=True)
+            entry = self._lib.view(key, scope=params.get("scope") or None)
+            if entry is None:
+                return ToolResult(output=f"Experience '{key}' not found.", is_error=True)
+            return ToolResult(output=render_card(entry))
+
+        if action == "record":
+            try:
+                saved = self._lib.record(
+                    key=str(params.get("key") or ""),
+                    scope=str(params.get("scope") or "dom").strip().lower(),
+                    category=str(params.get("category") or "general"),
+                    cue=str(params.get("cue") or ""),
+                    lesson=str(params.get("lesson") or ""),
+                    evidence=str(params.get("evidence") or ""),
+                    confidence=str(params.get("confidence") or "medium").strip().lower(),
+                    notes=str(params.get("notes") or ""),
+                )
+            except ValueError as exc:
+                return ToolResult(output=f"Error: {exc}", is_error=True)
+            return ToolResult(
+                output=f"Recorded experience '{saved.key}' ({saved.scope}/{saved.category}, "
+                       f"confidence={saved.confidence}) at {saved.path}. INDEX.md rebuilt."
+            )
+
+        if action == "delete":
+            key = str(params.get("key") or "").strip()
+            if not key:
+                return ToolResult(output="Error: 'key' is required for action='delete'.", is_error=True)
+            removed = self._lib.delete(key, scope=params.get("scope") or None)
+            if not removed:
+                return ToolResult(output=f"Experience '{key}' not found.", is_error=True)
+            return ToolResult(output=f"Deleted experience '{key}' and rebuilt INDEX.md.")
+
+        return ToolResult(output=f"Error: unknown action {action!r}.", is_error=True)
 
 
 class EvolvePlugin:
@@ -583,10 +807,20 @@ class EvolvePlugin:
     def setup(self, ctx: PluginContext) -> None:
         evolved_dir = Path(str(ctx.config.get("dir") or DEFAULT_DIR))
         plugins_dir = Path(str(ctx.config["plugins_dir"])) if ctx.config.get("plugins_dir") else None
+        exp_proj = Path(str(ctx.config.get("experience_dir") or DEFAULT_EXP_PROJECT_DIR))
+        exp_user_raw = ctx.config.get("user_experience_dir")
+        exp_user = Path(str(exp_user_raw)).expanduser() if exp_user_raw else Path(DEFAULT_EXP_USER_DIR).expanduser()
+        index_max = int(ctx.config.get("always_on_max_chars") or DEFAULT_SURFACE.always_on_max_chars)
+        library = ExperienceLibrary(project_dir=exp_proj, user_dir=exp_user, index_max_chars=index_max)
+
         ctx.register_tool(CreateToolTool(ctx.host, evolved_dir))
         ctx.register_tool(CreatePluginPackTool(ctx.host, plugins_dir))
+        ctx.register_tool(ExperienceTool(library))
         ctx.add_system_prompt_section(PROMPT_SECTION)
-        ctx.register_command("evolve", lambda args: self._cmd(evolved_dir, args))
+        exp_section = library.render_prompt_section(max_chars=min(3200, index_max // 3))
+        if exp_section:
+            ctx.add_system_prompt_section(exp_section)
+        ctx.register_command("evolve", lambda args: self._cmd(evolved_dir, library, args))
         # Re-load previously evolved tools so they persist across sessions.
         self._load_existing(ctx, evolved_dir)
 
@@ -605,14 +839,41 @@ class EvolvePlugin:
                     import sys
                     print(f"[plugin] evolved tool {f.name} failed to load: {exc}", file=sys.stderr)
 
-    def _cmd(self, evolved_dir: Path, args: str) -> str:
-        if not evolved_dir.is_dir():
-            return f"[evolve] no evolved tools yet (dir: {evolved_dir})"
-        files = [f for f in sorted(evolved_dir.glob("*.py")) if not f.name.startswith("_")]
+    def _cmd(self, evolved_dir: Path, library: ExperienceLibrary, args: str) -> str:
+        parts = (args or "").strip().split()
+        sub = parts[0].lower() if parts else ""
+        if sub in ("exp", "experience"):
+            entries = library.list_entries()
+            if not entries:
+                return "[evolve] no experience cards recorded yet."
+            return f"[evolve] {len(entries)} experience card(s):\n" + "\n".join(e.index_line() for e in entries)
+
+        if sub in ("audit", "reflect"):
+            from ...session_audit import audit_recent_sessions, format_audit_markdown, format_reflect_prompt
+
+            recent = 10
+            session_id = ""
+            if len(parts) >= 2:
+                if parts[1].isdigit():
+                    recent = max(1, min(100, int(parts[1])))
+                else:
+                    session_id = parts[1]
+            report = audit_recent_sessions(recent=recent, session_id=session_id or None)
+            if sub == "audit":
+                return format_audit_markdown(report)
+            return format_reflect_prompt(report)
+
+        files = [f for f in sorted(evolved_dir.glob("*.py")) if not f.name.startswith("_")] if evolved_dir.is_dir() else []
+        exp_count = len(library.list_entries())
         if not files:
-            return f"[evolve] no evolved tools yet (dir: {evolved_dir})"
-        names = ", ".join(f.stem for f in files)
-        return f"[evolve] {len(files)} evolved tool(s) in {evolved_dir}: {names}"
+            base = f"[evolve] no evolved tools yet (dir: {evolved_dir})"
+        else:
+            names = ", ".join(f.stem for f in files)
+            base = f"[evolve] {len(files)} evolved tool(s) in {evolved_dir}: {names}"
+        return (
+            f"{base} | experience cards: {exp_count} "
+            "(subcommands: /evolve audit [N], /evolve reflect [N|session_id], /evolve exp)"
+        )
 
 
 PLUGIN = EvolvePlugin()
