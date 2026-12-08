@@ -188,7 +188,9 @@ class AppPluginHost:
         if cur is not None and cur["source"] == source and cur["mtime"] == mtime and cur["config"] == config:
             return
         if cur is not None:
-            self.stop(name, forget=False)
+            # Hot-restarting on config/source change must keep existing managed
+            # sessions alive so viewers are not left attached to a disposed agent.
+            self.stop(name, forget=False, stop_sessions=False)
         fresh = _fresh_instance(name, plugin, workspace)
         ctx = AppContext(self, name, workspace, config)
         self._starting.add(name)
@@ -207,12 +209,13 @@ class AppPluginHost:
         reg[name] = {"workspace": str(workspace), "source": source}
         self._write(reg)
 
-    def stop(self, name: str, *, forget: bool = True) -> None:
+    def stop(self, name: str, *, forget: bool = True, stop_sessions: bool = True) -> None:
         cur = self.running.pop(name, None)
         if cur is not None:
             _dispose(cur["ctx"])
-        with contextlib.suppress(Exception):
-            self.managed.stop_owner(name)
+        if stop_sessions:
+            with contextlib.suppress(Exception):
+                self.managed.stop_owner(name)
         if forget:
             reg = self._read()
             if reg.pop(name, None) is not None:

@@ -3061,11 +3061,15 @@ def create_app(
         from ..plugins.loader import apply_plugins, list_available_plugins
         from ..tools.base import ToolRegistry
         reg = ToolRegistry.default()
+        eff_plugins = dict(settings.get("plugins") or {})
+        ws_enabled = _load_workspace_state(os.getcwd()).get("plugins_enabled")
+        if isinstance(ws_enabled, list):
+            eff_plugins["enabled"] = [str(x) for x in ws_enabled if x]
         applied = None
         with contextlib.suppress(Exception):
-            applied = apply_plugins(reg, settings.get("plugins") or {})
+            applied = apply_plugins(reg, eff_plugins)
         try:
-            return list_available_plugins(settings.get("plugins") or {}, applied=applied)
+            return list_available_plugins(eff_plugins, applied=applied)
         finally:
             if applied is not None:
                 with contextlib.suppress(Exception):

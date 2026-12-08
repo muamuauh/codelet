@@ -1016,6 +1016,7 @@ class AgentLoop:
             for t in self.registry.all_tools()
         ]
 
+    @_in_workspace
     def plugins_state(self) -> list[dict[str, Any]]:
         return list_available_plugins(self.config.plugins, applied=self._applied_plugins)
 

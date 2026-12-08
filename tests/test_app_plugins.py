@@ -177,3 +177,28 @@ def test_disable_stops_app_scope_and_restart_restores_it(env):
         log = (repo / "app_starts.log").read_text(encoding="utf-8")
         assert log.count("stop") >= 2                        # restart stop + disable stop
         assert "duty" not in json.loads((env["tmp"] / "_test_app_plugins.json").read_text(encoding="utf-8"))
+
+
+def test_updating_app_plugin_config_while_viewing_managed_session_keeps_plugins_enabled(env):
+    """Regression: saving config for an app-scope plugin (e.g. quant-ops) while
+    viewing its managed session must not dispose the managed session's plugins."""
+    with TestClient(env["make_app"]()) as client:
+        with client.websocket_connect("/ws") as ws:
+            ws.receive_json()
+            info = _wait(lambda: _managed(client))[0]
+            # Wait for initial managed turn to finish so reload is not deferred by busy.
+            _wait(lambda: not _managed(client)[0]["busy"])
+            ws.send_json({"type": "resume", "id": info["id"]})
+            _until(ws, lambda f: f["type"] == "resumed")
+
+            resp = client.post(
+                "/api/settings/plugin",
+                json={"name": "duty", "config": {"mode": "auto", "note": "updated"}},
+            )
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["ok"] is True
+            by_name = {p["name"]: p for p in data["plugins"]}
+            assert by_name["duty"]["enabled"] is True
+            # Managed session stays alive (not stopped/disposed by hot config restart).
+            assert _managed(client)[0]["id"] == info["id"]
