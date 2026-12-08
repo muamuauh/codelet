@@ -1430,6 +1430,7 @@ class Connection:
             "id": ms.id,
             **page,
             "multi_day": _transcript_is_multi_day(all_ui),
+            "has_past_day": _transcript_has_past_day(all_ui),
             "is_managed": True,
             "busy": ms.busy,
             "live_events": ms.live_events(),
@@ -1993,6 +1994,7 @@ class Connection:
                 "id": session_id,
                 **page,
                 "multi_day": _transcript_is_multi_day(base_msgs),
+                "has_past_day": _transcript_has_past_day(base_msgs),
                 "is_managed": False,
                 "busy": self.busy,
                 "live_events": live_events,
@@ -2054,6 +2056,7 @@ class Connection:
             "id": session_id,
             **page,
             "multi_day": _transcript_is_multi_day(all_ui),
+            "has_past_day": _transcript_has_past_day(all_ui),
             "is_managed": bool(snapshot.get("owner")),
             "busy": False,
             "live_events": [],
@@ -2486,6 +2489,25 @@ def _transcript_is_multi_day(messages: list[dict[str, Any]]) -> bool:
     return False
 
 
+def _transcript_has_past_day(
+    messages: list[dict[str, Any]],
+    *,
+    today: tuple[int, int, int] | None = None,
+) -> bool:
+    """Return True if any timestamped message falls on a local calendar day before today."""
+    if today is None:
+        now = datetime.now()
+        today = (now.year, now.month, now.day)
+    for m in messages:
+        ts = float(m.get("ts") or 0)
+        if ts <= 0:
+            continue
+        dt = datetime.fromtimestamp(ts)
+        if (dt.year, dt.month, dt.day) < today:
+            return True
+    return False
+
+
 def _bucket_preview(text: str, limit: int = 72) -> str:
     line = " ".join(str(text or "").strip().split())
     if not line:
@@ -2514,10 +2536,16 @@ def _group_transcript_buckets(
     for idx, m in enumerate(messages):
         role = str(m.get("role") or "")
         ts = float(m.get("ts") or 0)
+        # Keep compaction/auto-continue markers inside the active bucket so a
+        # compaction triggered on a later day never splits an earlier day into
+        # out-of-order fragments (e.g. Dec-03 -> Dec-04 [1 compaction] -> Dec-03).
+        if cur is not None and role in ("compaction", "auto_continue"):
+            key = cur["key"]
+            label = cur["label"]
         # Keep a cross-midnight assistant reply in the same bucket as its
         # immediately preceding user prompt (within a 1-hour turn window) so a
         # single Q&A turn is never split across two days.
-        if (
+        elif (
             cur is not None
             and role == "assistant"
             and prev_role == "user"

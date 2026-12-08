@@ -24,6 +24,7 @@ from codelet.plugins.base import Plugin, PluginContext
 from codelet.web.server import (
     _group_transcript_buckets,
     _merge_notes,
+    _transcript_has_past_day,
     _transcript_is_multi_day,
     create_app,
 )
@@ -123,6 +124,33 @@ def test_group_transcript_buckets_day_and_week() -> None:
     assert [b["key"] for b in week_buckets] == ["undated", "2026-W48", "2026-W49"]
     assert week_buckets[1]["start_idx"] == 1 and week_buckets[1]["end_idx"] == 4
     assert week_buckets[1]["count"] == 3
+
+
+def test_transcript_has_past_day_and_compaction_does_not_split_day() -> None:
+    ts_d1 = datetime(2026, 12, 3, 21, 0).timestamp()
+    ts_d2 = datetime(2026, 12, 4, 10, 0).timestamp()
+
+    single_past_day = [
+        {"role": "user", "text": "old q", "ts": ts_d1},
+        {"role": "assistant", "text": "old a", "ts": ts_d1 + 30},
+    ]
+    assert _transcript_is_multi_day(single_past_day) is False
+    assert _transcript_has_past_day(single_past_day, today=(2026, 12, 8)) is True
+    assert _transcript_has_past_day(single_past_day, today=(2026, 12, 3)) is False
+
+    # A compaction summary created on Dec-04 sitting between archived Dec-03 turns
+    # and retained Dec-03 tail turns must stay in the Dec-03 bucket rather than
+    # creating an out-of-order 1-item Dec-04 fragment.
+    msgs_with_compaction = [
+        {"role": "user", "text": "d3 early", "ts": ts_d1},
+        {"role": "compaction", "text": "summary written next day", "ts": ts_d2},
+        {"role": "assistant", "text": "d3 retained tail", "ts": ts_d1 + 120},
+        {"role": "user", "text": "d4 fresh turn", "ts": ts_d2 + 60},
+    ]
+    buckets = _group_transcript_buckets(msgs_with_compaction, "day")
+    assert [b["key"] for b in buckets] == ["2026-12-03", "2026-12-04"]
+    assert buckets[0]["start_idx"] == 0 and buckets[0]["end_idx"] == 3
+    assert buckets[1]["start_idx"] == 3 and buckets[1]["end_idx"] == 4
 
 
 def test_buckets_and_range_rest_endpoints(tmp_path: Path, monkeypatch) -> None:

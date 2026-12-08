@@ -125,3 +125,61 @@ test('cross-midnight assistant reply stays in the prompting user turn day bucket
   assert.equal(transcript.children.length, 2);
   assert.equal(ctx.historyDays.get('2026-12-03').det.open, true);
 });
+
+test('past-day ordinary session defaults to day view with past days collapsed', async () => {
+  const { ctx, transcript, advance } = harness();
+  advance(); // 2026-12-03
+  ctx.historySessionMeta = { isManaged: false, multiDay: false, hasPastDay: true, totalMessages: 2 };
+  ctx.activeSession = 'past-single-day';
+  ctx.historyViewMode = 'day';
+  Object.assign(ctx, {
+    historyBucketsGen: 0,
+    safe: async () => ({
+      is_managed: false,
+      total_messages: 2,
+      buckets: [{ key: '2026-11-29', count: 2, msg_count: 2, note_count: 0, start_idx: 0, end_idx: 2 }],
+    }),
+    current: null, historyLoadedStart: 0, historyHasOlder: false, historyLoadingOlder: false,
+    activeMode: 'ask', toggleEmpty() {}, scroll() {},
+  });
+  vm.runInContext(app.slice(app.indexOf('async function loadBucketedHistory('), app.indexOf('function renderLoadOlderBar(')), ctx);
+  await ctx.loadBucketedHistory('past-single-day', 'day');
+  assert.equal(transcript.children.length, 1);
+  assert.equal(transcript.children[0].open, false);
+});
+
+test('appendMsgCostBadge inserts before .msg-acts without NotFoundError when .msg-copy is nested', () => {
+  const kids = [];
+  const head = {
+    children: kids,
+    querySelector(sel) {
+      if (sel === '.msg-cost') return kids.find((k) => k.cls === 'msg-cost') || null;
+      if (sel === ':scope > .msg-acts') return kids.find((k) => k.cls === 'msg-acts') || null;
+      if (sel === ':scope > .msg-copy') return kids.find((k) => k.cls === 'msg-copy') || null;
+      if (sel === '.msg-copy') return { cls: 'msg-copy', parentNode: acts }; // nested child!
+      return null;
+    },
+    insertBefore(node, ref) {
+      const idx = kids.indexOf(ref);
+      if (idx === -1) throw new Error('NotFoundError: ref is not a direct child of head');
+      node.parentNode = head;
+      kids.splice(idx, 0, node);
+      return node;
+    },
+    appendChild(node) {
+      node.parentNode = head;
+      kids.push(node);
+      return node;
+    },
+  };
+  const acts = { cls: 'msg-acts', parentNode: head };
+  kids.push({ cls: 'who', parentNode: head }, acts);
+
+  const ctx = vm.createContext({
+    currentLang: 'zh',
+    el: (tag, cls, text) => ({ tag, cls, text: text || '', title: '' }),
+  });
+  vm.runInContext(app.slice(app.indexOf('function _insertBeforeMsgActs('), app.indexOf('function finalizeAssistantTurn(')), ctx);
+  ctx.appendMsgCostBadge({ head }, 0.025);
+  assert.deepEqual(kids.map((k) => k.cls), ['who', 'msg-cost', 'msg-acts']);
+});

@@ -1260,15 +1260,20 @@ function appendToolCard(a, { name, input, output = "", is_error = false, status 
   return card;
 }
 
+function _insertBeforeMsgActs(head, node) {
+  if (!head || !node) return;
+  const anchor = head.querySelector(":scope > .msg-acts") || head.querySelector(":scope > .msg-copy");
+  if (anchor && anchor.parentNode === head) head.insertBefore(node, anchor);
+  else head.appendChild(node);
+}
+
 function appendMsgCostBadge(a, turnCost) {
   const c = Number(turnCost || 0);
   if (!a || c <= 0 || !a.head || a.head.querySelector(".msg-cost")) return;
   const costLabel = c >= 0.01 ? `$${c.toFixed(3)}` : `$${c.toFixed(4)}`;
   const costEl = el("span", "msg-cost", costLabel);
   costEl.title = currentLang === "en" ? "This turn spend" : "本轮花费";
-  const copyBtn = a.head.querySelector(".msg-copy");
-  if (copyBtn) a.head.insertBefore(costEl, copyBtn);
-  else a.head.appendChild(costEl);
+  _insertBeforeMsgActs(a.head, costEl);
 }
 
 function finalizeAssistantTurn(a, { cancelled = false, mode = "", turnCost = 0 } = {}) {
@@ -3819,7 +3824,7 @@ function appendHistoryItem(m, { container = transcript } = {}) {
 }
 
 let historyViewMode = "flat"; // "flat" | "day" | "week"
-let historySessionMeta = { isManaged: false, multiDay: false, totalMessages: 0 };
+let historySessionMeta = { isManaged: false, multiDay: false, hasPastDay: false, totalMessages: 0 };
 const historyBucketCache = new Map();
 const HISTORY_BUCKET_CACHE_MAX = 24;
 let historyBucketsGen = 0;
@@ -3850,14 +3855,14 @@ function setBucketCache(key, val) {
   }
 }
 
-function preferredHistoryMode(sid, { isManaged = false, multiDay = false } = {}) {
+function preferredHistoryMode(sid, { isManaged = false, multiDay = false, hasPastDay = false } = {}) {
   if (sid) {
     try {
       const saved = localStorage.getItem("codelet_hist_mode_" + sid);
       if (saved === "flat" || saved === "day" || saved === "week") return saved;
     } catch (_) {}
   }
-  return (isManaged || multiDay) ? "day" : "flat";
+  return (isManaged || multiDay || hasPastDay) ? "day" : "flat";
 }
 
 function saveHistoryMode(sid, mode) {
@@ -3884,7 +3889,7 @@ function localHistoryDay(date = new Date()) {
 }
 
 function managedDayHistory() {
-  return activeSession && historyDaySession === activeSession && historyViewMode === "day" && historySessionMeta.isManaged;
+  return Boolean(activeSession && historyDaySession === activeSession && historyViewMode === "day");
 }
 
 function resetHistoryDays(sid = null) {
@@ -4101,9 +4106,10 @@ async function loadBucketedHistory(sid, gran, { tailMessages = null, tailStart =
 
   buckets.forEach((b, idx) => {
     const isLatest = idx === buckets.length - 1;
-    const open = rollover ? b.key === today : isLatest;
+    const open = gran === "day" ? b.key === today : isLatest;
     const bucket = buildHistoryBucket(b, open);
     const { det, body } = bucket;
+    if (det.dataset) det.dataset.bucketKey = String(b.key || "");
     // History and live events may arrive concurrently. Replace only the history nodes.
     const boundary = document.createComment("end of persisted history");
     body.appendChild(boundary);
@@ -4117,10 +4123,15 @@ async function loadBucketedHistory(sid, gran, { tailMessages = null, tailStart =
 
     const renderList = (items) => {
       loadingNode?.remove();
+      body.querySelectorAll?.(".hist-bucket-loading").forEach((n) => n.remove());
       const frag = document.createDocumentFragment();
       items.forEach((m) => {
-        const cand = appendHistoryItem(m, { container: frag });
-        if (isLatest && cand) lastPlanCandidate = cand;
+        try {
+          const cand = appendHistoryItem(m, { container: frag });
+          if (isLatest && cand) lastPlanCandidate = cand;
+        } catch (err) {
+          console.error("[codelet] failed to render history item:", err, m);
+        }
       });
       body.insertBefore(frag, boundary);
       loaded = true;
@@ -4141,11 +4152,17 @@ async function loadBucketedHistory(sid, gran, { tailMessages = null, tailStart =
         return;
       }
       loading = true;
+      body.querySelectorAll?.(".hist-bucket-loading").forEach((n) => n.remove());
       loadingNode = el("div", "hist-bucket-loading", currentLang === "en" ? "Loading…" : "正在按需加载…");
       body.insertBefore(loadingNode, boundary);
       try {
         const res = await safe(`/api/sessions/${encodeURIComponent(sid)}/messages?start=${b.start_idx}&end=${b.end_idx}`);
-        if (!res || activeSession !== sid || gen !== historyBucketsGen) return;
+        if (activeSession !== sid || gen !== historyBucketsGen) return;
+        if (!res) {
+          const errNode = el("div", "hist-bucket-loading", currentLang === "en" ? "Failed to load — collapse and reopen to retry" : "加载失败，收起后重新展开可重试");
+          body.insertBefore(errNode, boundary);
+          return;
+        }
         const items = Array.isArray(res.messages) ? res.messages : [];
         setBucketCache(cacheKey, items);
         renderList(items);
@@ -4236,8 +4253,9 @@ function onResumed(ev) {
   historyLoadingOlder = false;
   const isManaged = Boolean(ev.is_managed || ev.managed);
   const multiDay = Boolean(ev.multi_day);
+  const hasPastDay = Boolean(ev.has_past_day);
   const totalMsgs = Number(ev.total_messages ?? (ev.messages || []).length);
-  historySessionMeta = { isManaged, multiDay, totalMessages: totalMsgs };
+  historySessionMeta = { isManaged, multiDay, hasPastDay, totalMessages: totalMsgs };
   if (typeof resetPlanReviewState === "function") resetPlanReviewState();
   if (ev.id) {
     activeSession = ev.id;
@@ -4247,7 +4265,7 @@ function onResumed(ev) {
   cockpitViewSession = "__live__";
 
   const isLiveBusy = Boolean(ev.busy);
-  historyViewMode = preferredHistoryMode(activeSession, { isManaged, multiDay });
+  historyViewMode = preferredHistoryMode(activeSession, { isManaged, multiDay, hasPastDay });
   if (totalMsgs === 0 && isManaged && historyViewMode === "day") {
     resetHistoryDays(activeSession);
     syncHistoryDay();
@@ -7817,14 +7835,8 @@ function attachPlanReview(entry) {
     }
     openInspector("plan");
   };
-  const copyBtn = entry.head.querySelector(".msg-copy");
-  if (copyBtn) {
-    entry.head.insertBefore(badge, copyBtn);
-    entry.head.insertBefore(openSideBtn, copyBtn);
-  } else {
-    entry.head.appendChild(badge);
-    entry.head.appendChild(openSideBtn);
-  }
+  _insertBeforeMsgActs(entry.head, badge);
+  _insertBeforeMsgActs(entry.head, openSideBtn);
 
   // Clicking any inline highlight jumps to the matching comment in the tray
   entry.bubble.addEventListener("click", (e) => {
