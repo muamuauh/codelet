@@ -401,9 +401,16 @@ function createWindow() {
 
   mainWindow.webContents.on("will-navigate", (event, url) => {
     if (backendOrigin && url.startsWith(backendOrigin)) return;
-    if (url.startsWith("file://")) return;
+    if (!backendOrigin && url.startsWith("file://")) return;
     event.preventDefault();
     if (isSafeHttpUrl(url)) shell.openExternal(url);
+  });
+
+  // Prevent mouse side buttons (Back/Forward) from navigating back to splash.html.
+  mainWindow.on("app-command", (event, cmd) => {
+    if (cmd === "browser-backward" || cmd === "browser-forward") {
+      event.preventDefault();
+    }
   });
 
   function hideToTray() {
@@ -508,6 +515,14 @@ async function bootBackendAndLoad() {
         saveState({ lastCachedVersion: curVer });
       }
       await mainWindow.loadURL(info.entryUrl);
+      // Drop splash.html from navigation history so Back can never return to it.
+      try {
+        if (mainWindow.webContents.navigationHistory && typeof mainWindow.webContents.navigationHistory.clear === "function") {
+          mainWindow.webContents.navigationHistory.clear();
+        } else if (typeof mainWindow.webContents.clearHistory === "function") {
+          mainWindow.webContents.clearHistory();
+        }
+      } catch (_) {}
     }
   } catch (err) {
     const msg = err && err.message ? err.message : String(err);
