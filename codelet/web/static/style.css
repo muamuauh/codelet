@@ -708,6 +708,14 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
 .note.error { color: var(--err); background: color-mix(in srgb, var(--err) 9%, transparent); }
 .note.warn { color: var(--warn); background: color-mix(in srgb, var(--warn) 9%, transparent); }
 .note.dim, .note.info { color: var(--muted); background: var(--panel-2); }
+.note.note-md { white-space: normal; padding: 14px 18px; line-height: 1.65; border: 1px solid var(--border); }
+.note.info.note-md, .note.dim.note-md { color: var(--text); background: var(--panel); }
+.note.note-md > :first-child { margin-top: 0; }
+.note.note-md > :last-child { margin-bottom: 0; }
+.note.note-md h2 { font-size: 16px; margin: 12px 0 8px; }
+.note.note-md h3 { font-size: 14.5px; margin: 12px 0 6px; color: var(--text); }
+.note.note-md table { font-size: 13px; }
+.note.note-md th, .note.note-md td { padding: 6px 10px; }
 .note.compacting { display: flex; align-items: center; justify-content: space-between; gap: 12px;
   color: var(--text); background: color-mix(in srgb, var(--accent) 8%, var(--panel));
   border: 1px solid color-mix(in srgb, var(--accent) 36%, var(--border)); }

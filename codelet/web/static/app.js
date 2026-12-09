@@ -692,6 +692,7 @@ function renderInline(src) {
   s = s.replace(/\*\*((?:[^*]|\*(?!\*))+)\*\*/g, "<strong>$1</strong>");
   s = s.replace(/~~([^~]+)~~/g, "<del>$1</del>");
   s = s.replace(/(^|[\s(\u4e00-\u9fff，。！？；：、])\*([^*\n]+)\*(?=[\s).,!?;:\u4e00-\u9fff，。！？；：、]|$)/g, "$1<em>$2</em>");
+  s = s.replace(/(^|[\s(\u4e00-\u9fff，。！？；：、])_([^_\n]+)_(?=[\s).,!?;:\u4e00-\u9fff，。！？；：、]|$)/g, "$1<em>$2</em>");
   return s.replace(/\x00C(\d+)\x00/g, (_, i) => codes[Number(i)]);
 }
 function _splitTableRow(row) {
@@ -1468,7 +1469,15 @@ function render(ev) {
         if (atBottom()) scroll();
         return;
       }
-      appendTransientNote(el("div", `note ${lvl}`, ev.message));
+      let node;
+      if (shouldRenderNoticeMarkdown(ev)) {
+        node = el("div", `note ${lvl} note-md md`);
+        node.innerHTML = renderMarkdown(ev.message || "");
+        wireCodeCopies(node);
+      } else {
+        node = el("div", `note ${lvl}`, ev.message);
+      }
+      appendTransientNote(node);
       toggleEmpty();
       if (atBottom()) scroll();
       return;
@@ -4125,6 +4134,17 @@ function appendLiveHistory(node, ts, kind, role = null) {
   }
   bucket.count.textContent = formatBucketCounts(bucket.totals);
   return bucket.body.appendChild(node);
+}
+
+function shouldRenderNoticeMarkdown(ev) {
+  if (!ev) return false;
+  if (ev.format === "markdown") return true;
+  const msg = String(ev.message || "");
+  if (!msg.includes("\n")) return false;
+  return /^#{1,6}\s+\S/m.test(msg)
+    || /^\|.+\|\s*\n\|[\s:|-]+\|/m.test(msg)
+    || /```/.test(msg)
+    || /^\s*[-*+]\s+\*\*[^*]+\*\*/m.test(msg);
 }
 
 // Append a transient UI notice/status card without fabricating a fake today day bucket
