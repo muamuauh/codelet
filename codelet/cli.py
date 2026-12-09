@@ -668,6 +668,8 @@ def _handle_slash(
     # Plugin-registered commands (run in-process; show their status string)
     plugin_result = agent.run_command(cmd, rest)
     if plugin_result is not None:
+        if cmd.lstrip("/") == "evolve" and rest.strip().lower().startswith("reflect"):
+            return True, plugin_result
         console.print(plugin_result)
         return True, None
 

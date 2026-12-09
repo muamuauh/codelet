@@ -1882,7 +1882,7 @@ class Connection:
             await self._send_cockpit(force_balance=("refresh" in rest.lower()))
             plugin_result = self.agent.run_command(name, rest)
             if plugin_result:
-                self.send({"type": "notice", "message": plugin_result, "level": "info"})
+                self.send({"type": "notice", "message": plugin_result, "level": "info", "format": "markdown"})
             self.send({"type": "turn_done"})
             return
         if name in ("cost", "usage"):
@@ -1919,7 +1919,15 @@ class Connection:
         # Plugin-registered commands run in-process and return a status string.
         plugin_result = self.agent.run_command(name, rest)
         if plugin_result is not None:
-            self.send({"type": "notice", "message": plugin_result, "level": "info"})
+            if name == "evolve" and rest.strip().lower().startswith("reflect"):
+                self.send({
+                    "type": "notice",
+                    "message": "已汇总近期会话审计证据，正在让模型提炼 INV / DOM 经验卡片与改进建议…",
+                    "level": "dim",
+                })
+                await self._on_prompt(plugin_result)
+                return
+            self.send({"type": "notice", "message": plugin_result, "level": "info", "format": "markdown"})
             self.send({"type": "turn_done"})
             return
         user_cmd = load_commands().get(name)

@@ -146,3 +146,66 @@ def test_evolve_slash_audit_and_reflect(tmp_path, monkeypatch):
     assert "20261208-120000-test" in out_audit
     out_reflect = agent.run_command("evolve", "reflect 3")
     assert "Self-Evolution Reflection Brief" in out_reflect
+
+
+def test_evolve_reflect_dispatches_to_agent_prompt(tmp_path, monkeypatch):
+    import asyncio
+    from rich.console import Console
+    from codelet.cli import _handle_slash
+    from codelet.web.server import Connection
+
+    sdir = tmp_path / "sessions"
+    sdir.mkdir()
+    snap = _sample_snapshot("20261208-120000-test")
+    (sdir / f"{snap['id']}.json").write_text(json.dumps(snap), encoding="utf-8")
+
+    import codelet.session_audit as sa
+
+    monkeypatch.setattr(sa, "SESSION_DIR", sdir)
+    monkeypatch.setattr(sa, "TOOL_ERRORS_LOG", tmp_path / "missing_err.jsonl")
+    monkeypatch.setattr(sa, "DEFAULT_USAGE_LOG", tmp_path / "missing_use.jsonl")
+
+    cfg = Config(
+        permission_mode=PermissionMode.AUTO,
+        plugins={
+            "enabled": ["evolve"],
+            "config": {
+                "evolve": {
+                    "dir": str(tmp_path / "evolved"),
+                    "experience_dir": str(tmp_path / "exp_dom"),
+                    "user_experience_dir": str(tmp_path / "exp_inv"),
+                }
+            },
+        },
+    )
+    agent = AgentLoop(config=cfg, registry=ToolRegistry(), client=_StubClient(), sink=RecordingSink())
+    console = Console(record=True)
+
+    # CLI: /evolve audit prints only; /evolve reflect returns prompt to run
+    handled_a, prompt_a = _handle_slash("/evolve audit 3", agent, console, {}, None)
+    assert handled_a is True and prompt_a is None
+    handled_r, prompt_r = _handle_slash("/evolve reflect 3", agent, console, {}, None)
+    assert handled_r is True and prompt_r is not None
+    assert "Self-Evolution Reflection Brief" in prompt_r
+
+    # Web: /evolve audit emits markdown notice; /evolve reflect calls _on_prompt
+    frames: list[dict[str, Any]] = []
+    submitted: list[str] = []
+    conn = Connection.__new__(Connection)
+    conn.agent = agent
+    conn.send = lambda f: frames.append(f)
+
+    async def _fake_on_prompt(text: str, attachments=None):
+        submitted.append(text)
+
+    conn._on_prompt = _fake_on_prompt  # type: ignore[method-assign]
+
+    asyncio.run(conn._on_slash("/evolve audit 3"))
+    assert not submitted
+    assert any(f.get("type") == "notice" and f.get("format") == "markdown" for f in frames)
+
+    frames.clear()
+    asyncio.run(conn._on_slash("/evolve reflect 3"))
+    assert len(submitted) == 1
+    assert "Self-Evolution Reflection Brief" in submitted[0]
+    assert not any(f.get("type") == "turn_done" for f in frames)
