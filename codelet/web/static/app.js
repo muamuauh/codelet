@@ -1303,6 +1303,7 @@ function render(ev) {
     case "profile": return onProfile(ev);
     case "workspace": return onWorkspace(ev);
     case "cleared":
+      setCompactingState(false);
       transcript.innerHTML = ""; current = null; activeSession = null;
       if (typeof activeQuestionCards !== "undefined") activeQuestionCards.clear();
       historyViewMode = "flat";
@@ -1448,6 +1449,13 @@ function render(ev) {
       if (atBottom()) scroll();
       return;
     }
+    case "compact_start":
+      setCompactingState(true, ev);
+      setBusy(true);
+      return;
+    case "compact_done":
+      onCompactDone(ev);
+      return;
     case "notice": {
       const lvl = ev.level || "info";
       const acm = /^auto-continue (\d+)\/(\d+): (\d+) open/.exec(ev.message || "");
@@ -1459,7 +1467,7 @@ function render(ev) {
         if (atBottom()) scroll();
         return;
       }
-      appendLiveHistory(el("div", `note ${lvl}`, ev.message), ev.ts);
+      appendTransientNote(el("div", `note ${lvl}`, ev.message));
       toggleEmpty();
       if (atBottom()) scroll();
       return;
@@ -1480,7 +1488,7 @@ function render(ev) {
           turnCost: ev.type === "turn_done" ? Number(ev.turn_cost_usd || 0) : 0,
         });
       }
-      current = null; setBusy(false);
+      current = null; if (isCompacting) setCompactingState(false); setBusy(false);
       if (ev.type === "turn_done" && ev.cost_limit_hit) {
         appendCostLimitBanner(Number(ev.turn_cost_usd || 0), Number(ev.cost_limit_usd || 0));
       } else if (ev.type === "turn_done" && ev.max_turns_hit) {
@@ -1497,7 +1505,8 @@ function render(ev) {
     case "resumed": return onResumed(ev);
     case "error": {
       if (current) { flushAssistantMarkdown(current); finalizeAssistantTurn(current, { cancelled: true }); }
-      appendLiveHistory(el("div", "note error", ev.message), ev.ts);
+      if (isCompacting) setCompactingState(false);
+      appendTransientNote(el("div", "note error", ev.message));
       current = null; setBusy(false); toggleEmpty(); scroll();
       return;
     }
@@ -1752,7 +1761,120 @@ function onExternalPrompt(ev) {
   scroll(true);
 }
 function pushNotice(message, level = "info") {
-  appendLiveHistory(el("div", `note ${level}`, message));
+  appendTransientNote(el("div", `note ${level}`, message));
+  toggleEmpty();
+  if (atBottom()) scroll();
+}
+let isCompacting = false;
+let compactStartedAt = 0;
+let compactTimer = null;
+let compactStatusEl = null;
+
+function setCompactingState(active, info = null) {
+  isCompacting = Boolean(active);
+  if (compactTimer) {
+    clearInterval(compactTimer);
+    compactTimer = null;
+  }
+  if (compactStatusEl) {
+    compactStatusEl.remove();
+    compactStatusEl = null;
+  }
+  const btn = $("ckCompactBtn");
+  if (btn) {
+    btn.disabled = isCompacting;
+    btn.classList.toggle("is-busy", isCompacting);
+    btn.textContent = isCompacting
+      ? (currentLang === "en" ? "Compacting…" : "压缩中…")
+      : "Compact";
+  }
+  document.querySelectorAll('.ck-pill[data-qcmd="/compact"]').forEach((p) => {
+    p.disabled = isCompacting;
+    p.classList.toggle("is-busy", isCompacting);
+  });
+  const ctxPill = $("ctx-pill");
+  if (ctxPill) ctxPill.classList.toggle("is-compacting", isCompacting);
+
+  if (!isCompacting) return;
+
+  compactStartedAt = Date.now();
+  const card = el("div", "note compacting");
+  card.id = "compact-status-banner";
+  const left = el("div", "compact-left");
+  left.appendChild(el("span", "compact-spin"));
+  const label = currentLang === "en" ? "Compacting context…" : "正在压缩上下文…";
+  left.appendChild(el("span", "compact-lbl", label));
+  const tok = Number(info?.before_tokens || 0);
+  const msgs = Number(info?.before_messages || 0);
+  if (tok > 0 || msgs > 0) {
+    const meta = currentLang === "en"
+      ? `${fmtCompact(tok)} tok · ${msgs} msgs`
+      : `${fmtCompact(tok)} tok · ${msgs} 条消息`;
+    left.appendChild(el("span", "compact-meta mono", meta));
+  }
+  const focus = String(info?.focus || "").trim();
+  if (focus) left.appendChild(el("span", "compact-focus", focus));
+  const elapsed = el("span", "compact-elapsed mono", "0s");
+  card.appendChild(left);
+  card.appendChild(elapsed);
+  compactStatusEl = card;
+  appendTransientNote(card);
+  toggleEmpty();
+  scroll(true);
+
+  compactTimer = setInterval(() => {
+    if (!compactStatusEl || !compactStatusEl.isConnected) {
+      clearInterval(compactTimer);
+      compactTimer = null;
+      return;
+    }
+    const secs = Math.max(0, Math.floor((Date.now() - compactStartedAt) / 1000));
+    elapsed.textContent = `${secs}s`;
+  }, 1000);
+}
+
+async function onCompactDone(ev) {
+  setCompactingState(false);
+  if (ev.cancelled) {
+    const msg = currentLang === "en" ? "Compaction cancelled." : "已取消上下文压缩。";
+    appendTransientNote(el("div", "note dim", msg));
+    toggleEmpty();
+    if (atBottom()) scroll();
+    return;
+  }
+  if (ev.error) {
+    appendTransientNote(el("div", "note error", ev.error));
+    toggleEmpty();
+    scroll();
+    return;
+  }
+  if (ev.compacted) {
+    historyBucketCache.clear();
+    const sid = activeSession;
+    const isBucketed = (historyViewMode === "day" || historyViewMode === "week") && sid;
+    if (isBucketed && (!ev.session_id || ev.session_id === sid)) {
+      await loadBucketedHistory(sid, historyViewMode);
+      if (activeSession !== sid) return;
+    }
+    const bt = Number(ev.before_tokens || 0).toLocaleString();
+    const at = Number(ev.after_tokens || 0).toLocaleString();
+    const bm = Number(ev.before_messages || 0);
+    const am = Number(ev.after_messages || 0);
+    const text = currentLang === "en"
+      ? `Compacted context: ${bt} → ${at} tok (${bm} → ${am} msgs)`
+      : `上下文已压缩：${bt} → ${at} tok（${bm} → ${am} 条消息）`;
+    const card = el("div", "note compact-done");
+    card.appendChild(el("span", "compact-ok-ic", "✓"));
+    card.appendChild(el("span", "", text));
+    appendTransientNote(card);
+    toggleEmpty();
+    scroll(true);
+    return;
+  }
+  const msg = currentLang === "en"
+    ? (ev.message || "Nothing to compact yet (conversation is short).")
+    : "对话较短，暂无需压缩。";
+  appendTransientNote(el("div", "note dim", msg));
   toggleEmpty();
   if (atBottom()) scroll();
 }
@@ -2955,7 +3077,10 @@ document.addEventListener("click", (e) => {
   if (!$("ckRingAnchor").contains(e.target)) $("ckRingAnchor").classList.remove("pinned");
 });
 $("ckLimitSelect").addEventListener("change", (e) => send({ type: "set_context_limit", limit: Number(e.target.value) }));
-$("ckCompactBtn").addEventListener("click", () => send({ type: "compact", focus: "" }));
+$("ckCompactBtn").addEventListener("click", () => {
+  if (isCompacting) return;
+  send({ type: "compact", focus: "" });
+});
 document.querySelectorAll("#ckModeSeg .seg-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
     const m = btn.dataset.mode;
@@ -2973,7 +3098,8 @@ document.querySelectorAll(".ck-pill").forEach((btn) => {
     const cmd = btn.dataset.qcmd || "";
     if (cmd === "/btw") { openInspector("btw"); return; }
     if (cmd === "/diff") { openInspector("changes"); return; }
-    if (cmd === "/compact" || cmd === "/export") { send({ type: "slash", line: cmd }); return; }
+    if (cmd === "/compact") { if (!isCompacting) send({ type: "compact", focus: "" }); return; }
+    if (cmd === "/export") { send({ type: "slash", line: cmd }); return; }
     $("input").value = cmd + " "; $("input").focus();
   });
 });
@@ -3967,6 +4093,16 @@ function appendLiveHistory(node, ts, kind, role = null) {
   return bucket.body.appendChild(node);
 }
 
+// Append a transient UI notice/status card without fabricating a fake today day bucket
+// on past-day folded sessions (and without inflating persisted message counts).
+function appendTransientNote(node) {
+  if (managedDayHistory()) {
+    const todayBucket = historyDays.get(localHistoryDay());
+    if (todayBucket) return todayBucket.body.appendChild(node);
+  }
+  return transcript.appendChild(node);
+}
+
 function renderHistoryModeBar({ bucketCount = null } = {}) {
   const host = typeof $ === "function" ? $("hist-mode-bar") : null;
   if (!host) return;
@@ -4242,6 +4378,7 @@ function renderLoadOlderBar() {
 }
 
 function onResumed(ev) {
+  setCompactingState(false);
   resetHistoryDays();
   transcript.innerHTML = ""; current = null;
   if (typeof activeQuestionCards !== "undefined") activeQuestionCards.clear();

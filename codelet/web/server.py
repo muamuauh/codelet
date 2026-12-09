@@ -1532,27 +1532,138 @@ class Connection:
             self.send({"type": "notice", "message": "wait for the current turn before compacting",
                        "level": "warn"})
             return
+        run_agent = self.agent
+        run_store = self.store
+        run_managed = self.managed
+        run_sid = run_store.id if run_store is not None else None
+        before_tokens = run_agent.context.estimate_tokens()
+        before_messages = len(run_agent.context.messages)
+        task = asyncio.current_task()
+
         self.busy = True
+        self._active_turn_task = task
+        if run_managed is not None:
+            run_managed.busy = True
+            run_managed._current = task
+            run_managed.manager.changed()
+
+        start_frame = {
+            "type": "compact_start",
+            "session_id": run_sid,
+            "focus": focus,
+            "before_tokens": before_tokens,
+            "before_messages": before_messages,
+        }
+        if run_managed is not None:
+            run_managed.sink.emit(start_frame, record=False)
+        else:
+            self.send(start_frame)
+
+        cancelled = False
         try:
-            res = await self.agent.compact_now(focus=focus)
+            res = await run_agent.compact_now(focus=focus)
             if res["compacted"]:
-                self.send({
-                    "type": "notice",
-                    "message": (
-                        f"Compacted context: {res['before_tokens']:,} → {res['after_tokens']:,} tok "
-                        f"({res['before_messages']} → {res['after_messages']} msgs)"
-                    ),
-                    "level": "info",
-                })
+                if run_managed is not None:
+                    await asyncio.to_thread(run_managed._persist)
+                elif run_store is not None and run_agent.context.messages:
+                    await asyncio.to_thread(run_store.record, run_agent)
+
+            still_fg = self.agent is run_agent
+            if not still_fg and run_sid:
+                self._bg_sessions.pop(run_sid, None)
+
+            if res["compacted"]:
+                msg = (
+                    f"Compacted context: {res['before_tokens']:,} → {res['after_tokens']:,} tok "
+                    f"({res['before_messages']} → {res['after_messages']} msgs)"
+                )
             else:
-                self.send({"type": "notice", "message": "Nothing to compact yet (conversation is short).",
-                           "level": "dim"})
-            self.send({"type": "cockpit", **self._cockpit_snapshot()})
+                msg = "Nothing to compact yet (conversation is short)."
+
+            done_frame = {
+                "type": "compact_done",
+                "session_id": run_sid,
+                "compacted": bool(res["compacted"]),
+                "summarized": bool(res.get("summarized")),
+                "cleared": int(res.get("cleared") or 0),
+                "before_tokens": int(res["before_tokens"]),
+                "after_tokens": int(res["after_tokens"]),
+                "before_messages": int(res["before_messages"]),
+                "after_messages": int(res["after_messages"]),
+                "message": msg,
+                "level": "info" if res["compacted"] else "dim",
+            }
+            if run_managed is not None:
+                run_managed.sink.emit(done_frame, record=False)
+                run_managed.sink.emit({"type": "telemetry", **run_agent.telemetry.snapshot()}, record=False)
+                if still_fg:
+                    self.send({"type": "cockpit", **self._cockpit_snapshot()})
+                if res["compacted"]:
+                    self.send({
+                        "type": "sessions_changed",
+                        "active_session_id": self.store.id if self.store is not None else None,
+                        "running_sessions": self._running_session_ids(),
+                    })
+                    run_managed.manager.changed()
+            elif still_fg:
+                self.send(done_frame)
+                self.send({"type": "telemetry", **run_agent.telemetry.snapshot()})
+                self.send({"type": "cockpit", **self._cockpit_snapshot()})
+                if res["compacted"]:
+                    self.send({
+                        "type": "sessions_changed",
+                        "active_session_id": self.store.id if self.store is not None else None,
+                        "running_sessions": self._running_session_ids(),
+                    })
+            else:
+                with contextlib.suppress(Exception):
+                    run_agent._applied_plugins.dispose_all(run_agent.registry)
+                self.send({
+                    "type": "sessions_changed",
+                    "active_session_id": self.store.id if self.store is not None else None,
+                    "running_sessions": self._running_session_ids(),
+                })
+                if res["compacted"]:
+                    label = (run_store.title if run_store and run_store.title else run_sid) or "background"
+                    self.send({"type": "notice", "message": f"后台压缩「{label}」已完成：{msg}", "level": "info"})
+        except asyncio.CancelledError:
+            cancelled = True
+            still_fg = self.agent is run_agent
+            if not still_fg and run_sid:
+                self._bg_sessions.pop(run_sid, None)
+            cancel_frame = {"type": "compact_done", "session_id": run_sid, "compacted": False, "cancelled": True}
+            if run_managed is not None:
+                run_managed.sink.emit(cancel_frame, record=False)
+            elif still_fg:
+                self.send(cancel_frame)
+            else:
+                with contextlib.suppress(Exception):
+                    run_agent._applied_plugins.dispose_all(run_agent.registry)
         except Exception as exc:
-            self.send({"type": "error", "message": f"Compact failed: {exc}"})
+            still_fg = self.agent is run_agent
+            if not still_fg and run_sid:
+                self._bg_sessions.pop(run_sid, None)
+            err_frame = {"type": "compact_done", "session_id": run_sid, "compacted": False, "error": f"Compact failed: {exc}"}
+            if run_managed is not None:
+                run_managed.sink.emit(err_frame, record=False)
+            elif still_fg:
+                self.send(err_frame)
+            else:
+                with contextlib.suppress(Exception):
+                    run_agent._applied_plugins.dispose_all(run_agent.registry)
+                label = (run_store.title if run_store and run_store.title else run_sid) or "background"
+                self.send({"type": "notice", "message": f"后台压缩「{label}」出错: {exc}", "level": "warn"})
         finally:
-            self.busy = False
-            self.send({"type": "turn_done"})
+            if run_managed is not None:
+                run_managed.busy = False
+                if run_managed._current is task:
+                    run_managed._current = None
+                run_managed.manager.changed()
+            if self.agent is run_agent:
+                self.busy = False
+                if self._active_turn_task is task:
+                    self._active_turn_task = None
+                self.send({"type": "turn_cancelled"} if cancelled else {"type": "turn_done"})
 
     async def _on_btw(
         self,
@@ -4123,7 +4234,7 @@ def create_app(
                 nsig = (nst.st_mtime_ns, nst.st_size)
             except OSError:
                 nsig = (0, len(ms.notes))
-            sig = ("managed", len(msgs), len(ts), nsig)
+            sig = ("managed", len(msgs), len(ts), ms.agent.context.compactions, nsig)
             cached = _transcript_cache_get(session_id, sig)
             if cached is not None:
                 return cached[0], cached[1], None

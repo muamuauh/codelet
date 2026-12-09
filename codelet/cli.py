@@ -581,6 +581,11 @@ def _handle_slash(
         try:
             res = asyncio.run(agent.compact_now(focus=rest.strip()))
             if res["compacted"]:
+                if session_store is not None and agent.context.messages:
+                    try:
+                        session_store.record(agent)
+                    except Exception:
+                        pass
                 console.print(
                     f"[green]Compacted:[/green] {res['before_tokens']:,} -> {res['after_tokens']:,} tok "
                     f"({res['before_messages']} -> {res['after_messages']} msgs)"

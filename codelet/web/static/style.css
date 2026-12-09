@@ -708,6 +708,26 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
 .note.error { color: var(--err); background: color-mix(in srgb, var(--err) 9%, transparent); }
 .note.warn { color: var(--warn); background: color-mix(in srgb, var(--warn) 9%, transparent); }
 .note.dim, .note.info { color: var(--muted); background: var(--panel-2); }
+.note.compacting { display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  color: var(--text); background: color-mix(in srgb, var(--accent) 8%, var(--panel));
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, var(--border)); }
+.note.compacting .compact-left { display: inline-flex; align-items: center; gap: 9px; flex-wrap: wrap; min-width: 0; }
+.note.compacting .compact-lbl { font-weight: 600; color: var(--text); }
+.note.compacting .compact-meta { font-size: 12.5px; color: var(--muted); padding: 1px 8px; border-radius: 999px;
+  background: var(--panel-2); border: 1px solid var(--border); }
+.note.compacting .compact-focus { font-size: 12.5px; color: var(--accent); max-width: 280px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.note.compacting .compact-elapsed { font-size: 12.5px; color: var(--muted); flex: none; font-variant-numeric: tabular-nums; }
+.compact-spin { width: 14px; height: 14px; flex: none; border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--accent) 25%, transparent);
+  border-top-color: var(--accent); animation: compact-rot .75s linear infinite; }
+@keyframes compact-rot { to { transform: rotate(360deg); } }
+.note.compact-done { display: flex; align-items: center; gap: 8px; color: var(--text);
+  background: color-mix(in srgb, var(--ok) 9%, var(--panel));
+  border: 1px solid color-mix(in srgb, var(--ok) 32%, var(--border)); }
+.note.compact-done .compact-ok-ic { color: var(--ok); font-weight: 700; flex: none; }
+#ctx-pill.is-compacting { border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  animation: plan-pulse 1.3s ease-in-out infinite; }
 
 /* empty state */
 .empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
@@ -989,6 +1009,8 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
 .ck-mini-btn { border: 1px solid var(--border); background: var(--panel-2); color: var(--text); border-radius: 7px;
   padding: 3px 9px; font-size: 12.5px; font-weight: 500; cursor: pointer; transition: border-color .14s, color .14s; }
 .ck-mini-btn:hover { border-color: var(--accent); color: var(--accent); }
+.ck-mini-btn.is-busy, .ck-mini-btn:disabled { opacity: .72; cursor: wait; border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); color: var(--accent); }
+.ck-pill.is-busy, .ck-pill:disabled { opacity: .6; cursor: wait; pointer-events: none; }
 .ck-src-pill { font-size: 12px; padding: 2px 8px; border-radius: 999px; background: var(--panel-2); color: var(--muted); border: 1px solid var(--border); }
 .ck-body { display: flex; flex-direction: column; gap: 11px; }
 

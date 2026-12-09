@@ -183,3 +183,26 @@ test('appendMsgCostBadge inserts before .msg-acts without NotFoundError when .ms
   ctx.appendMsgCostBadge({ head }, 0.025);
   assert.deepEqual(kids.map((k) => k.cls), ['who', 'msg-cost', 'msg-acts']);
 });
+
+test('appendTransientNote does not create a fake today bucket on past-day sessions', () => {
+  const { ctx, transcript, advance } = harness();
+  ctx.appendLiveHistory('yesterday_msg', null, 'msg_count');
+  advance(); // 2026-12-03
+  ctx.syncHistoryDay();
+  assert.equal(transcript.children.length, 1);
+  assert.equal(ctx.historyDays.has('2026-12-03'), false);
+
+  // Transient notice (e.g. compacting / compact-done) appends directly to transcript, no fake 2026-12-03 bucket.
+  ctx.appendTransientNote('compacting_banner');
+  assert.equal(ctx.historyDays.has('2026-12-03'), false);
+  assert.equal(transcript.children.length, 2);
+  assert.equal(transcript.children[1], 'compacting_banner');
+
+  // Once today has a real message bucket, transient notes go inside today without inflating count.
+  ctx.appendLiveHistory('today_real_msg', null, 'msg_count');
+  assert.equal(ctx.historyDays.get('2026-12-03').totals.count, 1);
+  ctx.appendTransientNote('today_compact_done');
+  assert.equal(ctx.historyDays.get('2026-12-03').body.children.at(-1), 'today_compact_done');
+  assert.equal(ctx.historyDays.get('2026-12-03').totals.count, 1);
+});
+

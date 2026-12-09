@@ -378,5 +378,65 @@ def test_app_context_refresh_panel_broadcasts(tmp_path: Path) -> None:
     assert frames == [{"type": "panel_refresh", "id": "quant-ops"}]
 
 
+def test_manual_compact_persists_session_and_emits_lifecycle_frames(tmp_path: Path, monkeypatch) -> None:
+    """Manual compact must persist the compacted messages + archive sidecar to disk
+    so switching away and resuming preserves the compaction, and must emit
+    compact_start / compact_done / sessions_changed frames."""
+    import asyncio
+    from codelet.persistence.session import SessionStore, load_session
+    from codelet.web.server import Connection
+
+    class _CompactStubClient(_DummyClient):
+        def chat(self, *args, **kwargs):
+            return LLMResponse(text_blocks=["Summary of earlier work."], stop_reason="end_turn")
+
+    cfg = Config(model="dummy", permission_mode=PermissionMode.AUTO, compact_keep_recent=4)
+    agent = AgentLoop(config=cfg, client=_CompactStubClient(), workspace=tmp_path)
+    # Seed 10 alternating turns (20 messages) so manual compact definitely summarizes.
+    for i in range(10):
+        agent.context.add_user_message(f"user turn {i} " + ("x" * 120))
+        agent.context.add_assistant_message([{"type": "text", "text": f"assistant reply {i} " + ("y" * 120)}])
+
+    store = SessionStore(session_id="compact-persist-test", base_dir=tmp_path)
+    store.record(agent)
+    assert len(load_session("compact-persist-test", base_dir=tmp_path)["messages"]) == 20
+
+    frames: list[dict[str, Any]] = []
+    conn = Connection.__new__(Connection)
+    conn.agent = agent
+    conn.store = store
+    conn.managed = None
+    conn.busy = False
+    conn._active_turn_task = None
+    conn._bg_sessions = {}
+    conn.send = frames.append
+    conn._cockpit_snapshot = lambda: {"context": {"used": agent.context.estimate_tokens(), "limit": 100000}}
+    conn._running_session_ids = lambda: []
+
+    asyncio.run(conn._on_compact(focus="keep API notes"))
+
+    types = [f["type"] for f in frames]
+    assert types[0] == "compact_start"
+    assert frames[0]["before_messages"] == 20
+    assert frames[0]["focus"] == "keep API notes"
+    assert "compact_done" in types
+    done = next(f for f in frames if f["type"] == "compact_done")
+    assert done["compacted"] is True
+    assert done["before_messages"] == 20
+    assert done["after_messages"] < 20
+    assert "telemetry" in types
+    assert "cockpit" in types
+    assert "sessions_changed" in types
+    assert types[-1] == "turn_done"
+    assert conn.busy is False
+
+    # Reload from disk — simulates switching to another session and switching back.
+    reloaded = load_session("compact-persist-test", base_dir=tmp_path)
+    assert len(reloaded["messages"]) == done["after_messages"]
+    assert reloaded["compactions"] == 1
+    assert len(reloaded["archived_messages"]) > 0
+
+
+
 
 
