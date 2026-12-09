@@ -6530,7 +6530,6 @@ function populateSandboxSection(sbx) {
   if ($("st-sbx-procs")) $("st-sbx-procs").value = sbx.max_processes ?? 64;
   if ($("st-sbx-domains")) $("st-sbx-domains").value = (sbx.allowed_domains || []).join("\n");
   if ($("st-sbx-extra-dirs")) $("st-sbx-extra-dirs").value = (sbx.extra_writable_dirs || []).join("\n");
-  if ($("st-sbx-active-badge")) $("st-sbx-active-badge").textContent = sbx.active_backend || "host";
   const infoEl = $("st-sbx-backends-info");
   if (infoEl && Array.isArray(sbx.available_backends)) {
     const parts = sbx.available_backends.map((b) => `${b.available ? "✓" : "×"} ${b.id} (${b.name})`);
