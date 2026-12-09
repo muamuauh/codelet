@@ -811,6 +811,35 @@ class AgentLoop:
         self._call_in_loop(lambda: submit(text, plugin))
         return True
 
+    async def plugin_confirm(
+        self,
+        plugin: str,
+        title: str,
+        preview: str,
+        *,
+        allow_automated: bool = False,
+    ) -> bool:
+        """Route a plugin's one-shot confirmation request to the host's approval UI.
+
+        Fail-closed when non-interactive (no confirm_callback) or during unattended
+        automated turns (unless allow_automated=True).
+        """
+        cb = self._confirm_callback
+        if cb is None:
+            return False
+        if not allow_automated:
+            from .plugins.runtime import current_turn_context
+            src = str(current_turn_context().get("source") or "user")
+            if src != "user":
+                return False
+        label = (title or "").strip() or f"plugin:{plugin}"
+        decision = cb(label, preview or "")
+        if inspect.isawaitable(decision):
+            decision = await decision
+        if isinstance(decision, dict):
+            return bool(decision.get("allow"))
+        return bool(decision)
+
     def plugin_refresh_panel(self, panel_id: str) -> None:
         sink = self.plugin_event_sink
         if sink is None:

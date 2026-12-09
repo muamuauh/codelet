@@ -194,6 +194,32 @@ class PluginContext:
         if callable(fn):
             fn(panel_id)
 
+    async def confirm(
+        self,
+        title: str,
+        preview: str,
+        *,
+        allow_automated: bool = False,
+    ) -> bool:
+        """Ask the user for explicit one-shot approval via the host's confirmation
+        UI (Web/Desktop approval modal or CLI prompt).
+
+        Fail-closed: returns False when no interactive confirmation callback is
+        attached, or during automated/background turns unless `allow_automated=True`.
+        """
+        fn = getattr(self.host, "plugin_confirm", None)
+        if not callable(fn):
+            return False
+        try:
+            return bool(await fn(
+                self.plugin_name,
+                str(title or ""),
+                str(preview or ""),
+                allow_automated=bool(allow_automated),
+            ))
+        except Exception:
+            return False
+
     # ------------------------------------------------------------------ v2: UI customization
 
     def set_branding(self, **fields: Any) -> None:

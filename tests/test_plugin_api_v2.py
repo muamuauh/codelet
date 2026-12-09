@@ -419,3 +419,52 @@ def test_web_plugin_branding_and_wakeup(web_client):
                 break
         else:
             raise AssertionError("no plugins frame after disabling")
+
+
+def test_plugin_confirm_capability_and_fail_closed():
+    import asyncio
+    from codelet.plugins.runtime import use_turn_context
+
+    seen: list[tuple[str, str]] = []
+    ctx_ref: list[PluginContext] = []
+
+    class GuardPlugin:
+        name = "guard"
+        def setup(self, ctx: PluginContext) -> None:
+            assert ctx.has("confirm")
+            ctx_ref.append(ctx)
+
+    async def _approve(tool: str, preview: str) -> bool:
+        seen.append((tool, preview))
+        return "ALLOW_ME" in preview
+
+    agent = AgentLoop(
+        config=Config(),
+        registry=ToolRegistry(),
+        client=_Client(),
+        sink=RecordingSink(),
+        confirm_callback=_approve,
+    )
+    apply_plugins(agent.registry, {}, extra=[GuardPlugin()], plugin_dirs=[], host=agent)
+    ctx = ctx_ref[0]
+
+    # Interactive user turn -> delegates to confirm_callback
+    assert asyncio.run(ctx.confirm("🛡 guard confirm", "ALLOW_ME\n+line")) is True
+    assert seen[-1] == ("🛡 guard confirm", "ALLOW_ME\n+line")
+    assert asyncio.run(ctx.confirm("🛡 guard confirm", "DENY_ME")) is False
+
+    # Automated background turn -> fail-closed unless allow_automated=True
+    with use_turn_context(source="cron", permission_mode="auto"):
+        assert asyncio.run(ctx.confirm("🛡 guard confirm", "ALLOW_ME")) is False
+        assert asyncio.run(ctx.confirm("🛡 guard confirm", "ALLOW_ME", allow_automated=True)) is True
+
+    # Non-interactive host (no confirm_callback) -> fail-closed
+    agent_headless = AgentLoop(
+        config=Config(),
+        registry=ToolRegistry(),
+        client=_Client(),
+        sink=RecordingSink(),
+        confirm_callback=None,
+    )
+    ctx_headless = PluginContext(agent_headless.registry, host=agent_headless, plugin_name="guard")
+    assert asyncio.run(ctx_headless.confirm("🛡 guard confirm", "ALLOW_ME")) is False

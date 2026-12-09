@@ -50,6 +50,7 @@ CAPABILITIES: frozenset[str] = frozenset({
     "panel_auto_refresh",  # ctx.register_panel(..., auto_refresh_seconds=...)
     "sessions",        # app.session(key, workspace=...): a plugin-owned managed conversation
     "turn_context",    # current_turn_context(): turn source & active permission_mode
+    "confirm",         # await ctx.confirm(title, preview) -> bool (interactive approval modal)
 })
 
 
