@@ -226,6 +226,7 @@ class Config:
     allowed_commands: list[str] = field(default_factory=lambda: [
         "ls", "dir", "cat", "head", "tail", "wc", "find", "grep", "rg",
         "git status", "git diff", "git log", "git branch",
+        "python -m pytest", "pytest", "node --test",
         "echo", "pwd", "which", "where", "date",
     ])
     denied_patterns: list[str] = field(default_factory=lambda: [

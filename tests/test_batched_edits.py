@@ -131,7 +131,7 @@ def test_same_file_writes_run_in_order_other_files_in_parallel(tmp_path):
     reg = ToolRegistry()
     reg.register(tool)
     agent = AgentLoop(config=Config(permission_mode=PermissionMode.AUTO), registry=reg,
-                      client=_NoLLM(), sink=NullSink())
+                      client=_NoLLM(), sink=NullSink(), workspace=tmp_path)
     a, b = str(tmp_path / "a.py"), str(tmp_path / "b.py")
     calls = [
         ToolCall(id="1", name="edit_file", input={"path": a, "tag": "a1"}),
@@ -150,7 +150,7 @@ def test_real_parallel_edits_to_one_file_are_not_lost(tmp_path):
     reg = ToolRegistry()
     reg.register(FileEditTool())
     agent = AgentLoop(config=Config(permission_mode=PermissionMode.AUTO), registry=reg,
-                      client=_NoLLM(), sink=NullSink())
+                      client=_NoLLM(), sink=NullSink(), workspace=tmp_path)
     calls = [ToolCall(id=str(i), name="edit_file",
                       input={"path": str(p), "old_string": f"{w} = {i}", "new_string": f"{w} = {i * 10}"})
              for i, w in ((1, "one"), (2, "two"), (3, "three"))]

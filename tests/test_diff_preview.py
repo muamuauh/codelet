@@ -114,7 +114,7 @@ async def test_ask_mode_rejection_blocks_write(tmp_path: Path):
                             input={"path": str(target), "content": "should-not-write"})),
         _text_resp("aborted"),
     ])
-    agent = AgentLoop(config=cfg, registry=reg, client=client, confirm_callback=deny)
+    agent = AgentLoop(config=cfg, registry=reg, client=client, confirm_callback=deny, workspace=tmp_path)
     out = await agent.run_async("go")
     assert out == "aborted"
     assert not target.exists()
@@ -140,7 +140,7 @@ async def test_ask_mode_acceptance_writes_file(tmp_path: Path):
         _text_resp("ok"),
     ])
     agent = AgentLoop(config=cfg, registry=reg, client=client,
-                      confirm_callback=lambda *_: True)
+                      confirm_callback=lambda *_: True, workspace=tmp_path)
     await agent.run_async("go")
     assert target.read_text() == "content!"
 
@@ -163,7 +163,7 @@ async def test_auto_mode_skips_confirmation(tmp_path: Path):
                             input={"path": str(target), "content": "auto-content"})),
         _text_resp("ok"),
     ])
-    agent = AgentLoop(config=cfg, registry=reg, client=client, confirm_callback=reject_all)
+    agent = AgentLoop(config=cfg, registry=reg, client=client, confirm_callback=reject_all, workspace=tmp_path)
     await agent.run_async("go")
     # Despite reject_all, AUTO mode skips the confirm step entirely.
     assert confirm_calls == []

@@ -199,7 +199,7 @@ class AgentLoop:
         self.trajectory: Trajectory | None = trajectory
         self._last_cost: float | None = None
         self.registry = registry or ToolRegistry.default()
-        self.permission_gate = PermissionGate(self.config)
+        self.permission_gate = PermissionGate(self.config, workspace=self.workspace)
         # Wire live sandbox config into BashTool so runtime sandbox toggles apply immediately.
         _bash_tool = self.registry.get("bash")
         if _bash_tool is not None and hasattr(_bash_tool, "set_sandbox_provider"):

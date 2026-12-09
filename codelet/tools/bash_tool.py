@@ -91,7 +91,7 @@ def resolve_shell() -> tuple[str, str | None]:
     return res
 
 
-def _pwsh_argv(exe: str, command: str) -> list[str]:
+def _pwsh_argv(exe: str, command: str, cwd: str | os.PathLike[str] | None = None) -> list[str]:
     """-EncodedCommand (base64 UTF-16LE) sidesteps every quoting rule between
     Python, CreateProcess and PowerShell's own parser."""
     # A command that starts with a quoted path ("C:\\Program Files\\x.exe" -v) is a
@@ -99,7 +99,11 @@ def _pwsh_argv(exe: str, command: str) -> list[str]:
     # from every other shell, so fix it here rather than fail the step.
     if command.lstrip()[:1] in ("'", '"'):
         command = "& " + command.lstrip()
-    script = _PWSH_PRELUDE + command + _PWSH_EPILOGUE
+    cd_line = ""
+    if cwd is not None:
+        lit = str(cwd).replace("'", "''")
+        cd_line = f"try {{ Set-Location -LiteralPath '{lit}' -ErrorAction Stop }} catch {{}}\n"
+    script = _PWSH_PRELUDE + cd_line + command + _PWSH_EPILOGUE
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     # -OutputFormat Text: with redirected pipes pwsh otherwise serialises the
     # error stream as CLIXML, which the model cannot read.
@@ -292,11 +296,12 @@ class BashTool(Tool):
             # internal `_sandbox_bypass_approved` flag set by AgentLoop after user approval.
             bypass = bool(params.get("_sandbox_bypass_approved"))
             backend = resolve_backend(sbx_cfg, bypass=bypass)
-            argv = _pwsh_argv(exe, command) if (kind == "pwsh" and exe) else None
+            cwd = _ws.current()
+            argv = _pwsh_argv(exe, command, cwd=cwd) if (kind == "pwsh" and exe) else None
 
             res = backend.run(
                 command,
-                cwd=_ws.current(),
+                cwd=cwd,
                 env=child_env,
                 config=sbx_cfg,
                 timeout=120.0,

@@ -27,9 +27,10 @@ _FILE_TOOL_PATH_ARG: dict[str, tuple[str, str]] = {
 
 
 class PermissionGate:
-    def __init__(self, config: Config, decision_client: Any = None) -> None:
+    def __init__(self, config: Config, decision_client: Any = None, workspace: Any = None) -> None:
         self.config = config
         self.decision_client = decision_client
+        self.workspace = workspace
 
     def check(self, tool: Tool, params: dict[str, Any], *, defer_confirm: bool = False) -> ToolResult | None:
         """Return a ToolResult with is_error=True if denied, otherwise None.
@@ -76,6 +77,7 @@ class PermissionGate:
                     str(raw_path),
                     mode=access_mode,  # type: ignore[arg-type]
                     sandbox=getattr(self.config, "sandbox", None),
+                    workspace=self.workspace,
                 )
                 if path_denial is not None:
                     return ToolResult(output=f"Permission denied: {path_denial}", is_error=True)

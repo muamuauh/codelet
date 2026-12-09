@@ -9,7 +9,7 @@ from typing import Any
 
 from codelet import workspace as ws
 from codelet.agent_loop import AgentLoop
-from codelet.config import Config, PermissionMode
+from codelet.config import Config, PermissionMode, SandboxConfig
 from codelet.events import NullSink
 from codelet.llm.base import LLMClient, LLMResponse, ToolCall
 from codelet.tools.base import ToolRegistry
@@ -56,8 +56,13 @@ def test_concurrent_agents_stay_in_their_own_workspaces(tmp_path, monkeypatch):
     monkeypatch.chdir(elsewhere)                       # the process cwd must not matter
 
     def mk(w: Path) -> AgentLoop:
-        return AgentLoop(config=Config(permission_mode=PermissionMode.AUTO), registry=ToolRegistry.default(),
-                         client=_Script(), sink=NullSink(), workspace=w)
+        return AgentLoop(
+            config=Config(permission_mode=PermissionMode.AUTO, sandbox=SandboxConfig(mode="off")),
+            registry=ToolRegistry.default(),
+            client=_Script(),
+            sink=NullSink(),
+            workspace=w,
+        )
 
     agent_a, agent_b = mk(a), mk(b)
 

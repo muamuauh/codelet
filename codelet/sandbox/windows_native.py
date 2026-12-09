@@ -321,6 +321,7 @@ _API_INSTANCE: _Win32API | None = None
 _ACL_LOCK = threading.Lock()
 _ACL_GRANTED_PATHS: set[str] = set()
 _ACL_PROTECTED_PATHS: set[str] = set()
+_ACTIVE_WORKSPACE_REFS: dict[str, int] = {}
 _LOGON_SID_CACHE: bytes | None = None
 _RESTRICTED_CODE_SID_CACHE: bytes | None = None
 _EVERYONE_SID_CACHE: bytes | None = None
@@ -533,21 +534,14 @@ def _ensure_workspace_acls(
     logon_sid: bytes,
     *,
     read_only: bool,
-) -> str:
-    """Prepare NTFS DACLs for the active workspace.
-
-    - `read_only`: no workspace write ACL needed (we restrict with S-1-5-12).
-    - `workspace-write`: grants the ephemeral session Logon SID write access on
-      `ws`, `sandbox_temp`, and `extra_writable`, revokes any previously granted
-      sibling workspaces so two repos never share write access simultaneously,
-      and shields `.git/hooks`, `.git/config`, and `.env` by breaking inheritance
-      and stripping ONLY the Logon SID (leaving the normal user's Full Control
-      100% untouched).
-    """
+) -> tuple[str, list[str]]:
+    """Prepare NTFS DACLs for the active workspace and acquire refcounts so
+    concurrent agents running in different workspaces never revoke each other's
+    write access mid-flight. Returns `(degraded_reason, acquired_keys)`."""
     if read_only:
-        return ""
+        return "", []
     if not _is_ntfs_volume(ws):
-        return f"volume '{ws.anchor}' is not NTFS; write isolation degraded"
+        return f"volume '{ws.anchor}' is not NTFS; write isolation degraded", []
 
     grant_dirs: list[Path] = [sandbox_temp, ws]
     for extra in extra_writable:
@@ -558,11 +552,16 @@ def _ensure_workspace_acls(
         except OSError:
             continue
 
-    desired_keys = {os.path.normcase(str(d)) for d in grant_dirs}
+    desired_keys = [os.path.normcase(str(d)) for d in grant_dirs]
+    desired_set = set(desired_keys)
+    acquired: list[str] = []
     with _ACL_LOCK:
-        # Revoke any previously granted sibling workspaces so switching workspaces
-        # (e.g. quant-agent -> quant-trading) keeps strict single-workspace write isolation.
-        stale = [p for p in list(_ACL_GRANTED_PATHS) if p not in desired_keys]
+        # Revoke only IDLE previously-granted sibling workspaces (refcount == 0)
+        # so concurrent agents in workspace A and workspace B never clobber each other.
+        stale = [
+            p for p in list(_ACL_GRANTED_PATHS)
+            if p not in desired_set and _ACTIVE_WORKSPACE_REFS.get(p, 0) <= 0
+        ]
         for old_p in stale:
             _ACL_GRANTED_PATHS.discard(old_p)
             op = Path(old_p)
@@ -572,15 +571,17 @@ def _ensure_workspace_acls(
                 except OSError:
                     pass
 
-        for d in grant_dirs:
-            key = os.path.normcase(str(d))
-            if key in _ACL_GRANTED_PATHS:
-                continue
-            try:
-                _apply_sid_ace(d, logon_sid, mode=GRANT_ACCESS)
-                _ACL_GRANTED_PATHS.add(key)
-            except OSError as exc:
-                return f"failed to set NTFS ACL on '{d}': {exc}"
+        for d, key in zip(grant_dirs, desired_keys):
+            if key not in _ACL_GRANTED_PATHS:
+                try:
+                    _apply_sid_ace(d, logon_sid, mode=GRANT_ACCESS)
+                    _ACL_GRANTED_PATHS.add(key)
+                except OSError as exc:
+                    for ak in acquired:
+                        _ACTIVE_WORKSPACE_REFS[ak] = max(0, _ACTIVE_WORKSPACE_REFS.get(ak, 1) - 1)
+                    return f"failed to set NTFS ACL on '{d}': {exc}", []
+            _ACTIVE_WORKSPACE_REFS[key] = _ACTIVE_WORKSPACE_REFS.get(key, 0) + 1
+            acquired.append(key)
 
         # Protect escape-prone subpaths inside workspace without denying the normal host user:
         # copy inherited ACEs into a protected DACL and strip ONLY the Logon SID.
@@ -595,7 +596,19 @@ def _ensure_workspace_acls(
                 _ACL_PROTECTED_PATHS.add(skey)
             except OSError:
                 pass
-    return ""
+    return "", acquired
+
+
+def _release_workspace_refs(keys: list[str]) -> None:
+    if not keys:
+        return
+    with _ACL_LOCK:
+        for k in keys:
+            nxt = _ACTIVE_WORKSPACE_REFS.get(k, 0) - 1
+            if nxt <= 0:
+                _ACTIVE_WORKSPACE_REFS.pop(k, None)
+            else:
+                _ACTIVE_WORKSPACE_REFS[k] = nxt
 
 
 def _build_env_block(env: dict[str, str]) -> ctypes.Array[ctypes.c_char]:
@@ -673,9 +686,13 @@ def run_in_windows_job(
             for idx, sb in enumerate(sid_bufs):
                 sid_arr[idx].Sid = ctypes.cast(sb, ctypes.c_void_p).value
                 sid_arr[idx].Attributes = 0
+            # Use WRITE_RESTRICTED without DISABLE_MAX_PRIVILEGE so standard
+            # SeChangeNotifyPrivilege (bypass traverse checking) stays enabled —
+            # otherwise PowerShell/tools cannot traverse parent directories like
+            # %TEMP% or user profile folders to reach the active workspace.
             ok = api.advapi32.CreateRestrictedToken(
                 h_token,
-                DISABLE_MAX_PRIVILEGE | WRITE_RESTRICTED,
+                WRITE_RESTRICTED,
                 0, None,
                 0, None,
                 len(sid_bufs), ctypes.byref(sid_arr),
@@ -800,6 +817,7 @@ class WindowsNativeSandboxBackend(SandboxBackend):
         sbx_temp.mkdir(parents=True, exist_ok=True)
 
         everyone_sid = _get_everyone_sid()
+        acquired_refs: list[str] = []
         if read_only:
             # In read-only mode, restricting with [S-1-5-12, S-1-1-0] allows CoreCLR/pwsh
             # to initialize while blocking ALL NTFS writes (including workspace) without
@@ -808,7 +826,7 @@ class WindowsNativeSandboxBackend(SandboxBackend):
             degraded = ""
         else:
             logon_sid = _get_current_logon_sid()
-            degraded = _ensure_workspace_acls(
+            degraded, acquired_refs = _ensure_workspace_acls(
                 ws, sbx_temp, cfg.extra_writable_dirs, logon_sid, read_only=False
             )
             restrict_sids = [logon_sid, everyone_sid]
@@ -843,6 +861,7 @@ class WindowsNativeSandboxBackend(SandboxBackend):
         finally:
             if proxy is not None:
                 proxy.stop()
+            _release_workspace_refs(acquired_refs)
 
         combined = (stdout or "") + ("\n" + stderr if stderr else "")
         blocked, reason = detect_sandbox_block(rc, combined, blocked_hosts)
