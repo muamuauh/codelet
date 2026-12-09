@@ -169,3 +169,22 @@ def test_windows_native_sandbox_self_test_and_timeout(tmp_path: Path, monkeypatc
     )
     assert r_to.timed_out is True
     assert r_to.returncode == 124
+
+
+def test_detect_sandbox_block_ignores_pytest_atexit_noise() -> None:
+    from codelet.sandbox.base import detect_sandbox_block
+
+    pytest_noise = (
+        "FAILED tests/test_foo.py::test_bar - ModuleNotFoundError: No module named 'codelet'\n"
+        "1 failed, 10 passed in 2.34s\n"
+        "Exception ignored in atexit callback: <function cleanup_numbered_dir at 0x00000123>\n"
+        "Traceback (most recent call last):\n"
+        "  File \".../_pytest/pathlib.py\", line 374, in cleanup_numbered_dir\n"
+        "PermissionError: [WinError 5] 拒绝访问。: 'C:\\\\Users\\\\u\\\\AppData\\\\Local\\\\Temp\\\\pytest-of-u\\\\pytest-current'\n"
+    )
+    blocked, reason = detect_sandbox_block(1, pytest_noise, [])
+    assert blocked is False, f"pytest atexit noise should not trigger sandbox block: {reason}"
+
+    real_block = "PermissionError: [WinError 5] Access is denied: 'C:\\\\outside\\\\secret.txt'"
+    blocked2, reason2 = detect_sandbox_block(1, real_block, [])
+    assert blocked2 is True and reason2

@@ -1853,14 +1853,21 @@ class AgentLoop:
 
                 if approved:
                     retry_input = dict(exec_input)
+                    short_cmd = cmd.splitlines()[0][:72] + ("…" if len(cmd.splitlines()[0]) > 72 else "")
                     if allow_domains:
                         for dom in allow_domains:
                             if dom not in self.config.sandbox.allowed_domains:
                                 self.config.sandbox.allowed_domains.append(dom)
-                        self._sink.notice(f"Sandbox allowed domain(s) {', '.join(allow_domains)} — retrying…", level="info")
+                        self._sink.notice(
+                            f"Sandbox allowed domain(s) {', '.join(allow_domains)} — retrying: {short_cmd}",
+                            level="dim",
+                        )
                     else:
                         retry_input["_sandbox_bypass_approved"] = True
-                        self._sink.notice("Retrying command on host (one-shot sandbox bypass approved)…", level="info")
+                        self._sink.notice(
+                            f"Retrying on host (one-shot sandbox bypass approved): {short_cmd}",
+                            level="dim",
+                        )
                     try:
                         result = await self._exec_with_middleware(call.name, tool, retry_input)
                     except Exception as exc:

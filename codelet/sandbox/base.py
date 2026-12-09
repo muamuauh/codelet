@@ -34,6 +34,12 @@ _SANDBOX_BLOCK_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
+_PYTEST_ATEXIT_NOISE_RE = re.compile(
+    r"Exception ignored in atexit callback:.*?cleanup_numbered_dir[\s\S]*?(?:PermissionError|WinError 5)[^\n]*",
+    re.IGNORECASE,
+)
+
+
 def detect_sandbox_block(
     returncode: int,
     output: str,
@@ -47,8 +53,9 @@ def detect_sandbox_block(
         return True, f"Outbound network blocked for: {', '.join(uniq[:5])}"
     if returncode == 0:
         return False, ""
+    cleaned = _PYTEST_ATEXIT_NOISE_RE.sub("", output or "")
     for rx, label in _SANDBOX_BLOCK_PATTERNS:
-        if rx.search(output or ""):
+        if rx.search(cleaned):
             return True, label
     return False, ""
 
