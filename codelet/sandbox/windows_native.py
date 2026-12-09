@@ -75,9 +75,10 @@ SANDBOX_DENY_WRITE_MASK = (
 )
 
 CREATE_SUSPENDED = 0x00000004
-DETACHED_PROCESS = 0x00000008
 CREATE_UNICODE_ENVIRONMENT = 0x00000400
+STARTF_USESHOWWINDOW = 0x00000001
 STARTF_USESTDHANDLES = 0x00000100
+SW_HIDE = 0
 HANDLE_FLAG_INHERIT = 0x00000001
 
 JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x00000008
@@ -322,6 +323,7 @@ _ACL_GRANTED_PATHS: set[str] = set()
 _ACL_PROTECTED_PATHS: set[str] = set()
 _LOGON_SID_CACHE: bytes | None = None
 _RESTRICTED_CODE_SID_CACHE: bytes | None = None
+_EVERYONE_SID_CACHE: bytes | None = None
 
 
 def _api() -> _Win32API:
@@ -349,6 +351,15 @@ def _get_restricted_code_sid() -> bytes:
     if _RESTRICTED_CODE_SID_CACHE is None:
         _RESTRICTED_CODE_SID_CACHE = _string_to_sid("S-1-5-12")
     return _RESTRICTED_CODE_SID_CACHE
+
+
+def _get_everyone_sid() -> bytes:
+    """World / Everyone SID (S-1-1-0): allows CoreCLR/pwsh runtime DLL loading
+    while granting zero NTFS write access to user or repository directories."""
+    global _EVERYONE_SID_CACHE
+    if _EVERYONE_SID_CACHE is None:
+        _EVERYONE_SID_CACHE = _string_to_sid("S-1-1-0")
+    return _EVERYONE_SID_CACHE
 
 
 def _get_current_logon_sid() -> bytes:
@@ -687,15 +698,16 @@ def run_in_windows_job(
 
             si = _STARTUPINFOW()
             si.cb = ctypes.sizeof(_STARTUPINFOW)
-            si.dwFlags = STARTF_USESTDHANDLES
+            si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW
+            si.wShowWindow = SW_HIDE
             si.hStdInput = h_in
             si.hStdOutput = h_out
             si.hStdError = h_err
 
-            # DETACHED_PROCESS (instead of CREATE_NO_WINDOW) avoids spawning conhost.exe,
-            # which fails DLL init (0xC0000142) under a WRITE_RESTRICTED token while still
-            # keeping the process windowless and routing stdio through STARTF_USESTDHANDLES.
-            creation_flags = CREATE_SUSPENDED | DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT
+            # Avoid CREATE_NO_WINDOW (triggers conhost 0xC0000142 under WRITE_RESTRICTED)
+            # and DETACHED_PROCESS (breaks MSIX App Execution Alias stdio inheritance for Store pwsh).
+            # STARTF_USESHOWWINDOW + SW_HIDE keeps execution completely windowless.
+            creation_flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT
             ok = api.advapi32.CreateProcessAsUserW(
                 h_use_token,
                 None,
@@ -787,17 +799,19 @@ class WindowsNativeSandboxBackend(SandboxBackend):
         sbx_temp = Path(tempfile.gettempdir()) / f"codelet-sbx-{ws_hash}"
         sbx_temp.mkdir(parents=True, exist_ok=True)
 
+        everyone_sid = _get_everyone_sid()
         if read_only:
-            # In read-only mode, restricting with S-1-5-12 blocks ALL NTFS writes
-            # everywhere (including workspace) without modifying any ACLs!
-            restrict_sids = [_get_restricted_code_sid()]
+            # In read-only mode, restricting with [S-1-5-12, S-1-1-0] allows CoreCLR/pwsh
+            # to initialize while blocking ALL NTFS writes (including workspace) without
+            # modifying any ACLs.
+            restrict_sids = [_get_restricted_code_sid(), everyone_sid]
             degraded = ""
         else:
             logon_sid = _get_current_logon_sid()
             degraded = _ensure_workspace_acls(
                 ws, sbx_temp, cfg.extra_writable_dirs, logon_sid, read_only=False
             )
-            restrict_sids = [logon_sid]
+            restrict_sids = [logon_sid, everyone_sid]
 
         child_env = dict(env)
         child_env["TEMP"] = str(sbx_temp)

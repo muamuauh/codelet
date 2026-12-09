@@ -51,11 +51,16 @@ _UNSAFE_SHELL_OPERATORS = re.compile(r"[;&<>`]|\$\(|\|\|")
 
 
 # Prepended to every pwsh command: UTF-8 both ways, no progress records, and
-# no ANSI colour codes (Select-String highlights matches with them).
-_PWSH_PRELUDE = ("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-                 "$OutputEncoding = [System.Text.Encoding]::UTF8; "
-                 "$ProgressPreference = 'SilentlyContinue'; "
-                 "$PSStyle.OutputRendering = 'PlainText'\n")
+# no ANSI colour codes (Select-String highlights matches with them). Guarded by
+# FullLanguage check so PowerShell running inside a WRITE_RESTRICTED sandbox
+# (ConstrainedLanguage mode) does not emit spurious property-setter errors.
+_PWSH_PRELUDE = (
+    "$ProgressPreference = 'SilentlyContinue'; "
+    "if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') { "
+    "try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+    "$OutputEncoding = [System.Text.Encoding]::UTF8; "
+    "$PSStyle.OutputRendering = 'PlainText' } catch {} }\n"
+)
 # Appended: report failure the way a shell would. `$?` is false when the last
 # statement failed -- a cmdlet error or a native command's non-zero exit -- and
 # then the native exit code is passed through when there is one.
@@ -201,6 +206,18 @@ def is_read_only_command(command: str) -> bool:
 
 
 class BashTool(Tool):
+    def __init__(self, sandbox_provider: Any = None) -> None:
+        self._sandbox_provider = sandbox_provider
+
+    def set_sandbox_provider(self, provider: Any) -> None:
+        self._sandbox_provider = provider
+
+    def _active_sandbox_config(self) -> Any:
+        prov = self._sandbox_provider
+        if callable(prov):
+            return prov()
+        return prov
+
     def is_read_only(self, params: dict[str, Any]) -> bool:
         return is_read_only_command(str(params.get("command", "")))
 
@@ -226,7 +243,8 @@ class BashTool(Tool):
                  "sh": ""}[kind]
         return (
             "Execute a shell command. Use for running scripts, installing packages, "
-            "git operations, and CLI queries. Commands run in the current working directory. "
+            "git operations, and CLI queries. Commands run in the current working directory "
+            "under the active OS sandbox policy. "
             "Prefer dedicated read-only tools (grep, glob, read_file) instead of running "
             "rg/grep/Select-String/cat in bash, and keep independent CLI checks in separate "
             "commands rather than chaining them."
@@ -239,6 +257,14 @@ class BashTool(Tool):
             "type": "object",
             "properties": {
                 "command": {"type": "string", "description": "The shell command to execute."},
+                "bypass_sandbox": {
+                    "type": "boolean",
+                    "description": "Optional: request one-shot host execution outside the sandbox (requires user confirmation).",
+                },
+                "bypass_reason": {
+                    "type": "string",
+                    "description": "Short reason why sandbox bypass is required (used with bypass_sandbox=true).",
+                },
             },
             "required": ["command"],
         }
@@ -255,73 +281,47 @@ class BashTool(Tool):
         if not command.strip():
             return ToolResult(output="Error: empty command", is_error=True)
         try:
-            kind, exe = resolve_shell()
-            child_env = scrub_env()
-            # Use OS temp files instead of pipes for stdout/stderr so that on Windows
-            # a detached background grandchild (e.g. `Start-Process`) inheriting handles
-            # never blocks `communicate()` after the shell exits or times out.
-            with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
-                if kind == "pwsh":
-                    proc = subprocess.Popen(
-                        _pwsh_argv(exe, command),
-                        cwd=str(_ws.current()),
-                        env=child_env,
-                        stdout=out_f,
-                        stderr=err_f,
-                        stdin=subprocess.DEVNULL,
-                    )
-                else:
-                    proc = subprocess.Popen(
-                        command,
-                        shell=True,
-                        cwd=str(_ws.current()),
-                        env=child_env,
-                        stdout=out_f,
-                        stderr=err_f,
-                        stdin=subprocess.DEVNULL,
-                    )
-                timed_out = False
-                try:
-                    proc.wait(timeout=120)
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-                    proc.kill()
-                    try:
-                        proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        pass
-                def _read_bounded(fh, max_bytes: int = 240_000) -> bytes:
-                    try:
-                        size = os.fstat(fh.fileno()).st_size
-                    except OSError:
-                        size = 0
-                    if size > max_bytes:
-                        head_n = 48_000
-                        tail_n = max_bytes - head_n
-                        fh.seek(0)
-                        head = fh.read(head_n)
-                        fh.seek(max(0, size - tail_n))
-                        tail = fh.read(tail_n)
-                        marker = f"\n... ({size - max_bytes} bytes omitted in bash memory guard) ...\n".encode("utf-8")
-                        return head + marker + tail
-                    fh.seek(0)
-                    return fh.read()
+            from ..sandbox import resolve_backend
 
-                stdout = clean_shell_output(decode_output(_read_bounded(out_f)))
-                stderr = clean_shell_output(decode_output(_read_bounded(err_f)))
+            kind, exe = resolve_shell()
+            sbx_cfg = self._active_sandbox_config()
+            passthrough = getattr(sbx_cfg, "env_passthrough", None) if sbx_cfg is not None else None
+            child_env = scrub_env(passthrough=passthrough)
+
+            # Never trust model-supplied `bypass_sandbox` directly; only honor the
+            # internal `_sandbox_bypass_approved` flag set by AgentLoop after user approval.
+            bypass = bool(params.get("_sandbox_bypass_approved"))
+            backend = resolve_backend(sbx_cfg, bypass=bypass)
+            argv = _pwsh_argv(exe, command) if (kind == "pwsh" and exe) else None
+
+            res = backend.run(
+                command,
+                cwd=_ws.current(),
+                env=child_env,
+                config=sbx_cfg,
+                timeout=120.0,
+                shell_kind=kind,
+                shell_exe=exe,
+                argv=argv,
+            )
 
             parts: list[str] = []
-            if stdout:
-                parts.append(stdout)
-            if stderr:
-                parts.append(f"STDERR:\n{stderr}")
+            if res.stdout:
+                parts.append(res.stdout)
+            if res.stderr:
+                parts.append(f"STDERR:\n{res.stderr}")
             output = "\n".join(parts) or "(no output)"
-            if timed_out:
+            if res.timed_out:
                 tail = output[-4_000:] if output != "(no output)" else ""
                 msg = "Error: command timed out after 120s"
                 if tail:
                     msg += f"\n\nPartial output (tail):\n{tail}"
-                return ToolResult(output=msg, is_error=True)
+                return ToolResult(output=msg, is_error=True, sandbox_backend=res.backend)
+
+            if res.blocked_by_sandbox:
+                note = f"\n\n[Sandbox ({res.backend}) blocked: {res.blocked_reason}]"
+                output = (output + note) if output != "(no output)" else note.strip()
+
             # Memory backstop only; AgentLoop's L0 `_cap_output` handles normal
             # capping + spilling full output to a temp file. Keep head + tail so
             # errors/summaries at the bottom survive even massive logs.
@@ -331,6 +331,13 @@ class BashTool(Tool):
                     + f"\n... ({len(output) - 200_000} chars omitted in bash memory guard) ...\n"
                     + output[-160_000:]
                 )
-            return ToolResult(output=output, is_error=proc.returncode != 0)
+            return ToolResult(
+                output=output,
+                is_error=res.returncode != 0,
+                sandbox_blocked=res.blocked_by_sandbox,
+                sandbox_reason=res.blocked_reason,
+                sandbox_blocked_hosts=tuple(res.blocked_hosts),
+                sandbox_backend=res.backend,
+            )
         except Exception as exc:
             return ToolResult(output=f"Error: {exc}", is_error=True)

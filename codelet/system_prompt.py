@@ -151,6 +151,7 @@ def build_system_prompt(
     model: str | None = None,
     sections: list[str] | None = None,
     disabled_skills: "set[str] | None" = None,
+    sandbox_summary: str | None = None,
 ) -> str:
     tool_list = "\n".join(
         f"- **{t.name}**: {_compact_tool_summary(t.description)}"
@@ -181,12 +182,16 @@ def build_system_prompt(
         if text and text.strip():
             plugin_section += f"\n\n{text.strip()}"
 
+    env_sec = environment_section(project_dir)
+    if sandbox_summary:
+        env_sec = env_sec + f"\n- {sandbox_summary}"
+
     return SYSTEM_PROMPT_TEMPLATE.format(
         model_section=model_section,
         tool_list=tool_list,
         permission_mode=permission_mode.upper(),
         mode_description=MODE_DESCRIPTIONS.get(permission_mode, ""),
-        environment_section=environment_section(project_dir),
+        environment_section=env_sec,
         skill_section=skill_section,
         project_instructions=project_section,
     ).strip() + plugin_section

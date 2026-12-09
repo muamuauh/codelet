@@ -144,6 +144,9 @@ def _build_config(args: argparse.Namespace, settings: dict[str, Any]) -> Config:
         cfg.pricing_overrides = settings["pricing"]
     if "plugins" in settings and isinstance(settings["plugins"], dict):
         cfg.plugins = settings["plugins"]
+    if "sandbox" in settings and isinstance(settings["sandbox"], dict):
+        from .config import SandboxConfig
+        cfg.sandbox = SandboxConfig.from_dict(settings["sandbox"])
 
     # ---- profile layer (provider, model, base_url, api_key) ----
     profile = resolve_profile(settings, args.profile)
@@ -536,6 +539,31 @@ def _handle_slash(
         else:
             console.print(f"Current thinking effort: [yellow]{agent.config.reasoning_effort}[/yellow]")
             console.print("Usage: /effort [auto|off|low|medium|high]")
+        return True, None
+
+    if cmd == "/sandbox":
+        from .sandbox import detect_available_backends, resolve_backend, run_sandbox_self_test
+
+        arg = rest.strip().lower()
+        if arg in ("workspace-write", "read-only", "off"):
+            agent.config.sandbox.mode = arg
+            agent.rebuild_system_prompt()
+            console.print(f"Sandbox mode -> [yellow]{arg}[/yellow] (backend: {resolve_backend(agent.config.sandbox).name})")
+        elif arg == "test":
+            console.print("[dim]Running sandbox self-test...[/dim]")
+            rep = run_sandbox_self_test(agent.config.sandbox)
+            status = "[green]PASS[/green]" if rep["ok"] else "[red]FAIL[/red]"
+            console.print(f"Sandbox self-test ({rep['backend']}, mode={rep['mode']}): {status}")
+            for chk in rep["checks"]:
+                mark = "[green]OK[/green]" if chk["passed"] else "[red]FAIL[/red]"
+                console.print(f"  {mark} {chk['name']}: {chk['detail']}")
+        else:
+            sbx = agent.config.sandbox.normalized()
+            console.print(f"Sandbox: [yellow]{sbx.mode}[/yellow] | backend: [cyan]{resolve_backend(sbx).name}[/cyan] (configured: {sbx.backend}) | network: [cyan]{sbx.network}[/cyan]")
+            for b in detect_available_backends(sbx):
+                tag = "[green]active[/green]" if b["active"] else ("[dim]available[/dim]" if b["available"] else "[red]unavailable[/red]")
+                console.print(f"  - {b['id']} ({b['name']}): {tag} — {b['detail']}")
+            console.print("Usage: /sandbox [status|workspace-write|read-only|off|test]")
         return True, None
 
     if cmd == "/install":

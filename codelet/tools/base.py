@@ -20,6 +20,10 @@ from typing import Any
 class ToolResult:
     output: str
     is_error: bool = False
+    sandbox_blocked: bool = False
+    sandbox_reason: str = ""
+    sandbox_blocked_hosts: tuple[str, ...] = ()
+    sandbox_backend: str = ""
 
 
 class Tool(ABC):

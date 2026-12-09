@@ -200,6 +200,11 @@ class AgentLoop:
         self._last_cost: float | None = None
         self.registry = registry or ToolRegistry.default()
         self.permission_gate = PermissionGate(self.config)
+        # Wire live sandbox config into BashTool so runtime sandbox toggles apply immediately.
+        _bash_tool = self.registry.get("bash")
+        if _bash_tool is not None and hasattr(_bash_tool, "set_sandbox_provider"):
+            _bash_tool.set_sandbox_provider(lambda: self.config.sandbox)
+        self.recent_sandbox_blocks: list[dict[str, Any]] = []
         self.context = ConversationContext(config=self.config, depth=max(0, int(_depth or 0)))
         self.client = client or build_client(self.config)
         self.console = console or Console()
@@ -988,6 +993,20 @@ class AgentLoop:
         if not self.context.messages:
             self.rebuild_system_prompt()
 
+    def sandbox_summary(self) -> str:
+        """One-line description of the active sandbox for the system prompt & UI."""
+        from .sandbox import resolve_backend
+
+        cfg = self.config.sandbox.normalized()
+        backend = resolve_backend(cfg)
+        if cfg.mode == "off" or backend.name == "host":
+            return "Sandbox: off (commands run directly on host)"
+        return (
+            f"Sandbox: {backend.name} (mode: {cfg.mode}, network: {cfg.network}) — "
+            "bash runs sandboxed automatically; pass bypass_sandbox=true only if a command "
+            "genuinely requires writing outside the workspace or unrestricted network (user confirmation required)."
+        )
+
     @_in_workspace
     def rebuild_system_prompt(self) -> None:
         """(Re)build the system prompt from the current registry/mode/model, plus
@@ -1000,6 +1019,7 @@ class AgentLoop:
             model=self.config.model,
             sections=self._prompt_sections,
             disabled_skills=self._disabled_skills,
+            sandbox_summary=self.sandbox_summary(),
         ))
 
     # ---------- runtime tool/skill toggles (GUI hot-plug) ----------
@@ -1726,25 +1746,56 @@ class AgentLoop:
             self._sink.tool_result(call.name, ui_msg, True)
             return self._error_result(call.id, msg), "readonly_blocked", msg
 
+        # Strip any untrusted internal bypass flag from model input.
+        exec_input = dict(tool_input)
+        exec_input.pop("_sandbox_bypass_approved", None)
+        sbx_active = (
+            call.name == "bash"
+            and getattr(self.config, "sandbox", None) is not None
+            and self.config.sandbox.normalized().mode != "off"
+        )
+        proactive_bypass = sbx_active and bool(exec_input.get("bypass_sandbox"))
+
+        # Proactive sandbox bypass ALWAYS requires explicit user confirmation, even in AUTO mode.
+        if proactive_bypass:
+            if self._confirm_callback is None:
+                msg = "Sandbox bypass denied: non-interactive sessions cannot bypass the sandbox."
+                self._sink.tool_result(call.name, msg, True)
+                return self._error_result(call.id, msg), "sandbox_bypass_denied", msg
+            cmd = str(exec_input.get("command", "")).strip()
+            reason = str(exec_input.get("bypass_reason", "")).strip() or "Model requested unsandboxed host execution"
+            preview = f"[SANDBOX BYPASS]\nReason: {reason}\n$ {cmd}"
+            decision = self._confirm_callback("bash_sandbox_bypass", preview)
+            if inspect.isawaitable(decision):
+                decision = await decision
+            approved = bool(decision.get("allow")) if isinstance(decision, dict) else bool(decision)
+            if not approved:
+                self._sink.notice("sandbox bypass rejected by user", level="warn")
+                msg = "User rejected sandbox bypass request."
+                self._sink.tool_result(call.name, msg, True)
+                return self._error_result(call.id, msg), "user_rejected", msg
+            exec_input["_sandbox_bypass_approved"] = True
+
         # Diff preview + confirmation for destructive writes (ASK / NORMAL) and
         # non-whitelisted bash commands. Routed through the sync/async callback
         # so the Web GUI never blocks on terminal `input()`.
-        if self._confirm_callback is not None:
+        if self._confirm_callback is not None and not proactive_bypass:
             preview: str | None = None
             if (
                 self.config.permission_mode in (PermissionMode.ASK, PermissionMode.NORMAL)
                 and (call.name in _DIFF_CONFIRM_TOOLS or tool.confirm_in_ask)
             ):
-                preview = await asyncio.to_thread(tool.preview_diff, tool_input)
-            elif call.name == "bash" and await asyncio.to_thread(self.permission_gate.needs_bash_confirmation, tool, tool_input):
-                cmd = str(tool_input.get("command", "")).strip()
+                preview = await asyncio.to_thread(tool.preview_diff, exec_input)
+            elif call.name == "bash" and await asyncio.to_thread(self.permission_gate.needs_bash_confirmation, tool, exec_input):
+                cmd = str(exec_input.get("command", "")).strip()
                 preview = f"$ {cmd}" if cmd else None
 
             if preview:
                 decision = self._confirm_callback(call.name, preview)
                 if inspect.isawaitable(decision):
                     decision = await decision
-                if not decision:
+                approved = bool(decision.get("allow")) if isinstance(decision, dict) else bool(decision)
+                if not approved:
                     self._sink.notice("rejected by user", level="warn")
                     msg = "User rejected the proposed change."
                     self._sink.tool_result(call.name, msg, True)
@@ -1755,9 +1806,65 @@ class AgentLoop:
         started_mono = _time.perf_counter()
         self.context.record_tool_timing(call.id, started_wall)
         try:
-            result: ToolResult = await self._exec_with_middleware(call.name, tool, tool_input)
+            result: ToolResult = await self._exec_with_middleware(call.name, tool, exec_input)
         except Exception as exc:
             result = ToolResult(output=f"Tool raised: {exc}", is_error=True)
+
+        # Reactive sandbox escalation: if a sandboxed bash command was blocked by NTFS
+        # or the outbound domain allowlist, offer the user a one-shot retry (either
+        # adding the blocked domain(s) to the allowlist or retrying on host once).
+        if (
+            sbx_active
+            and result.sandbox_blocked
+            and not exec_input.get("_sandbox_bypass_approved")
+        ):
+            cmd = str(exec_input.get("command", "")).strip()
+            self.recent_sandbox_blocks.append({
+                "ts": _time.time(),
+                "command": cmd[:200],
+                "backend": result.sandbox_backend,
+                "reason": result.sandbox_reason,
+                "blocked_hosts": list(result.sandbox_blocked_hosts),
+            })
+            if len(self.recent_sandbox_blocks) > 20:
+                self.recent_sandbox_blocks = self.recent_sandbox_blocks[-20:]
+
+            if self._confirm_callback is not None:
+                hosts_line = (
+                    f"Blocked domains: {', '.join(result.sandbox_blocked_hosts)}\n"
+                    if result.sandbox_blocked_hosts else ""
+                )
+                esc_preview = (
+                    f"[SANDBOX BLOCKED — Retry outside sandbox once?]\n"
+                    f"Backend: {result.sandbox_backend} ({self.config.sandbox.mode})\n"
+                    f"Reason: {result.sandbox_reason}\n"
+                    f"{hosts_line}"
+                    f"$ {cmd}"
+                )
+                decision = self._confirm_callback("bash_sandbox_retry", esc_preview)
+                if inspect.isawaitable(decision):
+                    decision = await decision
+                allow_domains: list[str] = []
+                if isinstance(decision, dict):
+                    approved = bool(decision.get("allow"))
+                    allow_domains = [str(d).strip().lower() for d in (decision.get("allow_domains") or []) if str(d).strip()]
+                else:
+                    approved = bool(decision)
+
+                if approved:
+                    retry_input = dict(exec_input)
+                    if allow_domains:
+                        for dom in allow_domains:
+                            if dom not in self.config.sandbox.allowed_domains:
+                                self.config.sandbox.allowed_domains.append(dom)
+                        self._sink.notice(f"Sandbox allowed domain(s) {', '.join(allow_domains)} — retrying…", level="info")
+                    else:
+                        retry_input["_sandbox_bypass_approved"] = True
+                        self._sink.notice("Retrying command on host (one-shot sandbox bypass approved)…", level="info")
+                    try:
+                        result = await self._exec_with_middleware(call.name, tool, retry_input)
+                    except Exception as exc:
+                        result = ToolResult(output=f"Tool raised: {exc}", is_error=True)
         # Mask plugin secrets (e.g. a bash `env` dump) before the output reaches the UI,
         # hooks, the model context or an L0 spill file.
         masked = redact(result.output) if isinstance(result.output, str) else result.output

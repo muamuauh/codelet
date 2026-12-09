@@ -65,23 +65,32 @@ class SandboxTool(Tool):
         if shutil.which("docker") is None:
             return ToolResult(output="Sandbox unavailable: docker not found on PATH.", is_error=True)
 
-        workspace = str(_ws.current())
-        argv = ["docker", "run", "--rm", "-i"]
-        if not self._network:
-            argv += ["--network", "none"]
-        argv += ["-v", f"{workspace}:/workspace", "-w", "/workspace", self._image,
-                 "bash", "-lc", command]
-        try:
-            proc = subprocess.run(argv, capture_output=True, text=True,
-                                  encoding="utf-8", errors="replace", timeout=TIMEOUT_S)
-        except subprocess.TimeoutExpired:
-            return ToolResult(output=f"Sandboxed command timed out after {TIMEOUT_S}s.", is_error=True)
-        except Exception as exc:
-            return ToolResult(output=f"Sandbox error: {exc}", is_error=True)
+        from ...config import SandboxConfig
+        from ...sandbox.docker_backend import HardenedDockerSandboxBackend
 
-        out = (proc.stdout or "") + (proc.stderr or "")
-        out = out.strip() or "(no output)"
-        return ToolResult(output=out, is_error=proc.returncode != 0)
+        cfg = SandboxConfig(
+            mode="workspace-write",
+            backend="docker",
+            network="allow" if self._network else "off",
+            docker_image=self._image,
+        )
+        res = HardenedDockerSandboxBackend().run(
+            command,
+            cwd=_ws.current(),
+            env={},
+            config=cfg,
+            timeout=TIMEOUT_S,
+        )
+        if res.timed_out:
+            return ToolResult(output=f"Sandboxed command timed out after {TIMEOUT_S}s.", is_error=True)
+        out = ((res.stdout or "") + ("\n" + res.stderr if res.stderr else "")).strip() or "(no output)"
+        return ToolResult(
+            output=out,
+            is_error=res.returncode != 0,
+            sandbox_blocked=res.blocked_by_sandbox,
+            sandbox_reason=res.blocked_reason,
+            sandbox_backend="docker",
+        )
 
 
 class SandboxPlugin:
