@@ -366,6 +366,7 @@ _BUILTIN_SLASH_COMMANDS: list[dict[str, str]] = [
     {"name": "plan", "description": "Switch to read-only plan mode (optionally plan a task)", "source": "builtin"},
     {"name": "mode", "description": "Show or switch permission mode (normal|ask|plan|auto)", "source": "builtin"},
     {"name": "effort", "description": "Adjust thinking effort (auto|off|low|medium|high)", "source": "builtin"},
+    {"name": "sandbox", "description": "Inspect or switch OS sandbox mode (status|workspace-write|read-only|off|test)", "source": "builtin"},
     {"name": "model", "description": "Open model picker, switch model id, or `/model refresh`", "source": "builtin"},
     {"name": "cockpit", "description": "Open the Cockpit monitoring drawer (`/cockpit refresh`)", "source": "builtin"},
     {"name": "diff", "description": "Open workspace Git Changes & Diff drawer", "source": "builtin"},
@@ -907,12 +908,18 @@ class Connection:
         if kind == "prompt":
             await self._on_prompt(str(frame.get("text", "")), frame.get("attachments") or [])
         elif kind in ("approve", "reject"):
+            decision: Any = kind == "approve"
+            if kind == "approve" and isinstance(frame.get("allow_domains"), list) and frame["allow_domains"]:
+                decision = {
+                    "allow": True,
+                    "allow_domains": [str(d).strip().lower() for d in frame["allow_domains"] if str(d).strip()],
+                }
             fut = self.pending.get(str(frame.get("id")))
             if fut is not None and not fut.done():
-                fut.set_result(kind == "approve")
+                fut.set_result(decision)
             elif self.managed_mgr is not None:
                 for ms in list(self.managed_mgr.sessions.values()):
-                    if ms.resolve(str(frame.get("id")), kind == "approve"):
+                    if ms.resolve(str(frame.get("id")), decision):
                         break
         elif kind == "ping":
             self.send({"type": "pong", "ts": frame.get("ts")})
@@ -1778,6 +1785,35 @@ class Connection:
                            "level": "info"})
             self.send({"type": "turn_done"})
             return
+        if name == "sandbox":
+            from ..sandbox import resolve_backend, run_sandbox_self_test
+
+            arg = rest.lower()
+            if arg in ("workspace-write", "read-only", "off"):
+                self.agent.config.sandbox.mode = arg
+                self.agent.rebuild_system_prompt()
+                st = self._sandbox_status_data()
+                self.send({"type": "sandbox_status", **st})
+                self.send({"type": "notice", "message": f"Sandbox → {arg} (backend: {st['active_backend']})", "level": "info"})
+            elif arg == "test":
+                rep = await asyncio.to_thread(run_sandbox_self_test, self.agent.config.sandbox)
+                lines = [f"Sandbox self-test ({rep['backend']}, mode={rep['mode']}): {'PASS' if rep['ok'] else 'FAIL'}"]
+                for chk in rep["checks"]:
+                    lines.append(f"  {'✓' if chk['passed'] else '✗'} {chk['name']}: {chk['detail']}")
+                self.send({"type": "notice", "message": "\n".join(lines), "level": "info" if rep["ok"] else "warn"})
+            else:
+                st = self._sandbox_status_data()
+                self.send({
+                    "type": "notice",
+                    "message": (
+                        f"Sandbox: {st['mode']} | backend: {st['active_backend']} (configured: {st['backend']}) "
+                        f"| network: {st['network']}\n"
+                        "Usage: /sandbox [status|workspace-write|read-only|off|test]"
+                    ),
+                    "level": "info",
+                })
+            self.send({"type": "turn_done"})
+            return
         if name == "model":
             if not rest:
                 self.send({"type": "ui_action", "open_modal": "model"})
@@ -2304,6 +2340,17 @@ class Connection:
         self.send({"type": "cockpit", **self._cockpit_snapshot()})
         return reloaded
 
+    def _sandbox_status_data(self) -> dict[str, Any]:
+        from ..sandbox import resolve_backend
+
+        sbx = self.agent.config.sandbox.normalized()
+        active = resolve_backend(sbx)
+        return {
+            **sbx.to_dict(),
+            "active_backend": active.name,
+            "recent_blocks": list(getattr(self.agent, "recent_sandbox_blocks", [])[-10:]),
+        }
+
     def _profile_data(self, snap: CatalogSnapshot | None = None) -> dict[str, Any]:
         c = self.agent.config
         snap = snap if snap is not None else self._catalog_snapshot()
@@ -2320,6 +2367,7 @@ class Connection:
             "api_key_configured": bool(c.api_key),
             "models": model_ids, "model_catalog": model_catalog,
             "models_meta": models_meta, "user": _current_user(),
+            "sandbox": self._sandbox_status_data(),
             "profiles": sorted(
                 k for k, v in (self.settings.get("profiles") or {}).items()
                 if not is_example_profile(k, v)
@@ -3331,6 +3379,17 @@ def create_app(
                 "resolved_base_url": resolved_url,
             }
 
+        def _sandbox_settings_view() -> dict[str, Any]:
+            from ..config import SandboxConfig
+            from ..sandbox import detect_available_backends, resolve_backend
+
+            sbx = SandboxConfig.from_dict(settings.get("sandbox"))
+            return {
+                **sbx.to_dict(),
+                "active_backend": resolve_backend(sbx).name,
+                "available_backends": detect_available_backends(sbx),
+            }
+
         return {
             "version": __version__,
             "active_profile": active_name,
@@ -3342,6 +3401,7 @@ def create_app(
             "api_key_preview": _mask_secret(c.api_key),
             "profiles": profiles_out,
             "general": general_view,
+            "sandbox": _sandbox_settings_view(),
             "plugins": _plugins_settings_view(),
             "decision_model": _decision_model_view(),
             "desktop": bool(token),
@@ -3350,6 +3410,68 @@ def create_app(
     @app.get("/api/settings")
     def api_get_settings() -> dict[str, Any]:
         return _settings_view()
+
+    @app.post("/api/settings/sandbox")
+    async def api_save_sandbox_settings(request: Request) -> Any:
+        from ..config import SANDBOX_BACKENDS, SANDBOX_MODES, SANDBOX_NETWORK_MODES, SandboxConfig
+
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "Body must be an object"}, status_code=400)
+
+        if "mode" in body and str(body["mode"]).strip().lower() not in SANDBOX_MODES:
+            return JSONResponse({"ok": False, "error": f"Invalid sandbox mode: {body['mode']}"}, status_code=400)
+        if "backend" in body and str(body["backend"]).strip().lower() not in SANDBOX_BACKENDS:
+            return JSONResponse({"ok": False, "error": f"Invalid sandbox backend: {body['backend']}"}, status_code=400)
+        if "network" in body and str(body["network"]).strip().lower() not in SANDBOX_NETWORK_MODES:
+            return JSONResponse({"ok": False, "error": f"Invalid sandbox network mode: {body['network']}"}, status_code=400)
+
+        user_raw = _read_user_settings_raw()
+        prev = SandboxConfig.from_dict(user_raw.get("sandbox")).to_dict()
+        merged = dict(prev)
+        for k in ("mode", "backend", "network", "allowed_domains", "extra_writable_dirs",
+                  "extra_readable_dirs", "allow_sensitive_paths", "env_passthrough",
+                  "memory_limit_mb", "max_processes", "docker_image", "wsl_distro"):
+            if k in body and body[k] is not None:
+                merged[k] = body[k]
+        sbx = SandboxConfig.from_dict(merged)
+        user_raw["sandbox"] = sbx.to_dict()
+        _write_user_settings_raw(user_raw)
+        fresh = load_settings(user_path=_user_settings_file())
+        settings.clear()
+        settings.update(fresh)
+        app.state.settings = settings
+
+        for conn in list(connections):
+            conn.settings = settings
+            if conn.agent is not None:
+                conn.agent.config.sandbox = SandboxConfig.from_dict(sbx.to_dict())
+                conn.agent.rebuild_system_prompt()
+                conn.send({"type": "sandbox_status", **conn._sandbox_status_data()})
+        for ms in list(managed.sessions.values()):
+            ms.agent.config.sandbox = SandboxConfig.from_dict(sbx.to_dict())
+            ms.agent.rebuild_system_prompt()
+
+        return {"ok": True, **_settings_view()}
+
+    @app.post("/api/settings/sandbox/test")
+    async def api_test_sandbox(request: Request) -> Any:
+        from ..config import SandboxConfig
+        from ..sandbox import run_sandbox_self_test
+
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        base = SandboxConfig.from_dict(settings.get("sandbox")).to_dict()
+        merged = {**base, **{k: v for k, v in body.items() if v is not None}}
+        cfg = SandboxConfig.from_dict(merged)
+        return await asyncio.to_thread(run_sandbox_self_test, cfg)
 
     @app.post("/api/settings/decision-model")
     async def api_save_decision_model(request: Request) -> Any:

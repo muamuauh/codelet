@@ -728,6 +728,22 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
 .note.compact-done .compact-ok-ic { color: var(--ok); font-weight: 700; flex: none; }
 #ctx-pill.is-compacting { border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
   animation: plan-pulse 1.3s ease-in-out infinite; }
+.sbx-pill { gap: 6px; font-size: 12.5px; font-weight: 500; }
+.sbx-pill .sbx-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex: none; }
+.sbx-pill.sbx-on .sbx-dot { background: var(--ok); }
+.sbx-pill.sbx-ro .sbx-dot { background: var(--accent); }
+.sbx-pill.sbx-off .sbx-dot { background: var(--warn); }
+.sbx-pill.sbx-off { color: var(--muted); }
+.diff .sbx-warn-ln { color: var(--warn); font-weight: 600; }
+.modal-card.is-sandbox-esc { border-color: color-mix(in srgb, var(--warn) 48%, var(--border)); }
+.st-badge { margin-left: auto; font-size: 11.5px; padding: 2px 8px; border-radius: 999px;
+  background: var(--panel-2); border: 1px solid var(--border); color: var(--accent); font-weight: 500; }
+.st-sbx-test-out { margin-top: 8px; padding: 9px 12px; border-radius: 9px; background: var(--panel-2);
+  border: 1px solid var(--border); font-size: 12.5px; display: flex; flex-direction: column; gap: 4px; }
+.st-sbx-test-out .sbx-test-head.ok { color: var(--ok); font-weight: 600; }
+.st-sbx-test-out .sbx-test-head.err { color: var(--err); font-weight: 600; }
+.st-sbx-test-out .sbx-test-row.ok { color: var(--muted); }
+.st-sbx-test-out .sbx-test-row.err { color: var(--err); }
 
 /* empty state */
 .empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;

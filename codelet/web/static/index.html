@@ -109,6 +109,10 @@
         </div>
 
         <div class="top-right">
+          <button id="sandbox-pill" class="top-pill sbx-pill" type="button" title="沙盒保护状态 — 点击打开安全与沙盒设置">
+            <span class="sbx-dot" aria-hidden="true"></span>
+            <span id="topSbxLbl">沙盒</span>
+          </button>
           <button id="ctx-pill" class="top-pill hidden" type="button" title="Context window usage — click to open Cockpit">
             <svg class="mini-ring" viewBox="0 0 24 24">
               <circle cx="12" cy="12" r="9" class="mr-bg"></circle>
@@ -712,6 +716,7 @@
       <pre id="modal-diff" class="diff"></pre>
       <div class="modal-actions">
         <button id="reject" class="btn ghost" type="button">Reject</button>
+        <button id="approve-domain" class="btn secondary hidden" type="button">放行域名并在沙盒重试</button>
         <button id="approve" class="btn primary" type="button">Approve</button>
       </div>
     </div>
@@ -1052,6 +1057,66 @@
                 </div>
               </div>
               <div class="st-hint" data-i18n="st.gen.cost_hint">为压缩摘要、子代理、标题生成指定便宜快速的模型（如 Haiku / Sonnet / Mini / Flash），可显著降低复杂任务的单次花费。</div>
+              </div>
+            </details>
+
+            <details class="st-sec st-sec-collapsible" data-st-sec="sandbox" open>
+              <summary class="st-sec-title st-sec-sum">
+                <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+                <span>安全与沙盒 (OS Sandbox · 免 Docker)</span>
+                <span id="st-sbx-active-badge" class="st-badge mono">windows_native</span>
+              </summary>
+              <div class="st-sec-body">
+              <div class="st-grid">
+                <div class="st-field">
+                  <label class="st-lbl">沙盒隔离模式</label>
+                  <div class="st-seg" id="st-sbx-mode-seg" role="group" aria-label="Sandbox mode">
+                    <button type="button" class="st-seg-btn" data-sbx-mode="workspace-write">工作区可写</button>
+                    <button type="button" class="st-seg-btn" data-sbx-mode="read-only">仅只读</button>
+                    <button type="button" class="st-seg-btn" data-sbx-mode="off">关闭</button>
+                  </div>
+                </div>
+                <div class="st-field">
+                  <label class="st-lbl" for="st-sbx-backend">执行后端 (Backend)</label>
+                  <select id="st-sbx-backend" class="st-input">
+                    <option value="auto">自动选择（推荐 · 优先本机原生）</option>
+                    <option value="native">本机原生（Windows 受限令牌 / Linux bwrap / macOS）</option>
+                    <option value="wsl_bwrap">WSL2 + bubblewrap（免 Docker 强隔离）</option>
+                    <option value="docker">Docker 容器（需运行 Docker Desktop）</option>
+                    <option value="off">宿主机直跑</option>
+                  </select>
+                </div>
+                <div class="st-field">
+                  <label class="st-lbl" for="st-sbx-network">出站网络策略</label>
+                  <select id="st-sbx-network" class="st-input">
+                    <option value="allowlist">域名白名单代理（推荐）</option>
+                    <option value="off">完全断网</option>
+                    <option value="allow">允许直连</option>
+                  </select>
+                </div>
+                <div class="st-field">
+                  <label class="st-lbl" for="st-sbx-mem">内存上限 (MB) / 进程上限</label>
+                  <div style="display:flex;gap:8px;">
+                    <input id="st-sbx-mem" class="st-input mono" type="number" min="256" max="65536" step="256" placeholder="4096" />
+                    <input id="st-sbx-procs" class="st-input mono" type="number" min="8" max="1024" step="8" placeholder="64" />
+                  </div>
+                </div>
+              </div>
+              <div class="st-field" style="margin-top:10px;">
+                <label class="st-lbl" for="st-sbx-domains">网络白名单域名（每行一个，支持 <code>*.github.com</code>）</label>
+                <textarea id="st-sbx-domains" class="st-input mono" rows="4" spellcheck="false" placeholder="pypi.org&#10;github.com"></textarea>
+              </div>
+              <div class="st-field" style="margin-top:8px;">
+                <label class="st-lbl" for="st-sbx-extra-dirs">额外允许写入目录（每行一个绝对路径，留空则仅当前工作区可写）</label>
+                <textarea id="st-sbx-extra-dirs" class="st-input mono" rows="2" spellcheck="false" placeholder="例如：E:\shared\cache"></textarea>
+              </div>
+              <div id="st-sbx-backends-info" class="st-hint" style="margin-top:6px;"></div>
+              <div id="st-sbx-test-out" class="st-sbx-test-out hidden"></div>
+              <div style="display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap;">
+                <button id="st-sbx-test" class="btn ghost sm" type="button">一键测试沙盒</button>
+                <button id="st-sbx-save" class="btn primary sm" type="button">保存沙盒配置</button>
+                <span id="st-sbx-feedback" class="st-hint" style="margin:0;"></span>
+              </div>
               </div>
             </details>
 

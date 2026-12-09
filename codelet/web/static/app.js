@@ -1301,6 +1301,7 @@ function finalizeAssistantTurn(a, { cancelled = false, mode = "", turnCost = 0 }
 function render(ev) {
   switch (ev.type) {
     case "profile": return onProfile(ev);
+    case "sandbox_status": return updateSandboxUI(ev);
     case "workspace": return onWorkspace(ev);
     case "cleared":
       setCompactingState(false);
@@ -3583,6 +3584,7 @@ function onProfile(ev) {
   }
   if (ev.mode) updateModeUI(ev.mode);
   if (ev.reasoning_effort) updateEffortUI(ev.reasoning_effort);
+  if (ev.sandbox) updateSandboxUI(ev.sandbox);
   if (ev.model) activeModel = ev.model;
   if (Array.isArray(ev.model_catalog) && ev.model_catalog.length) modelCatalog = ev.model_catalog;
   else if (Array.isArray(ev.models)) modelCatalog = ev.models.map((id) => ({ id, owned_by: id.includes("/") ? id.split("/")[0] : "" }));
@@ -4471,26 +4473,66 @@ let _approvalActive = null;
 function _renderApprovalItem(ev) {
   _approvalActive = ev;
   const suffix = _approvalQueue.length > 0 ? ` (+${_approvalQueue.length})` : "";
-  $("modal-tool").textContent = `${ev.tool || "tool"}${suffix}`;
+  const isSbxRetry = ev.tool === "bash_sandbox_retry";
+  const isSbxBypass = ev.tool === "bash_sandbox_bypass";
+  const modalCard = $("modal")?.querySelector(".modal-card");
+  modalCard?.classList.toggle("is-sandbox-esc", isSbxRetry || isSbxBypass);
+
+  if (isSbxRetry) {
+    $("modal-tool").textContent = (currentLang === "en" ? "🛡 Sandbox Blocked — Retry?" : "🛡 沙盒拦截 — 是否放行重试") + suffix;
+  } else if (isSbxBypass) {
+    $("modal-tool").textContent = (currentLang === "en" ? "🛡 Sandbox Bypass Request" : "🛡 请求临时绕过沙盒") + suffix;
+  } else {
+    $("modal-tool").textContent = `${ev.tool || "tool"}${suffix}`;
+  }
+
+  const diffText = String(ev.diff || "");
   const pre = $("modal-diff"); pre.innerHTML = "";
   const frag = document.createDocumentFragment();
-  String(ev.diff || "").split("\n").forEach((line) => {
+  let blockedDomains = [];
+  diffText.split("\n").forEach((line) => {
     let cls = "";
     if (line.startsWith("+") && !line.startsWith("+++")) cls = "add";
     else if (line.startsWith("-") && !line.startsWith("---")) cls = "del";
+    else if (line.startsWith("[SANDBOX") || line.startsWith("Reason:") || line.startsWith("Blocked domains:")) cls = "sbx-warn-ln";
+    const dm = /^Blocked domains:\s*(.+)$/i.exec(line.trim());
+    if (dm) blockedDomains = dm[1].split(",").map((s) => s.trim()).filter(Boolean);
     frag.appendChild(el("span", cls, line + "\n"));
   });
   pre.appendChild(frag);
+
+  const approveBtn = $("approve");
+  const approveDomBtn = $("approve-domain");
+  const rejectBtn = $("reject");
+  if (approveBtn) {
+    approveBtn.textContent = isSbxRetry
+      ? (currentLang === "en" ? "Retry on Host Once" : "仅本次宿主机重试")
+      : isSbxBypass
+        ? (currentLang === "en" ? "Allow Host Run Once" : "仅本次宿主机放行")
+        : (currentLang === "en" ? "Approve" : "批准");
+  }
+  if (rejectBtn) rejectBtn.textContent = currentLang === "en" ? "Reject" : "拒绝";
+  if (approveDomBtn) {
+    const showDom = isSbxRetry && blockedDomains.length > 0;
+    approveDomBtn.classList.toggle("hidden", !showDom);
+    if (showDom) {
+      approveDomBtn.textContent = currentLang === "en"
+        ? `Allow ${blockedDomains[0]} & Retry in Sandbox`
+        : `放行 ${blockedDomains[0]} 并在沙盒重试`;
+    }
+  }
+
   $("modal").classList.remove("hidden");
-  setTimeout(() => $("approve")?.focus(), 0);
-  const decide = (ok) => {
+  setTimeout(() => (isSbxRetry && blockedDomains.length > 0 ? approveDomBtn : approveBtn)?.focus(), 0);
+  const decide = (ok, extra = {}) => {
     $("modal").classList.add("hidden");
-    send({ type: ok ? "approve" : "reject", id: ev.id });
+    send({ type: ok ? "approve" : "reject", id: ev.id, ...extra });
     _approvalActive = null;
     if (_approvalQueue.length > 0) _renderApprovalItem(_approvalQueue.shift());
   };
-  $("approve").onclick = () => decide(true);
-  $("reject").onclick = () => decide(false);
+  approveBtn.onclick = () => decide(true);
+  if (approveDomBtn) approveDomBtn.onclick = () => decide(true, { allow_domains: blockedDomains });
+  rejectBtn.onclick = () => decide(false);
 }
 function showDiff(ev) {
   if (!ev) return;
@@ -6399,8 +6441,148 @@ function populateGeneralSettings(gen) {
   if ($("st-gen-auto-refresh")) $("st-gen-auto-refresh").checked = g.models_auto_refresh !== false;
   if ($("st-gen-auto-continue")) $("st-gen-auto-continue").checked = g.auto_continue !== false;
   if ($("st-gen-auto-continue-max")) $("st-gen-auto-continue-max").value = g.auto_continue_max ?? 5;
+  if (settingsState && settingsState.sandbox) populateSandboxSection(settingsState.sandbox);
   setGeneralFeedback("");
 }
+
+let activeSandboxState = null;
+function updateSandboxUI(sbx) {
+  if (!sbx || typeof sbx !== "object") return;
+  activeSandboxState = sbx;
+  const pill = $("sandbox-pill");
+  const lbl = $("topSbxLbl");
+  if (!pill || !lbl) return;
+  const mode = String(sbx.mode || "workspace-write");
+  const backend = String(sbx.active_backend || sbx.backend || "host");
+  const net = String(sbx.network || "allowlist");
+  pill.classList.remove("sbx-on", "sbx-ro", "sbx-off");
+  if (mode === "off" || backend === "host") {
+    pill.classList.add("sbx-off");
+    lbl.textContent = currentLang === "en" ? "Host" : "宿主机";
+  } else if (mode === "read-only") {
+    pill.classList.add("sbx-ro");
+    lbl.textContent = currentLang === "en" ? "RO Sandbox" : "只读沙盒";
+  } else {
+    pill.classList.add("sbx-on");
+    lbl.textContent = currentLang === "en" ? "Sandbox" : "沙盒";
+  }
+  const blocks = Array.isArray(sbx.recent_blocks) ? sbx.recent_blocks.length : 0;
+  pill.title = currentLang === "en"
+    ? `Sandbox: ${mode} (${backend}, network: ${net})${blocks ? ` · ${blocks} recent blocks` : ""} — click to configure`
+    : `沙盒模式：${mode}（后端：${backend}，网络：${net}）${blocks ? ` · 最近拦截 ${blocks} 次` : ""} — 点击配置`;
+}
+
+let _sbxFormMode = "workspace-write";
+function _setSbxModeButtons(mode) {
+  _sbxFormMode = mode || "workspace-write";
+  document.querySelectorAll("#st-sbx-mode-seg .st-seg-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.sbxMode === _sbxFormMode);
+  });
+}
+
+function populateSandboxSection(sbx) {
+  if (!sbx || typeof sbx !== "object") return;
+  updateSandboxUI(sbx);
+  _setSbxModeButtons(sbx.mode || "workspace-write");
+  if ($("st-sbx-backend")) $("st-sbx-backend").value = sbx.backend || "auto";
+  if ($("st-sbx-network")) $("st-sbx-network").value = sbx.network || "allowlist";
+  if ($("st-sbx-mem")) $("st-sbx-mem").value = sbx.memory_limit_mb ?? 4096;
+  if ($("st-sbx-procs")) $("st-sbx-procs").value = sbx.max_processes ?? 64;
+  if ($("st-sbx-domains")) $("st-sbx-domains").value = (sbx.allowed_domains || []).join("\n");
+  if ($("st-sbx-extra-dirs")) $("st-sbx-extra-dirs").value = (sbx.extra_writable_dirs || []).join("\n");
+  if ($("st-sbx-active-badge")) $("st-sbx-active-badge").textContent = sbx.active_backend || "host";
+  const infoEl = $("st-sbx-backends-info");
+  if (infoEl && Array.isArray(sbx.available_backends)) {
+    const parts = sbx.available_backends.map((b) => `${b.available ? "✓" : "×"} ${b.id} (${b.name})`);
+    infoEl.textContent = (currentLang === "en" ? "Detected backends: " : "本机可用后端：") + parts.join(" · ");
+  }
+}
+
+function _readSandboxFormPayload() {
+  const splitLines = (id) =>
+    String($(id)?.value || "")
+      .split(/[\r\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  return {
+    mode: _sbxFormMode,
+    backend: $("st-sbx-backend")?.value || "auto",
+    network: $("st-sbx-network")?.value || "allowlist",
+    memory_limit_mb: Number($("st-sbx-mem")?.value || 4096),
+    max_processes: Number($("st-sbx-procs")?.value || 64),
+    allowed_domains: splitLines("st-sbx-domains"),
+    extra_writable_dirs: splitLines("st-sbx-extra-dirs"),
+  };
+}
+
+document.querySelectorAll("#st-sbx-mode-seg .st-seg-btn").forEach((btn) => {
+  btn.addEventListener("click", () => _setSbxModeButtons(btn.dataset.sbxMode));
+});
+
+$("sandbox-pill")?.addEventListener("click", async () => {
+  await openSettingsModal("general");
+  const sec = document.querySelector('[data-st-sec="sandbox"]');
+  if (sec) {
+    sec.open = true;
+    sec.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+});
+
+$("st-sbx-save")?.addEventListener("click", async () => {
+  const fb = $("st-sbx-feedback");
+  const btn = $("st-sbx-save");
+  if (btn) btn.disabled = true;
+  if (fb) fb.textContent = currentLang === "en" ? "Saving…" : "正在保存…";
+  try {
+    const res = await fetch("/api/settings/sandbox", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(_readSandboxFormPayload()),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      if (fb) fb.textContent = data.error || "保存失败";
+      return;
+    }
+    settingsState = data;
+    if (data.sandbox) populateSandboxSection(data.sandbox);
+    if (fb) fb.textContent = currentLang === "en" ? "Saved & applied." : "已保存并实时生效。";
+  } catch (err) {
+    if (fb) fb.textContent = String(err);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+
+$("st-sbx-test")?.addEventListener("click", async () => {
+  const out = $("st-sbx-test-out");
+  const btn = $("st-sbx-test");
+  if (btn) btn.disabled = true;
+  if (out) {
+    out.classList.remove("hidden");
+    out.textContent = currentLang === "en" ? "Running live sandbox self-test…" : "正在运行沙盒实测（工作区写入 / 越界拦截 / 代理拦截）…";
+  }
+  try {
+    const res = await fetch("/api/settings/sandbox/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(_readSandboxFormPayload()),
+    });
+    const rep = await res.json();
+    if (!out) return;
+    out.innerHTML = "";
+    const head = el("div", "sbx-test-head " + (rep.ok ? "ok" : "err"),
+      `${rep.ok ? "✓ 沙盒自检通过" : "✗ 沙盒自检未通过"} · ${rep.backend} (${rep.mode}, ${rep.network})`);
+    out.appendChild(head);
+    (rep.checks || []).forEach((c) => {
+      out.appendChild(el("div", "sbx-test-row " + (c.passed ? "ok" : "err"), `${c.passed ? "✓" : "✗"} ${c.name}: ${c.detail}`));
+    });
+  } catch (err) {
+    if (out) out.textContent = String(err);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
 
 let cachedDesktopVersion = null;
 function populateAboutSection() {
