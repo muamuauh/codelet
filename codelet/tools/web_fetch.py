@@ -6,9 +6,12 @@ truncates to MAX_OUTPUT_CHARS.
 """
 from __future__ import annotations
 
+import ipaddress
 import re
+import socket
 from html.parser import HTMLParser
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -17,6 +20,59 @@ from .base import Tool, ToolResult
 MAX_OUTPUT_CHARS = 30_000
 DEFAULT_TIMEOUT_SECONDS = 20.0
 USER_AGENT = "codelet/0.1 (+https://github.com/gjq00/my-codelet)"
+
+_BLOCKED_HOSTNAMES = frozenset({
+    "localhost", "localhost.localdomain", "metadata.google.internal", "metadata",
+})
+
+
+def check_ssrf_url(url: str) -> str | None:
+    """Return a denial reason if `url` targets loopback, private, link-local, or
+    cloud metadata hosts (SSRF guard); otherwise None."""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return "invalid URL"
+    if parsed.scheme not in ("http", "https"):
+        return "url must start with http:// or https://"
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return "url must include a hostname"
+    if host in _BLOCKED_HOSTNAMES or host.endswith(".local") or host.endswith(".internal"):
+        return f"blocked local/internal host '{host}' (SSRF protection)"
+
+    def _check_ip(ip_str: str) -> str | None:
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return None
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            return f"blocked non-public IP '{ip}' for host '{host}' (SSRF protection)"
+        return None
+
+    # Direct IP literal check first (works even offline / without DNS)
+    direct = _check_ip(host)
+    if direct is not None:
+        return direct
+
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        # Let httpx surface DNS failure naturally rather than mislabeling it as SSRF.
+        return None
+    for info in infos:
+        addr = info[4][0]
+        denial = _check_ip(addr)
+        if denial is not None:
+            return denial
+    return None
 
 
 class _TextExtractor(HTMLParser):
@@ -83,18 +139,26 @@ class WebFetchTool(Tool):
         url = (params.get("url") or "").strip()
         if not url:
             return "url is required"
-        if not (url.startswith("http://") or url.startswith("https://")):
-            return "url must start with http:// or https://"
-        return None
+        return check_ssrf_url(url)
 
     async def aexecute(self, params: dict[str, Any]) -> ToolResult:
         url = params["url"].strip()
+        denial = check_ssrf_url(url)
+        if denial is not None:
+            return ToolResult(output=f"Permission denied: {denial}", is_error=True)
         timeout = float(params.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS)
+
+        async def _guard_redirect(request: httpx.Request) -> None:
+            err = check_ssrf_url(str(request.url))
+            if err is not None:
+                raise httpx.RequestError(f"Blocked redirect target: {err}", request=request)
+
         try:
             async with httpx.AsyncClient(
                 follow_redirects=True,
                 timeout=timeout,
                 headers={"User-Agent": USER_AGENT},
+                event_hooks={"request": [_guard_redirect]},
             ) as client:
                 response = await client.get(url)
         except httpx.TimeoutException:

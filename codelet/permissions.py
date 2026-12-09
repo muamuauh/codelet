@@ -5,10 +5,25 @@ Layer 2: PermissionMode -- NORMAL / ASK / AUTO / PLAN
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
+from . import workspace as _ws
 from .config import Config, PermissionMode
 from .tools.base import Tool, ToolResult
+
+# Any shell composition, redirection, pipe, or command substitution disqualifies
+# a command from prefix-only auto-approval in NORMAL mode.
+_COMPOUND_OR_REDIRECT_RE = re.compile(r"[;&|<>`]|\$\(|\r|\n")
+
+# Tools whose primary target path is validated by workspace/sensitive-file guards.
+_FILE_TOOL_PATH_ARG: dict[str, tuple[str, str]] = {
+    "read_file": ("path", "read"),
+    "write_file": ("path", "write"),
+    "edit_file": ("path", "write"),
+    "glob": ("directory", "read"),
+    "grep": ("path", "read"),
+}
 
 
 class PermissionGate:
@@ -28,6 +43,17 @@ class PermissionGate:
         if denial is not None:
             return ToolResult(output=f"Permission denied: {denial}", is_error=True)
 
+        # Layer 1b: user-configured denied_patterns for shell commands
+        if tool.name == "bash":
+            cmd_lower = str(params.get("command", "")).lower()
+            for pattern in self.config.denied_patterns:
+                pat = str(pattern or "").strip().lower()
+                if pat and pat in cmd_lower:
+                    return ToolResult(
+                        output=f"Permission denied: Blocked: command matches denied pattern '{pattern}'",
+                        is_error=True,
+                    )
+
         mode = self.config.permission_mode
 
         # Layer 2: mode-based filtering
@@ -38,6 +64,21 @@ class PermissionGate:
                            "PLAN (read-only) mode does not allow.",
                     is_error=True,
                 )
+
+        # Layer 2b: workspace path boundary & sensitive-credential guard for file tools
+        if tool.name in _FILE_TOOL_PATH_ARG:
+            arg_name, access_mode = _FILE_TOOL_PATH_ARG[tool.name]
+            raw_path = params.get(arg_name)
+            if raw_path in (None, "") and tool.name in ("glob", "grep"):
+                raw_path = "."
+            if raw_path not in (None, ""):
+                _, path_denial = _ws.check_path_access(
+                    str(raw_path),
+                    mode=access_mode,  # type: ignore[arg-type]
+                    sandbox=getattr(self.config, "sandbox", None),
+                )
+                if path_denial is not None:
+                    return ToolResult(output=f"Permission denied: {path_denial}", is_error=True)
 
         if not defer_confirm and self.needs_bash_confirmation(tool, params):
             if not self._ask_user(tool.name, params):
@@ -83,8 +124,17 @@ class PermissionGate:
         return False
 
     def _is_safe_command(self, command: str) -> bool:
-        cmd_lower = command.strip().lower()
-        return any(cmd_lower.startswith(safe) for safe in self.config.allowed_commands)
+        stripped = command.strip()
+        if not stripped or _COMPOUND_OR_REDIRECT_RE.search(stripped):
+            return False
+        cmd_lower = stripped.lower()
+        for safe in self.config.allowed_commands:
+            prefix = safe.strip().lower()
+            if not prefix:
+                continue
+            if cmd_lower == prefix or cmd_lower.startswith(prefix + " "):
+                return True
+        return False
 
     @staticmethod
     def _ask_user(tool_name: str, params: dict[str, Any]) -> bool:

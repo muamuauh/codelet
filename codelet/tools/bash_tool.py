@@ -129,6 +129,34 @@ def decode_output(data: bytes | None) -> str:
 
 _EXCESS_BLANKS_RE = re.compile(r"\n{4,}")
 
+# Environment variable patterns stripped from shell subprocesses so host API keys
+# and brokerage/cloud credentials are never leaked to arbitrary commands.
+_SECRET_ENV_RE = re.compile(
+    r"(?:^|_)(?:API_KEY|APIKEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|CREDENTIAL|AUTH_KEY)(?:$|_)"
+    r"|^(?:OPENAI|ANTHROPIC|GEMINI|GOOGLE_API|DEEPSEEK|MOONSHOT|ZENMUX|OPENROUTER|FUTU|MOOMOO|AWS_ACCESS|AWS_SECRET|AWS_SESSION|AZURE_CLIENT_SECRET|GCP_|GH_TOKEN|GITHUB_TOKEN|NPM_TOKEN|PYPI_TOKEN|HF_TOKEN|SLACK_)",
+    re.IGNORECASE,
+)
+
+
+def scrub_env(
+    base_env: dict[str, str] | None = None,
+    *,
+    passthrough: list[str] | tuple[str, ...] | set[str] | None = None,
+) -> dict[str, str]:
+    """Return a copy of `base_env` (default `os.environ`) with secret/credential
+    variables stripped unless explicitly listed in `passthrough`."""
+    src = os.environ if base_env is None else base_env
+    allow = {k.upper() for k in (passthrough or ())}
+    cleaned: dict[str, str] = {}
+    for k, v in src.items():
+        if k.upper() in allow:
+            cleaned[k] = v
+            continue
+        if _SECRET_ENV_RE.search(k):
+            continue
+        cleaned[k] = v
+    return cleaned
+
 
 def clean_shell_output(text: str) -> str:
     """Reduce noisy terminal artifacts (carriage-return progress bars and runs
@@ -228,6 +256,7 @@ class BashTool(Tool):
             return ToolResult(output="Error: empty command", is_error=True)
         try:
             kind, exe = resolve_shell()
+            child_env = scrub_env()
             # Use OS temp files instead of pipes for stdout/stderr so that on Windows
             # a detached background grandchild (e.g. `Start-Process`) inheriting handles
             # never blocks `communicate()` after the shell exits or times out.
@@ -236,6 +265,7 @@ class BashTool(Tool):
                     proc = subprocess.Popen(
                         _pwsh_argv(exe, command),
                         cwd=str(_ws.current()),
+                        env=child_env,
                         stdout=out_f,
                         stderr=err_f,
                         stdin=subprocess.DEVNULL,
@@ -245,6 +275,7 @@ class BashTool(Tool):
                         command,
                         shell=True,
                         cwd=str(_ws.current()),
+                        env=child_env,
                         stdout=out_f,
                         stderr=err_f,
                         stdin=subprocess.DEVNULL,
