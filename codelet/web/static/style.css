@@ -726,6 +726,15 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
   background: color-mix(in srgb, var(--ok) 9%, var(--panel));
   border: 1px solid color-mix(in srgb, var(--ok) 32%, var(--border)); }
 .note.compact-done .compact-ok-ic { color: var(--ok); font-weight: 700; flex: none; }
+details.note.compact-summary-card { display: block; padding: 0; overflow: hidden; }
+details.note.compact-summary-card > summary.compact-sum-head { display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; padding: 9px 14px; cursor: pointer; list-style: none; user-select: none; }
+details.note.compact-summary-card > summary.compact-sum-head::-webkit-details-marker { display: none; }
+details.note.compact-summary-card .compact-sum-left { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+details.note.compact-summary-card .compact-sum-toggle { font-size: 12px; color: var(--accent); flex: none;
+  padding: 2px 8px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--border); }
+details.note.compact-summary-card[open] > summary.compact-sum-head { border-bottom: 1px dashed var(--border); }
+details.note.compact-summary-card > .compaction-body { padding: 8px 16px 12px; max-height: 420px; overflow: auto; }
 #ctx-pill.is-compacting { border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
   animation: plan-pulse 1.3s ease-in-out infinite; }
 .sbx-pill { gap: 6px; font-size: 12.5px; font-weight: 500; }

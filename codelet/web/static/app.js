@@ -1834,6 +1834,48 @@ function setCompactingState(active, info = null) {
   }, 1000);
 }
 
+function renderCompactionBanner(info) {
+  if (!info || typeof info !== "object") return;
+  const bt = Number(info.before_tokens || 0);
+  const at = Number(info.after_tokens || 0);
+  const bm = Number(info.before_messages || 0);
+  const am = Number(info.after_messages || 0);
+  const ts = Number(info.ts || 0);
+  const when = ts ? (currentLang === "en" ? ` (${fmtFullDateTime(ts)})` : `（${fmtFullDateTime(ts)}）`) : "";
+  let text = "";
+  if (bt > 0 && bm > 0) {
+    text = currentLang === "en"
+      ? `Compacted context${when}: ${bt.toLocaleString()} → ${at.toLocaleString()} tok (${bm} → ${am} msgs)`
+      : `上下文已压缩${when}：${bt.toLocaleString()} → ${at.toLocaleString()} tok（${bm} → ${am} 条消息）`;
+  } else {
+    text = currentLang === "en"
+      ? `Context compacted${when}: now ~${at.toLocaleString()} tok (${am} msgs)`
+      : `上下文已压缩${when}：当前约 ${at.toLocaleString()} tok（${am} 条消息）`;
+  }
+  const summary = String(info.summary || "").trim();
+  if (summary) {
+    const det = document.createElement("details");
+    det.className = "note compact-done compact-summary-card";
+    const sum = document.createElement("summary");
+    sum.className = "compact-sum-head";
+    const left = el("span", "compact-sum-left");
+    left.appendChild(el("span", "compact-ok-ic", "✓"));
+    left.appendChild(el("span", "", text));
+    sum.appendChild(left);
+    sum.appendChild(el("span", "compact-sum-toggle", currentLang === "en" ? "View summary" : "查看摘要"));
+    det.appendChild(sum);
+    const body = el("div", "compaction-body md");
+    body.innerHTML = renderMarkdown(summary);
+    det.appendChild(body);
+    appendTransientNote(det);
+  } else {
+    const card = el("div", "note compact-done");
+    card.appendChild(el("span", "compact-ok-ic", "✓"));
+    card.appendChild(el("span", "", text));
+    appendTransientNote(card);
+  }
+}
+
 async function onCompactDone(ev) {
   setCompactingState(false);
   if (ev.cancelled) {
@@ -1857,17 +1899,7 @@ async function onCompactDone(ev) {
       await loadBucketedHistory(sid, historyViewMode);
       if (activeSession !== sid) return;
     }
-    const bt = Number(ev.before_tokens || 0).toLocaleString();
-    const at = Number(ev.after_tokens || 0).toLocaleString();
-    const bm = Number(ev.before_messages || 0);
-    const am = Number(ev.after_messages || 0);
-    const text = currentLang === "en"
-      ? `Compacted context: ${bt} → ${at} tok (${bm} → ${am} msgs)`
-      : `上下文已压缩：${bt} → ${at} tok（${bm} → ${am} 条消息）`;
-    const card = el("div", "note compact-done");
-    card.appendChild(el("span", "compact-ok-ic", "✓"));
-    card.appendChild(el("span", "", text));
-    appendTransientNote(card);
+    renderCompactionBanner(ev);
     toggleEmpty();
     scroll(true);
     return;
@@ -4415,11 +4447,18 @@ function onResumed(ev) {
   highlight(); renderCockpitToolbar();
 
   if (historyViewMode !== "flat" && activeSession && totalMsgs > 0) {
-    loadBucketedHistory(activeSession, historyViewMode, {
+    const sidNow = activeSession;
+    loadBucketedHistory(sidNow, historyViewMode, {
       tailMessages: ev.messages || [],
       tailStart: historyLoadedStart,
       isLiveBusy,
       liveEvents: ev.live_events || [],
+    }).then(() => {
+      if (activeSession === sidNow && ev.last_compaction) {
+        renderCompactionBanner(ev.last_compaction);
+        toggleEmpty();
+        scroll(true);
+      }
     });
     return;
   }
@@ -4431,6 +4470,7 @@ function onResumed(ev) {
   });
   renderLoadOlderBar();
   renderHistoryModeBar();
+  if (ev.last_compaction) renderCompactionBanner(ev.last_compaction);
   current = null;
   if (isLiveBusy && Array.isArray(ev.live_events) && ev.live_events.length) {
     // Reconstruct the in-flight assistant turn so live streaming continues seamlessly.

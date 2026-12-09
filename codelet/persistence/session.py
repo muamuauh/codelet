@@ -632,6 +632,8 @@ def _serialize(
     arch_msgs = list(getattr(agent.context, "archived_messages", []) or [])
     n_arch = len(arch_msgs) if archived_count is None else int(archived_count)
 
+    anchor = getattr(agent.context, "_anchor", None)
+    last_comp = getattr(agent.context, "last_compaction", None)
     snap: dict[str, Any] = {
         "id": session_id,
         "created_at": created_at,
@@ -645,6 +647,9 @@ def _serialize(
         "system_prompt": agent.context.system_prompt,
         "messages": agent.context.messages,
         "compactions": agent.context.compactions,
+        "anchor": [int(anchor[0]), int(anchor[1])] if anchor is not None else None,
+        "anchor_cleared": anchor is None,
+        "last_compaction": dict(last_comp) if isinstance(last_comp, dict) else None,
         "depth": agent.context.depth,
         "todos": todos,
         "completed_todos": completed_todos,
@@ -678,6 +683,55 @@ def _telemetry_dump(agent: "AgentLoop") -> dict[str, Any]:
     }
 
 
+def restore_context_anchor(ctx: Any, snapshot: dict[str, Any], tele: Any) -> None:
+    """Restore `ctx._anchor` safely without letting a stale pre-compaction
+    `tele.turns[-1]` overwrite a freshly compacted context."""
+    ctx._anchor = None
+    saved_anchor = snapshot.get("anchor")
+    if (
+        isinstance(saved_anchor, (list, tuple))
+        and len(saved_anchor) == 2
+        and int(saved_anchor[0] or 0) > 0
+        and 0 <= int(saved_anchor[1] or 0) <= len(getattr(ctx, "messages", []) or [])
+    ):
+        ctx._anchor = (int(saved_anchor[0]), int(saved_anchor[1]))
+        return
+    if snapshot.get("anchor_cleared") is True:
+        return
+
+    # Legacy snapshots (saved before `anchor_cleared` existed): only anchor from
+    # the latest chat turn if no compaction occurred AFTER that turn!
+    last_turn_ts = 0.0
+    last_turn_tok = 0
+    turns = getattr(tele, "turns", None) or []
+    for row in reversed(turns):
+        ctx_tok = int(getattr(row, "context_tokens", 0) or getattr(row, "input_tokens", 0) or 0)
+        if ctx_tok > 0:
+            last_turn_tok = ctx_tok
+            last_turn_ts = float(getattr(row, "ts", 0.0) or 0.0)
+            break
+    if last_turn_tok <= 0:
+        return
+
+    last_compact_ts = 0.0
+    for row in getattr(tele, "aux", None) or []:
+        if getattr(row, "kind", "") == "compaction":
+            last_compact_ts = max(last_compact_ts, float(getattr(row, "ts", 0.0) or 0.0))
+    msgs = getattr(ctx, "messages", None) or []
+    mts = getattr(ctx, "message_timestamps", None) or []
+    for i, m in enumerate(msgs):
+        c = m.get("content") if isinstance(m, dict) else ""
+        if isinstance(c, str) and c.lstrip().startswith("<conversation_summary>"):
+            if i < len(mts):
+                last_compact_ts = max(last_compact_ts, float(mts[i] or 0.0))
+
+    if last_compact_ts > last_turn_ts and last_compact_ts > 0:
+        # Context was compacted after the last chat call — heuristic estimate is accurate.
+        return
+
+    ctx.note_usage({"total_input_tokens": last_turn_tok, "input_tokens": last_turn_tok})
+
+
 def restore_into(agent: "AgentLoop", snapshot: dict[str, Any]) -> None:
     """Apply a loaded snapshot to an AgentLoop in place.
 
@@ -697,6 +751,9 @@ def restore_into(agent: "AgentLoop", snapshot: dict[str, Any]) -> None:
     agent.context.compactions = int(snapshot.get("compactions") or 0)
     agent.context.depth = int(snapshot.get("depth") or 0)
     agent.context._anchor = None
+    if hasattr(agent.context, "last_compaction"):
+        raw_lc = snapshot.get("last_compaction")
+        agent.context.last_compaction = dict(raw_lc) if isinstance(raw_lc, dict) else None
     if hasattr(agent.context, "message_timestamps"):
         raw_mts = snapshot.get("message_timestamps")
         if isinstance(raw_mts, list):
@@ -731,12 +788,7 @@ def restore_into(agent: "AgentLoop", snapshot: dict[str, Any]) -> None:
     tele = getattr(agent, "telemetry", None)
     if tele is not None and hasattr(tele, "load_dict"):
         tele.load_dict(snapshot.get("telemetry"))
-        for row in reversed(tele.turns):
-            ctx_tok = row.context_tokens or row.input_tokens
-            if ctx_tok > 0:
-                agent.context.note_usage({"total_input_tokens": ctx_tok, "input_tokens": ctx_tok})
-                if agent.context._anchor is not None:
-                    break
+        restore_context_anchor(agent.context, snapshot, tele)
         # Restored disk sessions do not have a guaranteed hot provider cache.
         if hasattr(agent.context, "_last_llm_call_ts"):
             agent.context._last_llm_call_ts = 0.0

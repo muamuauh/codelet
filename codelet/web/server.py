@@ -1397,6 +1397,43 @@ class Connection:
                 elif not bg_cancelled:
                     self.send({"type": "notice", "message": f"后台对话「{label}」已完成", "level": "info"})
 
+    def _recent_compaction_banner(self) -> dict[str, Any] | None:
+        """Return latest compaction summary metadata if a compaction occurred AFTER
+        the last regular message (so resuming a folded session still surfaces the
+        compaction result clearly at the bottom of the transcript)."""
+        ctx = self.agent.context
+        msgs = getattr(ctx, "messages", None) or []
+        mts = getattr(ctx, "message_timestamps", None) or []
+        last_regular_ts = 0.0
+        latest_summary_ts = 0.0
+        latest_summary_text = ""
+        for i, m in enumerate(msgs):
+            c = m.get("content") if isinstance(m, dict) else ""
+            ts = float(mts[i] or 0.0) if i < len(mts) else 0.0
+            if isinstance(c, str) and c.lstrip().startswith("<conversation_summary>"):
+                if ts >= latest_summary_ts:
+                    latest_summary_ts = ts
+                    latest_summary_text = _summary_display_text(c)
+            elif ts > last_regular_ts:
+                last_regular_ts = ts
+
+        lc = getattr(ctx, "last_compaction", None)
+        if isinstance(lc, dict) and float(lc.get("ts") or 0.0) >= last_regular_ts and float(lc.get("ts") or 0.0) > 0:
+            out = dict(lc)
+            if not out.get("summary") and latest_summary_text:
+                out["summary"] = latest_summary_text
+            return out
+
+        # Fallback for sessions compacted before `last_compaction` was persisted.
+        if latest_summary_ts > last_regular_ts and latest_summary_ts > 0:
+            return {
+                "ts": latest_summary_ts,
+                "after_tokens": ctx.estimate_tokens(),
+                "after_messages": len(msgs),
+                "summary": latest_summary_text,
+            }
+        return None
+
     def _history_transcript(self, notes: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
         """UI transcript of the full conversation, including compacted-away turns
         and (for plugin-owned sessions) display-only plugin notes."""
@@ -1444,6 +1481,7 @@ class Connection:
             "running_sessions": self._running_session_ids(),
             "managed": ms.info(),
             "plan": getattr(self.agent, "plan_state", None),
+            "last_compaction": self._recent_compaction_banner(),
         })
         ms.attach(self.outbound)                      # re-sends any approval waiting for an answer
         self.send({"type": "workspace", **self._workspace_data()})
@@ -1597,6 +1635,8 @@ class Connection:
                 "after_tokens": int(res["after_tokens"]),
                 "before_messages": int(res["before_messages"]),
                 "after_messages": int(res["after_messages"]),
+                "summary": str(res.get("summary") or ""),
+                "ts": float(res.get("ts") or time.time()),
                 "message": msg,
                 "level": "info" if res["compacted"] else "dim",
             }
@@ -2147,6 +2187,7 @@ class Connection:
                 "live_events": live_events,
                 "running_sessions": self._running_session_ids(),
                 "plan": getattr(self.agent, "plan_state", None),
+                "last_compaction": self._recent_compaction_banner(),
             })
             self.send(self._todos_frame())
             self.send({"type": "telemetry", **self.agent.telemetry.snapshot()})
@@ -2209,6 +2250,7 @@ class Connection:
             "live_events": [],
             "running_sessions": self._running_session_ids(),
             "plan": getattr(self.agent, "plan_state", None),
+            "last_compaction": self._recent_compaction_banner(),
         })
         self.send(self._todos_frame())
         self.send({"type": "telemetry", **self.agent.telemetry.snapshot()})
@@ -4675,14 +4717,11 @@ def create_app(
             ctx_obj = ConversationContext(config=Config(context_window=limit))
             ctx_obj.set_system_prompt(sys_prompt)
             ctx_obj.messages = list(msgs)
-            for row in reversed(hist_tele.turns):
-                last_ctx = row.context_tokens or row.input_tokens
-                if last_ctx > 0:
-                    ctx_obj.note_usage({"total_input_tokens": last_ctx, "input_tokens": last_ctx})
-                    if ctx_obj._anchor is not None:
-                        break
+            if isinstance(snap.get("message_timestamps"), list):
+                ctx_obj.message_timestamps = [float(x or 0.0) for x in snap["message_timestamps"]]
+            from ..persistence.session import count_tool_calls, restore_context_anchor
+            restore_context_anchor(ctx_obj, snap, hist_tele)
             ctx_info = ctx_obj.breakdown()
-            from ..persistence.session import count_tool_calls
             saved_tc = snap.get("tool_call_counts")
             if isinstance(saved_tc, dict):
                 tool_counts = {str(k): int(v) for k, v in saved_tc.items() if k and int(v or 0) > 0}

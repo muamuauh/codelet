@@ -435,6 +435,37 @@ def test_manual_compact_persists_session_and_emits_lifecycle_frames(tmp_path: Pa
     assert len(reloaded["messages"]) == done["after_messages"]
     assert reloaded["compactions"] == 1
     assert len(reloaded["archived_messages"]) > 0
+    assert reloaded["anchor_cleared"] is True
+    assert isinstance(reloaded["last_compaction"], dict)
+    assert reloaded["last_compaction"]["summary"] == "Summary of earlier work."
+
+    # Simulate pre-compaction stale telemetry turn (327,078 tok) and verify restore_into
+    # does NOT revert Cockpit/context estimate back to 327,078 after resuming!
+    from codelet.persistence.session import restore_into
+    reloaded["telemetry"] = {
+        "input_tokens": 327078,
+        "output_tokens": 200,
+        "cost_usd": 1.0,
+        "calls": 1,
+        "turns": [{"input_tokens": 327078, "output_tokens": 200, "context_tokens": 327078, "ts": 1000.0, "kind": "chat"}],
+        "aux": [{"input_tokens": 10000, "output_tokens": 500, "context_tokens": 0, "ts": 2000.0, "kind": "compaction"}],
+    }
+    fresh_agent = AgentLoop(config=cfg, client=_CompactStubClient(), workspace=tmp_path)
+    restore_into(fresh_agent, reloaded)
+    assert fresh_agent.context._anchor is None
+    assert fresh_agent.context.estimate_tokens() < 50_000
+    assert fresh_agent.context.last_compaction is not None
+
+    # Also verify legacy snapshot (without anchor_cleared field) still avoids stale anchor
+    # whenever aux compaction ts > last chat turn ts.
+    legacy = dict(reloaded)
+    legacy.pop("anchor", None)
+    legacy.pop("anchor_cleared", None)
+    legacy_agent = AgentLoop(config=cfg, client=_CompactStubClient(), workspace=tmp_path)
+    restore_into(legacy_agent, legacy)
+    assert legacy_agent.context._anchor is None
+    assert legacy_agent.context.estimate_tokens() < 50_000
+
 
 
 

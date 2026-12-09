@@ -99,6 +99,9 @@ class ConversationContext:
     cleared_results: int = 0    # L1 tool outputs replaced by a placeholder
     # (input_tokens the provider reported, len(messages) sent on that call)
     _anchor: tuple[int, int] | None = None
+    # Metadata + summary of the most recent compaction (persisted so UI can show
+    # the compaction result even after switching away and resuming a folded session).
+    last_compaction: dict[str, Any] | None = None
     # Epoch seconds of the most recent live LLM call (used by cache-aware L1
     # compaction so we don't shatter a hot <5m prompt cache at 15% of window).
     _last_llm_call_ts: float = 0.0
@@ -449,6 +452,7 @@ class ConversationContext:
         if len(self.messages) <= effective_keep + 1 and len(self.messages) >= 6:
             effective_keep = max(2, min(4, len(self.messages) // 3))
         summarized = False
+        summary_text = ""
         if len(self.messages) > effective_keep + 1:
             if effective_keep == keep_recent:
                 tail_start = self._tail_start()
@@ -479,14 +483,28 @@ class ConversationContext:
                 summarized = True
 
         after_tokens = self.estimate_tokens()
+        compacted = bool(cleared or summarized)
+        if compacted:
+            self.last_compaction = {
+                "ts": time.time(),
+                "before_tokens": before_tokens,
+                "after_tokens": after_tokens,
+                "before_messages": before_msgs,
+                "after_messages": len(self.messages),
+                "cleared": cleared,
+                "summarized": summarized,
+                "summary": summary_text,
+            }
         return {
-            "compacted": bool(cleared or summarized),
+            "compacted": compacted,
             "cleared": cleared,
             "summarized": summarized,
             "before_tokens": before_tokens,
             "after_tokens": after_tokens,
             "before_messages": before_msgs,
             "after_messages": len(self.messages),
+            "summary": summary_text,
+            "ts": self.last_compaction["ts"] if compacted and self.last_compaction else 0.0,
         }
 
     def should_compact(self) -> bool:
