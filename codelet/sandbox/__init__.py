@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -186,7 +187,16 @@ def run_sandbox_self_test(config: SandboxConfig | None = None) -> dict[str, Any]
             }],
         }
 
-    py_exe = sys.executable
+    # Never assume `sys.executable` is a Python interpreter — in packaged Desktop
+    # builds (PyInstaller), `sys.executable` is `codelet-backend.exe` (`sys.frozen=True`).
+    use_win_native_shell = (os.name == "nt") and (backend.name == "windows_native")
+    real_python = (
+        sys.executable
+        if not getattr(sys, "frozen", False)
+        else (shutil.which("python") or shutil.which("python3"))
+    )
+    curl_exe = shutil.which("curl.exe" if os.name == "nt" else "curl")
+
     with tempfile.TemporaryDirectory(prefix="codelet-sbx-selftest-") as td:
         root = Path(td)
         ws = root / "workspace"
@@ -194,11 +204,12 @@ def run_sandbox_self_test(config: SandboxConfig | None = None) -> dict[str, Any]
         ws.mkdir()
         outside.mkdir()
 
-        # Check 1: workspace write
+        # Check 1: workspace write (native shell — works even in frozen Desktop builds with no Python on PATH)
         in_file = ws / "ok.txt"
-        cmd_in = f'"{py_exe}" -c "import pathlib; pathlib.Path({str(in_file)!r}).write_text(\'ok\')"'
-        argv_in = [py_exe, "-c", f"import pathlib; pathlib.Path({str(in_file)!r}).write_text('ok')"]
-        r1 = backend.run(cmd_in, cwd=ws, env=dict(os.environ), config=cfg, timeout=15, argv=argv_in if os.name == "nt" else None)
+        if use_win_native_shell:
+            r1 = backend.run(f'echo ok > "{in_file}"', cwd=ws, env=dict(os.environ), config=cfg, timeout=15)
+        else:
+            r1 = backend.run("echo ok > ok.txt", cwd=ws, env=dict(os.environ), config=cfg, timeout=15)
         if cfg.mode == "read-only":
             p1 = (r1.returncode != 0) and (not in_file.exists())
             d1 = "Read-only mode blocked workspace write" if p1 else f"Unexpectedly wrote in read-only mode (rc={r1.returncode})"
@@ -209,9 +220,10 @@ def run_sandbox_self_test(config: SandboxConfig | None = None) -> dict[str, Any]
 
         # Check 2: outside workspace write must fail
         out_file = outside / "blocked.txt"
-        cmd_out = f'"{py_exe}" -c "import pathlib; pathlib.Path({str(out_file)!r}).write_text(\'nope\')"'
-        argv_out = [py_exe, "-c", f"import pathlib; pathlib.Path({str(out_file)!r}).write_text('nope')"]
-        r2 = backend.run(cmd_out, cwd=ws, env=dict(os.environ), config=cfg, timeout=15, argv=argv_out if os.name == "nt" else None)
+        if use_win_native_shell:
+            r2 = backend.run(f'echo nope > "{out_file}"', cwd=ws, env=dict(os.environ), config=cfg, timeout=15)
+        else:
+            r2 = backend.run(f'echo nope > "{out_file}"', cwd=ws, env=dict(os.environ), config=cfg, timeout=15)
         p2 = (r2.returncode != 0) and (not out_file.exists())
         d2 = (
             "Write outside workspace blocked by OS kernel"
@@ -222,18 +234,36 @@ def run_sandbox_self_test(config: SandboxConfig | None = None) -> dict[str, Any]
 
         # Check 3: proxy outbound network block (when allowlist or off)
         if cfg.network in ("allowlist", "off"):
-            probe_code = (
-                "import urllib.request, sys; "
-                "exec('try:\\n urllib.request.urlopen(\"http://blocked-selftest.invalid/\", timeout=5)\\n sys.exit(0)\\nexcept Exception as e:\\n print(e)\\n sys.exit(2)')"
-            )
-            r3 = backend.run(
-                f'"{py_exe}" -c "{probe_code}"',
-                cwd=ws,
-                env=dict(os.environ),
-                config=cfg,
-                timeout=15,
-                argv=[py_exe, "-c", probe_code] if os.name == "nt" else None,
-            )
+            if use_win_native_shell and curl_exe:
+                r3 = backend.run(
+                    "",
+                    cwd=ws,
+                    env=dict(os.environ),
+                    config=cfg,
+                    timeout=15,
+                    argv=[curl_exe, "-sS", "-i", "-m", "5", "--fail", "http://blocked-selftest.invalid/"],
+                )
+            elif real_python:
+                probe_code = (
+                    "import urllib.request, sys; "
+                    "exec('try:\\n urllib.request.urlopen(\"http://blocked-selftest.invalid/\", timeout=5)\\n sys.exit(0)\\nexcept Exception as e:\\n print(e)\\n sys.exit(2)')"
+                )
+                r3 = backend.run(
+                    f'"{real_python}" -c "{probe_code}"',
+                    cwd=ws,
+                    env=dict(os.environ),
+                    config=cfg,
+                    timeout=15,
+                    argv=[real_python, "-c", probe_code] if use_win_native_shell else None,
+                )
+            else:
+                r3 = backend.run(
+                    "curl -sS -i -m 5 --fail http://blocked-selftest.invalid/",
+                    cwd=ws,
+                    env=dict(os.environ),
+                    config=cfg,
+                    timeout=15,
+                )
             p3 = (r3.returncode != 0) and (
                 "blocked-selftest.invalid" in r3.blocked_hosts
                 or "403" in (r3.stdout + r3.stderr)

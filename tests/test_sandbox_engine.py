@@ -139,7 +139,7 @@ def test_windows_native_sandbox_kernel_write_isolation(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows native sandbox tests require Windows")
-def test_windows_native_sandbox_self_test_and_timeout(tmp_path: Path) -> None:
+def test_windows_native_sandbox_self_test_and_timeout(tmp_path: Path, monkeypatch) -> None:
     cfg = SandboxConfig(mode="workspace-write", backend="auto", network="allowlist")
     assert resolve_backend(cfg).name == "windows_native"
     backends = detect_available_backends(cfg)
@@ -149,6 +149,14 @@ def test_windows_native_sandbox_self_test_and_timeout(tmp_path: Path) -> None:
     assert report["ok"] is True, f"self-test failed: {report}"
     assert len(report["checks"]) == 3
 
+    # Simulate PyInstaller-frozen Desktop binary where sys.executable is NOT python.exe
+    real_py = sys.executable
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", r"C:\NonExistent\codelet-backend.exe")
+    frozen_report = run_sandbox_self_test(cfg)
+    assert frozen_report["ok"] is True, f"frozen desktop self-test failed: {frozen_report}"
+    assert len(frozen_report["checks"]) == 3
+
     # Job Object cleanly terminates a sleeping process on timeout
     backend = WindowsNativeSandboxBackend()
     r_to = backend.run(
@@ -157,7 +165,7 @@ def test_windows_native_sandbox_self_test_and_timeout(tmp_path: Path) -> None:
         env=dict(os.environ),
         config=cfg,
         timeout=1.0,
-        argv=[sys.executable, "-c", "import time; time.sleep(30)"],
+        argv=[real_py, "-c", "import time; time.sleep(30)"],
     )
     assert r_to.timed_out is True
     assert r_to.returncode == 124
