@@ -202,3 +202,128 @@ def test_updating_app_plugin_config_while_viewing_managed_session_keeps_plugins_
             assert by_name["duty"]["enabled"] is True
             # Managed session stays alive (not stopped/disposed by hot config restart).
             assert _managed(client)[0]["id"] == info["id"]
+
+
+def test_toggling_app_plugin_off_and_on_while_viewing_managed_session_preserves_other_plugins(env):
+    """Regression: disabling an app-scope plugin (e.g. quant-ops) while viewing its
+    managed session must demote the viewer to a normal foreground session with all
+    other plugins still enabled (never 0/N), and re-enabling must restore all plugins
+    and re-attach cleanly to the revived managed session."""
+    (env["tmp"] / "settings.json").write_text(
+        json.dumps({"plugins": {"enabled": ["cockpit", "memory", "duty"]}}),
+        encoding="utf-8",
+    )
+    with TestClient(env["make_app"]()) as client:
+        with client.websocket_connect("/ws") as ws:
+            _until(ws, lambda f: f["type"] == "plugins")
+            info = _wait(lambda: _managed(client))[0]
+            _wait(lambda: not _managed(client)[0]["busy"])
+            ws.send_json({"type": "resume", "id": info["id"]})
+            _until(ws, lambda f: f["type"] == "resumed")
+            pl_init = _until(ws, lambda f: f["type"] == "plugins")
+            by_init = {p["name"]: p["enabled"] for p in pl_init["plugins"]}
+            assert by_init["duty"] is True and by_init["cockpit"] is True and by_init["memory"] is True
+
+            # Disable `duty` while viewing its own managed session.
+            ws.send_json({"type": "set_plugin_enabled", "name": "duty", "enabled": False})
+            pl_off = _until(ws, lambda f: f["type"] == "plugins")
+            by_off = {p["name"]: p["enabled"] for p in pl_off["plugins"]}
+            assert by_off["duty"] is False
+            assert by_off["cockpit"] is True
+            assert by_off["memory"] is True
+            _wait(lambda: not _managed(client))
+
+            # Verify /api/settings agrees with the live WS frame.
+            settings_off = {p["name"]: p["enabled"] for p in client.get("/api/settings").json()["plugins"]}
+            assert settings_off["duty"] is False
+            assert settings_off["cockpit"] is True
+            assert settings_off["memory"] is True
+
+            # Re-enable `duty` from the demoted conversation.
+            ws.send_json({"type": "set_plugin_enabled", "name": "duty", "enabled": True})
+            pl_on = _until(ws, lambda f: f["type"] == "plugins")
+            by_on = {p["name"]: p["enabled"] for p in pl_on["plugins"]}
+            assert by_on["duty"] is True
+            assert by_on["cockpit"] is True
+            assert by_on["memory"] is True
+            reborn = _wait(lambda: _managed(client))[0]
+            assert reborn["id"] == info["id"]
+
+
+def test_toggling_app_plugin_after_jumping_from_another_workspace_preserves_target_plugins(env, monkeypatch):
+    """Regression: jumping directly into a managed session from a different workspace
+    (with an empty plugin allowlist) must sync workspace plugin settings so toggling
+    an app plugin does not overwrite the managed workspace's plugins with the old one."""
+    from codelet.web.server import _save_workspace_state
+
+    repo: Path = env["repo"]
+    elsewhere: Path = env["elsewhere"]
+    _save_workspace_state(str(repo), {"plugins_enabled": ["cockpit", "memory", "duty"]})
+    _save_workspace_state(str(elsewhere), {"plugins_enabled": []})
+
+    with TestClient(env["make_app"]()) as client:
+        # First start duty in `repo` so its managed session exists.
+        with client.websocket_connect("/ws") as ws_seed:
+            _until(ws_seed, lambda f: f["type"] == "plugins")
+            info = _wait(lambda: _managed(client))[0]
+            _wait(lambda: not _managed(client)[0]["busy"])
+
+        # Now open a fresh connection starting in `elsewhere` (which has plugins_enabled=[]).
+        monkeypatch.chdir(elsewhere)
+        with client.websocket_connect("/ws") as ws:
+            init_pl = _until(ws, lambda f: f["type"] == "plugins")
+            assert not any(p["enabled"] for p in init_pl["plugins"])
+
+            # Jump directly to `repo`'s managed session and toggle `duty` off.
+            ws.send_json({"type": "resume", "id": info["id"]})
+            _until(ws, lambda f: f["type"] == "resumed")
+            pl_init = _until(ws, lambda f: f["type"] == "plugins")
+            by_init = {p["name"]: p["enabled"] for p in pl_init["plugins"]}
+            assert by_init["duty"] is True and by_init["cockpit"] is True and by_init["memory"] is True
+
+            ws.send_json({"type": "set_plugin_enabled", "name": "duty", "enabled": False})
+            pl_off = _until(ws, lambda f: f["type"] == "plugins")
+            by_off = {p["name"]: p["enabled"] for p in pl_off["plugins"]}
+            assert by_off["duty"] is False
+            assert by_off["cockpit"] is True
+            assert by_off["memory"] is True
+
+
+def test_reenabling_app_plugin_from_normal_session_mounts_it_inside_revived_managed_session(env):
+    """Regression: re-enabling an app-scope plugin from a normal session must persist
+    the updated `plugins_enabled` BEFORE `mount_plugin()` so the newly spawned
+    ManagedSession mounts the plugin itself (plus all sibling plugins)."""
+    (env["tmp"] / "settings.json").write_text(
+        json.dumps({"plugins": {"enabled": ["cockpit", "memory", "duty"]}}),
+        encoding="utf-8",
+    )
+    with TestClient(env["make_app"]()) as client:
+        with client.websocket_connect("/ws") as ws:
+            pl_init = _until(ws, lambda f: f["type"] == "plugins")
+            by_init = {p["name"]: p["enabled"] for p in pl_init["plugins"]}
+            assert by_init["duty"] is True and by_init["cockpit"] is True and by_init["memory"] is True
+            _wait(lambda: _managed(client))
+            _wait(lambda: not _managed(client)[0]["busy"])
+
+            # Toggle off & back on while staying in the normal foreground session.
+            ws.send_json({"type": "set_plugin_enabled", "name": "duty", "enabled": False})
+            pl_off = _until(ws, lambda f: f["type"] == "plugins")
+            by_off = {p["name"]: p["enabled"] for p in pl_off["plugins"]}
+            assert by_off["duty"] is False and by_off["cockpit"] is True and by_off["memory"] is True
+            _wait(lambda: not _managed(client))
+
+            ws.send_json({"type": "set_plugin_enabled", "name": "duty", "enabled": True})
+            pl_on = _until(ws, lambda f: f["type"] == "plugins")
+            by_on = {p["name"]: p["enabled"] for p in pl_on["plugins"]}
+            assert by_on["duty"] is True and by_on["cockpit"] is True and by_on["memory"] is True
+
+            reborn = _wait(lambda: _managed(client))[0]
+            _wait(lambda: not _managed(client)[0]["busy"])
+            # Now view the revived managed session and confirm its own agent has all 3 plugins!
+            ws.send_json({"type": "resume", "id": reborn["id"]})
+            _until(ws, lambda f: f["type"] == "resumed")
+            ms_pl = _until(ws, lambda f: f["type"] == "plugins")
+            by_ms = {p["name"]: p["enabled"] for p in ms_pl["plugins"]}
+            assert by_ms["duty"] is True
+            assert by_ms["cockpit"] is True
+            assert by_ms["memory"] is True

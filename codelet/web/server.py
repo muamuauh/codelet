@@ -38,7 +38,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from rich.console import Console
 
-from .. import __version__
+from .. import __version__, workspace as _ws
 from ..agent_loop import AgentLoop
 from ..cli import _build_config
 from ..config import Config, LLMProvider, PermissionMode
@@ -686,13 +686,15 @@ class Connection:
         import io as _io
         quiet = Console(file=_io.StringIO())  # sink handles all output; avoids leaking os.devnull fd
         bound_sink = self.sink
+        with _ws.use(Path(self.workspace)):
+            loaded_skills = load_skills()
         self.agent = AgentLoop(
             config=config,
             console=quiet,
             sink=bound_sink,
             confirm_callback=self._confirm,
             ask_user_callback=lambda qs, _s=bound_sink: self._ask_user(qs, _s),
-            skill_index=load_skills(),
+            skill_index=loaded_skills,
             workspace=self.workspace,
         )
         self._wire_plugin_host(self.agent)
@@ -1466,6 +1468,7 @@ class Connection:
         self.managed = ms
         self.busy = False
         self._title_finalized = True
+        self._sync_plugins_setting_for_workspace()
         _save_last_session_id(ms.id)
         all_ui = self._history_transcript(notes=ms.notes)
         page = _paginate_messages(all_ui)
@@ -2001,6 +2004,62 @@ class Connection:
                 out.append({"name": name, "description": c.description or "user command", "source": "custom"})
         return out
 
+    def _sync_plugins_setting_for_workspace(self) -> None:
+        """Keep `self.settings['plugins']['enabled']` aligned with the active workspace/agent."""
+        plugins_cfg = self.settings.setdefault("plugins", {})
+        ws_state = _load_workspace_state(self.workspace)
+        ws_enabled = ws_state.get("plugins_enabled")
+        if isinstance(ws_enabled, list):
+            plugins_cfg["enabled"] = [str(x) for x in ws_enabled if x]
+            return
+        agent_enabled = (getattr(self.agent.config, "plugins", None) or {}).get("enabled")
+        if isinstance(agent_enabled, list):
+            plugins_cfg["enabled"] = [str(x) for x in agent_enabled if x]
+        else:
+            plugins_cfg["enabled"] = (
+                list(self._base_plugins_enabled) if self._base_plugins_enabled is not None else None
+            )
+
+    def _push_plugin_state(self) -> None:
+        self.send(self._plugins_frame(self.agent))
+        self.send({"type": "tools", "tools": self.agent.tools_state()})
+        self.send({"type": "skills", "skills": self.agent.skills_state()})
+        self.send({"type": "commands", "commands": self._commands_data()})
+        self._send_panels()
+        self.send({"type": "cockpit", **self._cockpit_snapshot()})
+
+    def _demote_managed_session(self, session_id: str, owner: str) -> None:
+        """Rebuild this connection as a normal foreground session on `session_id`
+        after its owning app-scope plugin was disabled, preserving all remaining
+        enabled plugins and the conversation's history/context."""
+        self.managed = None
+        self.busy = False
+        self._active_turn_task = None
+        self._dispose_saved_fg()
+        self.sink = WebSocketSink(self.outbound)
+        self._build()
+        if session_id:
+            snapshot = None
+            with contextlib.suppress(Exception):
+                snapshot = load_session(session_id)
+            if snapshot is not None:
+                restore_into(self.agent, snapshot)
+                self.store = SessionStore(
+                    session_id=session_id,
+                    project_dir=Path(self.workspace) / ".codelet",
+                    title=snapshot.get("summary") or None,
+                    created_at=snapshot.get("created_at") or None,
+                )
+                self.agent.set_cache_key(self.store.id)
+                self._title_finalized = True
+        self.send({
+            "type": "notice",
+            "level": "info",
+            "message": f"[{owner}] plugin stopped; this session is no longer managed.",
+        })
+        self._push_plugin_state()
+        self.send({"type": "telemetry", **self.agent.telemetry.snapshot()})
+
     def _set_plugin_enabled(self, name: str, enabled: bool) -> None:
         """Hot-mount or hot-unmount a plugin in place via its reversible handle
         without rebuilding `AgentLoop` or losing any live session state."""
@@ -2010,29 +2069,117 @@ class Connection:
                 self.send({"type": "notice", "message": "wait for the current turn before toggling plugins",
                            "level": "warn"})
             return
+
         plugins_cfg = self.settings.setdefault("plugins", {})
-        cur = plugins_cfg.get("enabled")
-        if cur is None:
-            cur = [p["name"] for p in self.agent.plugins_state() if p["enabled"]]
+        ws_state = _load_workspace_state(self.workspace)
+        ws_enabled = ws_state.get("plugins_enabled")
+        if isinstance(ws_enabled, list):
+            cur = [str(x) for x in ws_enabled if x]
         else:
-            cur = list(cur)
+            cur = [p["name"] for p in self.agent.plugins_state() if p["enabled"]]
+
+        prev_cur = list(cur)
+        prev_ws_enabled = list(ws_enabled) if isinstance(ws_enabled, list) else None
+        prev_cfg_enabled = (
+            list(plugins_cfg["enabled"]) if isinstance(plugins_cfg.get("enabled"), list) else plugins_cfg.get("enabled")
+        )
+        prev_agent_enabled = (
+            list(self.agent.config.plugins["enabled"])
+            if isinstance(self.agent.config.plugins.get("enabled"), list)
+            else self.agent.config.plugins.get("enabled")
+        )
+
+        norm_ws = os.path.normcase(self.workspace)
+        all_conns = list(self._all_connections) if self._all_connections is not None else [self]
+        if self not in all_conns:
+            all_conns.append(self)
+
+        demoted_conns: list[tuple["Connection", str, str]] = []
+        removed: list[str] = []
+        changed = False
+        reattached_self = False
 
         if enabled:
+            if name not in cur:
+                cur.append(name)
+            # Persist BEFORE mount_plugin so any app-scope plugin (`setup_app` ->
+            # `app.session(...)`) creating a ManagedSession reads the updated
+            # `plugins_enabled` list (including `name` itself).
+            plugins_cfg["enabled"] = list(cur)
+            self.agent.config.plugins["enabled"] = list(cur)
+            _save_workspace_state(self.workspace, {"plugins_enabled": list(cur)})
+
             ok, msg = self.agent.mount_plugin(name)
             if not ok:
+                cur = prev_cur
+                plugins_cfg["enabled"] = prev_cfg_enabled
+                self.agent.config.plugins["enabled"] = prev_agent_enabled
+                _save_workspace_state(self.workspace, {"plugins_enabled": prev_ws_enabled})
                 self.send({"type": "notice", "message": msg, "level": "warn"})
-            elif name not in cur:
-                cur.append(name)
+            else:
+                changed = True
+                # Invalidate any stashed foreground agent for this workspace so
+                # leaving a managed session never restores a stale plugin set.
+                if self._saved_fg is not None and os.path.normcase(self._saved_fg[0]) == norm_ws:
+                    self._dispose_saved_fg()
+                # If we are currently viewing the foreground copy of a conversation
+                # that just became a live managed session owned by `name`, re-attach
+                # to the managed session so we don't diverge from its live runner.
+                if (
+                    self.managed is None
+                    and self.store is not None
+                    and self.managed_mgr is not None
+                ):
+                    ms_reborn = self.managed_mgr.get(self.store.id)
+                    if ms_reborn is not None and ms_reborn.owner == name:
+                        old_agent = self.agent
+                        self.agent = None  # type: ignore[assignment]
+                        with contextlib.suppress(Exception):
+                            old_agent._applied_plugins.dispose_all(old_agent.registry)
+                        self._view_managed(ms_reborn)
+                        reattached_self = True
         else:
             unmounted = self.agent.unmount_plugin(name)
-            for u in unmounted:
+            removed = list(unmounted) if unmounted else [name]
+            for u in removed:
                 if u in cur:
                     cur.remove(u)
+            plugins_cfg["enabled"] = list(cur)
+            self.agent.config.plugins["enabled"] = list(cur)
+            _save_workspace_state(self.workspace, {"plugins_enabled": list(cur)})
+            changed = True
+
+            if self._saved_fg is not None and os.path.normcase(self._saved_fg[0]) == norm_ws:
+                self._dispose_saved_fg()
+
+            stopped_owners = set(removed)
+            # Detach every connection currently viewing a managed session owned by
+            # a disabled plugin BEFORE `app_host.stop()` calls `stop_owner()` (which
+            # runs `dispose_all()` on that managed session's agent). Otherwise any
+            # viewer attached to it would see 0/N plugins enabled on a dead agent.
+            for conn in all_conns:
+                ms = conn.managed
+                if ms is not None and ms.owner in stopped_owners:
+                    with contextlib.suppress(Exception):
+                        ms._persist()
+                    sid = ms.id
+                    owner = ms.owner
+                    ms.detach(conn.outbound)
+                    conn.managed = None
+                    conn.busy = False
+                    conn._active_turn_task = None
+                    conn._dispose_saved_fg()
+                    demoted_conns.append((conn, sid, owner))
+
             app_host = get_app_host()
             if app_host is not None:
-                for u in unmounted or [name]:
+                for u in removed:
                     with contextlib.suppress(Exception):
                         app_host.stop(u)
+
+            for conn, sid, owner in demoted_conns:
+                conn._demote_managed_session(sid, owner)
+
             if len(unmounted) > 1:
                 self.send({
                     "type": "notice",
@@ -2040,16 +2187,41 @@ class Connection:
                     "level": "info",
                 })
 
-        plugins_cfg["enabled"] = cur
-        self.agent.config.plugins["enabled"] = list(cur)
-        _save_workspace_state(self.workspace, {"plugins_enabled": list(cur)})
+        if changed:
+            # Keep other idle live managed sessions & peer connections in the same
+            # workspace aligned with the new plugin set.
+            if self.managed_mgr is not None:
+                for ms in list(self.managed_mgr.sessions.values()):
+                    if ms is self.managed or ms.busy:
+                        continue
+                    if os.path.normcase(str(ms.workspace)) != norm_ws:
+                        continue
+                    ms.agent.config.plugins["enabled"] = list(cur)
+                    if enabled:
+                        ms.agent.mount_plugin(name)
+                    else:
+                        ms.agent.unmount_plugin(name)
 
-        self.send(self._plugins_frame(self.agent))
-        self.send({"type": "tools", "tools": self.agent.tools_state()})
-        self.send({"type": "skills", "skills": self.agent.skills_state()})
-        self.send({"type": "commands", "commands": self._commands_data()})
-        self._send_panels()
-        self.send({"type": "cockpit", **self._cockpit_snapshot()})
+            demoted_set = {c for c, _sid, _owner in demoted_conns}
+            for conn in all_conns:
+                if conn is self or conn in demoted_set:
+                    continue
+                if os.path.normcase(conn.workspace) != norm_ws:
+                    continue
+                if conn._saved_fg is not None and os.path.normcase(conn._saved_fg[0]) == norm_ws:
+                    conn._dispose_saved_fg()
+                conn.settings.setdefault("plugins", {})["enabled"] = list(cur)
+                if conn.managed is None and not conn.busy:
+                    conn.agent.config.plugins["enabled"] = list(cur)
+                    if enabled:
+                        conn.agent.mount_plugin(name)
+                    else:
+                        conn.agent.unmount_plugin(name)
+                if not conn.busy and not (conn.managed is not None and conn.managed.busy):
+                    conn._push_plugin_state()
+
+        if not reattached_self and not any(c is self for c, _sid, _owner in demoted_conns):
+            self._push_plugin_state()
 
     def _new_conversation(self) -> None:
         """Fresh agent + new session id in the same workspace, keeping model/mode.
@@ -2157,6 +2329,7 @@ class Connection:
             self.agent = bg.agent
             self.store = bg.store
             self.sink = bg.sink
+            self._sync_plugins_setting_for_workspace()
             self._active_turn_task = bg.task
             self.busy = bg.task is not None and not bg.task.done()
             self._title_finalized = bg.title_finalized
