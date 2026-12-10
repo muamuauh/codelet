@@ -615,7 +615,11 @@ function scroll(force = false) {
     });
   }
 }
-function toggleEmpty() { $("empty").classList.toggle("hidden", transcript.children.length > 0); }
+function toggleEmpty() {
+  const isEmpty = transcript.children.length === 0;
+  $("empty").classList.toggle("hidden", !isEmpty);
+  if (isEmpty && typeof loadWorkspacePulse === "function") loadWorkspacePulse();
+}
 
 async function copyText(text, btn, withLabel) {
   try { await navigator.clipboard.writeText(text); }
@@ -1485,6 +1489,9 @@ function render(ev) {
       return;
     }
     case "permission_request": return showDiff(ev);
+    case "suggestions": return renderNextStepSuggestions(ev.items || []);
+    case "inline_nudges": return renderInlineNudges(ev.items || []);
+    case "checkpoint_created": return;
     case "user_question": return showUserQuestion(ev);
     case "user_question_resolved": return onUserQuestionResolved(ev);
     case "question_expired": return onQuestionExpired(ev);
@@ -9640,6 +9647,7 @@ $("st-auto-save")?.addEventListener("click", async () => {
     }
     settingsState = r;
     populateAutonomySettings(r.autonomy);
+    if (typeof loadWorkspacePulse === "function") loadWorkspacePulse();
     setAutonomyFeedback("✓ 自主与主动设置已保存并立即生效", "ok");
   } catch (err) {
     setAutonomyFeedback("✕ 保存失败: " + err.message, "err");
@@ -9647,3 +9655,116 @@ $("st-auto-save")?.addEventListener("click", async () => {
     if (btn) btn.disabled = false;
   }
 });
+
+// ---------- Phase 2: Proactive Suggestions, Inline Nudges & Workspace Pulse ----------
+function clearProactiveBars() {
+  document.querySelectorAll(".next-steps-bar, .inline-nudges-bar").forEach((n) => n.remove());
+}
+
+function triggerProactivePrompt(promptText, slashCmd = "", fillOnly = false) {
+  clearProactiveBars();
+  if (slashCmd) {
+    send({ type: "slash", line: slashCmd });
+    return;
+  }
+  const text = String(promptText || "").trim();
+  if (!text) return;
+  if (fillOnly) {
+    input.value = text;
+    input.focus();
+    autoResize();
+    return;
+  }
+  input.value = text;
+  autoResize();
+  const form = $("composer");
+  if (form) form.dispatchEvent(new Event("submit", { cancelable: true }));
+}
+
+function renderNextStepSuggestions(items) {
+  document.querySelectorAll(".next-steps-bar").forEach((n) => n.remove());
+  if (!Array.isArray(items) || !items.length) return;
+  const bar = el("div", "next-steps-bar");
+  bar.appendChild(el("span", "ns-lbl", "💡 下一步建议"));
+  items.slice(0, 3).forEach((item) => {
+    const btn = el("button", "next-step-chip", item.label || "继续");
+    btn.type = "button";
+    btn.title = (item.prompt || "") + "（点击发送，Shift+点击填入输入框）";
+    btn.addEventListener("click", (e) => triggerProactivePrompt(item.prompt, "", e.shiftKey));
+    bar.appendChild(btn);
+  });
+  const dismiss = el("button", "ns-dismiss", "×");
+  dismiss.type = "button";
+  dismiss.title = "关闭建议";
+  dismiss.addEventListener("click", () => bar.remove());
+  bar.appendChild(dismiss);
+  transcript.appendChild(bar);
+  scrollBottom();
+}
+
+function renderInlineNudges(items) {
+  document.querySelectorAll(".inline-nudges-bar").forEach((n) => n.remove());
+  if (!Array.isArray(items) || !items.length) return;
+  const bar = el("div", "inline-nudges-bar");
+  items.forEach((n) => {
+    const row = el("div", "inline-nudge" + (n.level === "warn" ? " warn" : ""));
+    row.appendChild(el("span", "in-msg", n.message || ""));
+    if (n.action_label && (n.action_prompt || n.action_slash)) {
+      const act = el("button", "btn ghost sm", n.action_label);
+      act.type = "button";
+      act.addEventListener("click", () => {
+        row.remove();
+        triggerProactivePrompt(n.action_prompt || "", n.action_slash || "", false);
+      });
+      row.appendChild(act);
+    }
+    const x = el("button", "ns-dismiss", "×");
+    x.type = "button";
+    x.addEventListener("click", () => {
+      row.remove();
+      if (!bar.children.length) bar.remove();
+    });
+    row.appendChild(x);
+    bar.appendChild(row);
+  });
+  transcript.appendChild(bar);
+  scrollBottom();
+}
+
+async function loadWorkspacePulse() {
+  const box = $("workspace-pulse");
+  if (!box) return;
+  try {
+    const r = await (await fetch("/api/autonomy/pulse")).json();
+    if (!r.ok || !r.enabled || !r.pulse) {
+      box.classList.add("hidden");
+      box.innerHTML = "";
+      return;
+    }
+    const p = r.pulse;
+    box.innerHTML = "";
+    const head = el("div", "ws-pulse-head");
+    head.appendChild(el("span", "ws-pulse-title", `⚡ 工作区脉搏 · ${p.workspace_name || ""}`));
+    const metaParts = [];
+    if (p.git_branch) metaParts.push(`分支 ${p.git_branch}`);
+    if (p.dirty_count > 0) metaParts.push(`${p.dirty_count} 处未提交改动`);
+    else if (p.git_branch) metaParts.push("工作区干净");
+    if (p.attention_sessions && p.attention_sessions.length) metaParts.push(`${p.attention_sessions.length} 个托管会话待关注`);
+    if (p.failed_schedules && p.failed_schedules.length) metaParts.push(`${p.failed_schedules.length} 个定时任务异常`);
+    head.appendChild(el("span", "ws-pulse-meta", metaParts.join(" · ")));
+    box.appendChild(head);
+    if (Array.isArray(p.actions) && p.actions.length) {
+      const acts = el("div", "ws-pulse-acts");
+      p.actions.forEach((a) => {
+        const b = el("button", "next-step-chip", a.label || "");
+        b.type = "button";
+        b.addEventListener("click", () => triggerProactivePrompt(a.prompt || "", a.slash || "", false));
+        acts.appendChild(b);
+      });
+      box.appendChild(acts);
+    }
+    box.classList.remove("hidden");
+  } catch (_) {
+    box.classList.add("hidden");
+  }
+}

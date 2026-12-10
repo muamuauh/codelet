@@ -1229,6 +1229,29 @@ class Connection:
             "active_session_id": self.store.id if still_active and self.store is not None else None,
         })
 
+    async def _generate_proactive_suggestions(
+        self,
+        *,
+        run_agent: AgentLoop,
+        session_id: str,
+        user_text: str,
+        assistant_text: str,
+        edited_files: list[str],
+        ran_tests: bool,
+    ) -> None:
+        from ..autonomy import generate_next_steps
+        items = await generate_next_steps(
+            client=run_agent.client,
+            config=run_agent.config,
+            telemetry=run_agent.telemetry,
+            user_text=user_text,
+            assistant_text=assistant_text,
+            edited_files=edited_files,
+            ran_tests=ran_tests,
+        )
+        if items and self.agent is run_agent and (self.store is None or self.store.id == session_id):
+            self.send({"type": "suggestions", "session_id": session_id, "items": items})
+
     async def _on_prompt(self, text: str, attachments: list[dict[str, Any]] | None = None) -> None:
         attachments = attachments or []
         # Image attachments -> vision content blocks; other files -> a path note the
@@ -1390,6 +1413,33 @@ class Connection:
                     "cost_limit_hit": bool(getattr(run_agent, "last_cost_limit_hit", False)),
                     "cost_limit_usd": float(getattr(run_agent.config, "turn_cost_limit_usd", 0.0) or 0.0),
                 })
+                # Phase 2: optional inline health nudges & async next-step suggestion chips
+                auto_cfg = getattr(run_agent.config, "autonomy", None)
+                if auto_cfg is not None and not bg_cancelled and not bg_error:
+                    edited = list(getattr(run_agent, "last_edited_files", None) or [])
+                    ran_tests = bool(getattr(run_agent, "last_ran_tests", False))
+                    if auto_cfg.inline_nudges_enabled:
+                        from ..autonomy import collect_inline_nudges
+                        ctx_win = max(1, int(getattr(run_agent.config, "context_window", 200_000) or 200_000))
+                        ctx_tok = int(getattr(run_agent.telemetry.last, "input_tokens", 0) or 0)
+                        nudges = collect_inline_nudges(
+                            edited_files=edited,
+                            ran_tests=ran_tests,
+                            context_ratio=ctx_tok / ctx_win,
+                        )
+                        if nudges:
+                            self.send({"type": "inline_nudges", "session_id": run_sid, "items": nudges})
+                    if auto_cfg.proactive_suggestions_enabled:
+                        sug_task = asyncio.create_task(self._generate_proactive_suggestions(
+                            run_agent=run_agent,
+                            session_id=run_sid,
+                            user_text=text,
+                            assistant_text=str(getattr(run_agent, "last_turn_final_text", "") or ""),
+                            edited_files=edited,
+                            ran_tests=ran_tests,
+                        ))
+                        self._aux_tasks.add(sug_task)
+                        sug_task.add_done_callback(self._aux_tasks.discard)
                 # Plugin-requested turns that arrived while this one ran.
                 asyncio.get_running_loop().call_soon(self._drain_plugin_prompts)
             else:
@@ -3794,6 +3844,24 @@ def create_app(
             if audit is not None:
                 return {"ok": True, "audit": audit.summary()}
         return {"ok": True, "audit": {"total": 0, "recent": []}}
+
+    @app.get("/api/autonomy/pulse")
+    async def api_get_workspace_pulse(workspace: str | None = None, force: bool = False) -> dict[str, Any]:
+        from ..autonomy import build_workspace_pulse
+        from ..config import AutonomyConfig
+        auto_cfg = AutonomyConfig.from_dict(settings.get("autonomy"))
+        if not auto_cfg.workspace_pulse_enabled and not force:
+            return {"ok": True, "enabled": False, "pulse": None}
+        ws = (workspace or "").strip() or _active_workspace_for_api()
+        ms_list = managed.state() if managed is not None else []
+        sched_list: list[dict[str, Any]] = []
+        with contextlib.suppress(Exception):
+            from ..scheduler import list_schedules
+            sched_list = [s.to_dict() if hasattr(s, "to_dict") else dict(s) for s in list_schedules()]
+        pulse = await asyncio.to_thread(
+            build_workspace_pulse, ws, managed_sessions=ms_list, schedules=sched_list
+        )
+        return {"ok": True, "enabled": True, "pulse": pulse}
 
     @app.post("/api/settings/sandbox/test")
     async def api_test_sandbox(request: Request) -> Any:

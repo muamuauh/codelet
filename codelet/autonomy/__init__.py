@@ -11,12 +11,22 @@ from .supervisor import (
     check_hard_invariant,
 )
 from .checkpoint import CheckpointManager
+from .advisor import (
+    StuckDetector,
+    build_workspace_pulse,
+    collect_inline_nudges,
+    generate_next_steps,
+)
 
 __all__ = [
     "AISupervisor",
     "ApprovalMemory",
     "AutonomyAuditLog",
     "CheckpointManager",
+    "StuckDetector",
     "SupervisorDecision",
+    "build_workspace_pulse",
     "check_hard_invariant",
+    "collect_inline_nudges",
+    "generate_next_steps",
 ]
