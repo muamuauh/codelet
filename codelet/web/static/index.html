@@ -716,6 +716,7 @@
       <pre id="modal-diff" class="diff"></pre>
       <div class="modal-actions">
         <button id="reject" class="btn ghost" type="button">Reject</button>
+        <button id="approve-remember" class="btn secondary hidden" type="button">批准并记住</button>
         <button id="approve-domain" class="btn secondary hidden" type="button">放行域名并在沙盒重试</button>
         <button id="approve" class="btn primary" type="button">Approve</button>
       </div>
@@ -786,6 +787,10 @@
         <button class="st-nav-item" type="button" data-st-tab="plugins">
           <svg class="ic" viewBox="0 0 24 24"><path d="M12 2v4"/><path d="M12 18v4"/><path d="M4.93 4.93l2.83 2.83"/><path d="M16.24 16.24l2.83 2.83"/><path d="M2 12h4"/><path d="M18 12h4"/><path d="M4.93 19.07l2.83-2.83"/><path d="M16.24 7.76l2.83-2.83"/><circle cx="12" cy="12" r="3"/></svg>
           <span data-i18n="st.nav.plugins">插件</span>
+        </button>
+        <button class="st-nav-item" type="button" data-st-tab="autonomy">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M12 2a4 4 0 0 1 4 4v2h2a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2V6a4 4 0 0 1 4-4z"/><circle cx="9" cy="14" r="1"/><circle cx="15" cy="14" r="1"/></svg>
+          <span data-i18n="st.nav.autonomy">自主与主动</span>
         </button>
         <button class="st-nav-item" type="button" data-st-tab="about">
           <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
@@ -1370,6 +1375,173 @@
                 <span class="st-spacer"></span>
                 <button id="st-pl-save" class="btn primary" type="button" data-i18n="st.pl.save">保存插件设置</button>
               </div>
+            </div>
+          </section>
+
+          <!-- Tab 3.5: Autonomy & Proactivity -->
+          <section class="st-pane hidden" data-st-pane="autonomy">
+            <details class="st-sec st-sec-collapsible" data-st-sec="auto-supervisor" open>
+              <summary class="st-sec-title st-sec-sum">
+                <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+                <span>小模型智能审批官（AI Supervisor）</span>
+              </summary>
+              <div class="st-sec-body">
+                <div class="st-opt-row">
+                  <div class="st-opt-info"><b>启用小模型自主审批</b><small>灰区命令与常规修改由辅助小模型做风险评估并自动放行；硬红线（实盘/凭据/破坏性命令/强制推送）永远转人工或硬拦截，异常与超时一律退回人工</small></div>
+                  <label class="toggle-switch"><input id="st-auto-sv-on" type="checkbox" /><span class="toggle-track"></span></label>
+                </div>
+                <div class="st-row">
+                  <label class="st-field">
+                    <span class="st-lbl">自治档位</span>
+                    <select id="st-auto-sv-level" class="st-input">
+                      <option value="conservative">保守（仅代审低风险只读/测试命令）</option>
+                      <option value="balanced">均衡（代审低风险开发修改与本地测试）</option>
+                      <option value="autonomous">高自主（低/中风险可放行，高风险仍转人工）</option>
+                    </select>
+                  </label>
+                  <label class="st-field">
+                    <span class="st-lbl">审批模型（留空自动用 aux_model）</span>
+                    <input id="st-auto-sv-model" class="st-input mono" type="text" placeholder="留空自动沿用辅助小模型" />
+                  </label>
+                </div>
+                <div class="st-row">
+                  <label class="st-field">
+                    <span class="st-lbl">最低放行置信度 (0.50 - 0.99)</span>
+                    <input id="st-auto-sv-conf" class="st-input mono" type="number" min="0.50" max="0.99" step="0.05" value="0.80" />
+                  </label>
+                  <label class="st-field">
+                    <span class="st-lbl">单轮连续拦截熔断次数</span>
+                    <input id="st-auto-sv-max-deny" class="st-input mono" type="number" min="1" max="20" step="1" value="3" />
+                  </label>
+                </div>
+                <div class="st-opt-row">
+                  <div class="st-opt-info"><b>允许代审沙盒被拦重试</b><small>沙盒拦截后，是否允许小模型评估是否放行宿主机重试（默认关闭；主动绕过沙盒永远需人工确认）</small></div>
+                  <label class="toggle-switch"><input id="st-auto-sv-sbx" type="checkbox" /><span class="toggle-track"></span></label>
+                </div>
+                <div class="st-opt-row">
+                  <div class="st-opt-info"><b>允许代审插件交互确认</b><small>是否允许小模型代审插件通过 ctx.confirm() 发起的二级确认（命中硬红线仍强制人工确认）</small></div>
+                  <label class="toggle-switch"><input id="st-auto-sv-plugin" type="checkbox" /><span class="toggle-track"></span></label>
+                </div>
+                <div class="st-opt-row">
+                  <div class="st-opt-info"><b>工作区审批规则记忆</b><small>点击「批准并记住」后在当前工作区记住该安全模式，后续零耗时自动放行</small></div>
+                  <label class="toggle-switch"><input id="st-auto-mem-on" type="checkbox" checked /><span class="toggle-track"></span></label>
+                </div>
+                <div class="st-auto-subbox">
+                  <div class="st-auto-subhead"><span>当前工作区已记住规则</span><button id="st-auto-rules-refresh" class="btn ghost sm" type="button">刷新</button></div>
+                  <div id="st-auto-rules-list" class="st-auto-list"><div class="st-hint">暂无记住的规则</div></div>
+                </div>
+              </div>
+            </details>
+
+            <details class="st-sec st-sec-collapsible" data-st-sec="auto-checkpoint" open>
+              <summary class="st-sec-title st-sec-sum">
+                <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+                <span>自动检查点与一键回滚（Auto-Checkpoint）</span>
+              </summary>
+              <div class="st-sec-body">
+                <div class="st-opt-row">
+                  <div class="st-opt-info"><b>修改文件前自动创建 Git 轻量检查点</b><small>不污染 git stash 列表和提交历史，支持一键回滚到本轮修改前</small></div>
+                  <label class="toggle-switch"><input id="st-auto-cp-on" type="checkbox" /><span class="toggle-track"></span></label>
+                </div>
+                <div class="st-auto-subbox">
+                  <div class="st-auto-subhead"><span>当前工作区检查点</span><button id="st-auto-cp-refresh" class="btn ghost sm" type="button">刷新</button></div>
+                  <div id="st-auto-cp-list" class="st-auto-list"><div class="st-hint">暂无检查点</div></div>
+                </div>
+              </div>
+            </details>
+
+            <details class="st-sec st-sec-collapsible" data-st-sec="auto-proactive">
+              <summary class="st-sec-title st-sec-sum">
+                <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+                <span>主动建议与过程自检（Proactive Advisor）</span>
+              </summary>
+              <div class="st-sec-body">
+                <div class="st-opt-row">
+                  <div class="st-opt-info"><b>轮末下一步建议芯片</b><small>每轮回答结束后由辅助小模型异步生成 2–3 个可直接点击执行的下一步建议</small></div>
+                  <label class="toggle-switch"><input id="st-auto-sug-on" type="checkbox" /><span class="toggle-track"></span></label>
+                </div>
+                <div class="st-opt-row">
+                  <div class="st-opt-info"><b>工作区开场脉搏卡片</b><small>新建对话或切换工作区时自动汇总 Git 改动、未完成 Todo 与待关注任务，给出建议切入点</small></div>
+                  <label class="toggle-switch"><input id="st-auto-pulse-on" type="checkbox" /><span class="toggle-track"></span></label>
+                </div>
+                <div class="st-opt-row">
+                  <div class="st-opt-info"><b>卡死检测与自动换路</b><small>连续重复调用同一工具或反复报错时自动注入策略反思提示，避免空转</small></div>
+                  <label class="toggle-switch"><input id="st-auto-stuck-on" type="checkbox" /><span class="toggle-track"></span></label>
+                </div>
+                <div class="st-row">
+                  <label class="st-field">
+                    <span class="st-lbl">卡死触发阈值（连续重复/报错次数）</span>
+                    <input id="st-auto-stuck-th" class="st-input mono" type="number" min="2" max="10" step="1" value="3" />
+                  </label>
+                  <label class="st-field">
+                    <span class="st-lbl">建议生成模型（留空用 aux_model）</span>
+                    <input id="st-auto-sug-model" class="st-input mono" type="text" placeholder="留空自动沿用辅助小模型" />
+                  </label>
+                </div>
+                <div class="st-opt-row">
+                  <div class="st-opt-info"><b>过程内主动体检轻提示</b><small>修改代码后未跑测试、上下文逼近压缩阈值等情况时给出可忽略的轻量提示</small></div>
+                  <label class="toggle-switch"><input id="st-auto-nudge-on" type="checkbox" /><span class="toggle-track"></span></label>
+                </div>
+              </div>
+            </details>
+
+            <details class="st-sec st-sec-collapsible" data-st-sec="auto-goals-verify">
+              <summary class="st-sec-title st-sec-sum">
+                <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+                <span>验收自愈、后台目标与静默复盘</span>
+              </summary>
+              <div class="st-sec-body">
+                <div class="st-opt-row">
+                  <div class="st-opt-info"><b>完成前强制验收闭环（Verify-Before-Finish）</b><small>本轮修改过代码后，在结束前自动执行验收命令，失败则自动进入自修循环</small></div>
+                  <label class="toggle-switch"><input id="st-auto-verify-on" type="checkbox" /><span class="toggle-track"></span></label>
+                </div>
+                <div class="st-row">
+                  <label class="st-field">
+                    <span class="st-lbl">验收命令（留空自动探测 pytest / npm test）</span>
+                    <input id="st-auto-verify-cmd" class="st-input mono" type="text" placeholder="如 pytest -q 或留空自动探测" />
+                  </label>
+                  <label class="st-field">
+                    <span class="st-lbl">验收失败最大自动自修次数</span>
+                    <input id="st-auto-verify-retries" class="st-input mono" type="number" min="0" max="6" step="1" value="2" />
+                  </label>
+                </div>
+                <div class="st-opt-row">
+                  <div class="st-opt-info"><b>后台自主目标任务（Goal Runs）</b><small>允许下发带费用/轮次预算的后台自主目标任务，推进到底或在需拍板时通知你</small></div>
+                  <label class="toggle-switch"><input id="st-auto-goals-on" type="checkbox" /><span class="toggle-track"></span></label>
+                </div>
+                <div class="st-row">
+                  <label class="st-field">
+                    <span class="st-lbl">后台目标默认费用预算 (USD)</span>
+                    <input id="st-auto-goal-budget" class="st-input mono" type="number" min="0" max="500" step="0.5" value="2.0" />
+                  </label>
+                  <label class="st-field">
+                    <span class="st-lbl">后台目标默认最大轮次</span>
+                    <input id="st-auto-goal-turns" class="st-input mono" type="number" min="5" max="200" step="5" value="40" />
+                  </label>
+                </div>
+                <div class="st-opt-row">
+                  <div class="st-opt-info"><b>Cockpit 自主行为审计面板</b><small>在 Cockpit 中汇总本会话 AI 自动审批、规则命中、检查点与自愈记录</small></div>
+                  <label class="toggle-switch"><input id="st-auto-audit-on" type="checkbox" checked /><span class="toggle-track"></span></label>
+                </div>
+                <div class="st-opt-row">
+                  <div class="st-opt-info"><b>会话后静默复盘（Auto-Reflect）</b><small>复杂任务或踩坑解决后由小模型异步提炼候选经验卡 / 偏好记忆，一键确认入库</small></div>
+                  <label class="toggle-switch"><input id="st-auto-reflect-on" type="checkbox" /><span class="toggle-track"></span></label>
+                </div>
+                <div class="st-opt-row">
+                  <div class="st-opt-info"><b>事件驱动观察器与静默预研（Watchers）</b><small>监听指定日志文件报错或分支变动，先在后台只读预研并推送带操作按钮的诊断卡</small></div>
+                  <label class="toggle-switch"><input id="st-auto-watch-on" type="checkbox" /><span class="toggle-track"></span></label>
+                </div>
+                <div id="st-auto-watchers-box" class="st-auto-subbox">
+                  <div class="st-auto-subhead"><span>观察器规则（Phase 4 可视化管理）</span><button id="st-auto-watch-add" class="btn ghost sm" type="button">+ 添加观察器</button></div>
+                  <div id="st-auto-watchers-list" class="st-auto-list"><div class="st-hint">暂无观察器规则</div></div>
+                </div>
+              </div>
+            </details>
+
+            <div id="st-auto-feedback" class="st-feedback hidden"></div>
+            <div class="modal-actions st-actions">
+              <span class="st-spacer"></span>
+              <button id="st-auto-save" class="btn primary" type="button">保存自主与主动设置</button>
             </div>
           </section>
 

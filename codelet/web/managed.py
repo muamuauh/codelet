@@ -313,8 +313,9 @@ class ManagedSession:
             self.manager.changed()
 
     # ---- approvals / questions (agent callbacks) ---------------------------------
-    async def confirm(self, tool_name: str, diff: str) -> bool:
-        return bool(await self._wait({"type": "permission_request", "tool": tool_name, "diff": diff}))
+    async def confirm(self, tool_name: str, diff: str) -> Any:
+        res = await self._wait({"type": "permission_request", "tool": tool_name, "diff": diff})
+        return res if isinstance(res, dict) else bool(res)
 
     async def ask_user(self, questions: list[dict[str, Any]]) -> dict[str, Any]:
         res = await self._wait({"type": "user_question", "questions": questions})

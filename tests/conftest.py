@@ -21,6 +21,8 @@ def _isolate_global_user_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
     # must never restore (and start) the user's real plugin schedulers.
     monkeypatch.setattr("codelet.plugins.app._registry_path", lambda: tmp_path / "_test_app_plugins.json")
     monkeypatch.setattr("codelet.web.managed._registry_path", lambda: tmp_path / "_test_managed_sessions.json")
-    # ...nor read or write the user's real secret vault.
+    # ...nor read or write the user's real secret vault or autonomy state.
     from codelet import secret_store
     monkeypatch.setattr(secret_store, "_default_store", secret_store.SecretStore(tmp_path / "_test_vault"))
+    monkeypatch.setattr("codelet.autonomy.supervisor._approval_memory_path", lambda: tmp_path / "_test_approval_memory.json")
+    monkeypatch.setattr("codelet.autonomy.checkpoint._checkpoints_path", lambda: tmp_path / "_test_checkpoints.json")

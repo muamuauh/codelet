@@ -27,6 +27,7 @@ REASONING_EFFORTS = ("auto", "off", "low", "medium", "high")
 SANDBOX_MODES = ("workspace-write", "read-only", "off")
 SANDBOX_BACKENDS = ("auto", "native", "wsl_bwrap", "docker", "off")
 SANDBOX_NETWORK_MODES = ("allowlist", "off", "allow")
+SUPERVISOR_LEVELS = ("conservative", "balanced", "autonomous")
 
 DEFAULT_SANDBOX_ALLOWED_DOMAINS: tuple[str, ...] = (
     # Core Python / Node / Git registries
@@ -148,6 +149,162 @@ class SandboxConfig:
 
 
 @dataclass
+class AutonomyConfig:
+    """User-togglable autonomy & proactivity features across all 4 phases.
+
+    Every active/proactive automation defaults to OFF so users opt in explicitly
+    from Settings Center -> Autonomy, and can toggle any capability independently.
+    """
+    # Phase 1: AI Supervisor, Approval Memory, Auto-Checkpoint
+    supervisor_enabled: bool = False
+    supervisor_level: str = "balanced"            # conservative | balanced | autonomous
+    supervisor_model: str = ""                    # empty -> aux_model -> active model
+    supervisor_timeout_s: float = 12.0
+    supervisor_min_confidence: float = 0.80
+    supervisor_allow_sandbox_retry: bool = False
+    supervisor_allow_plugin_confirm: bool = False
+    approval_memory_enabled: bool = True
+    auto_checkpoint_enabled: bool = False
+    max_supervisor_denies_per_turn: int = 3
+
+    # Phase 2: Proactive Suggestions, Workspace Pulse, Stuck Detector, Inline Nudges
+    proactive_suggestions_enabled: bool = False
+    proactive_suggestions_model: str = ""
+    workspace_pulse_enabled: bool = False
+    stuck_detector_enabled: bool = False
+    stuck_repeat_threshold: int = 3
+    inline_nudges_enabled: bool = False
+
+    # Phase 3: Verify-Before-Finish, Background Goal Runs, Autonomy Audit
+    verify_before_finish_enabled: bool = False
+    verify_command: str = ""
+    verify_max_retries: int = 2
+    goal_runs_enabled: bool = False
+    goal_default_budget_usd: float = 2.0
+    goal_default_max_turns: int = 40
+    autonomy_audit_enabled: bool = True
+
+    # Phase 4: Post-Session Auto-Reflect, Event-Driven Watchers
+    auto_reflect_enabled: bool = False
+    auto_reflect_min_tool_calls: int = 4
+    watchers_enabled: bool = False
+    watcher_poll_seconds: float = 15.0
+    watchers: list[dict[str, Any]] = field(default_factory=list)
+
+    def normalized(self) -> "AutonomyConfig":
+        level = str(self.supervisor_level or "balanced").strip().lower()
+        if level not in SUPERVISOR_LEVELS:
+            level = "balanced"
+        clean_watchers: list[dict[str, Any]] = []
+        for item in (self.watchers or []):
+            if isinstance(item, dict) and str(item.get("name") or item.get("id") or "").strip():
+                clean_watchers.append(dict(item))
+        return AutonomyConfig(
+            supervisor_enabled=bool(self.supervisor_enabled),
+            supervisor_level=level,
+            supervisor_model=str(self.supervisor_model or "").strip(),
+            supervisor_timeout_s=max(2.0, min(60.0, float(self.supervisor_timeout_s or 12.0))),
+            supervisor_min_confidence=max(0.5, min(0.99, float(self.supervisor_min_confidence or 0.80))),
+            supervisor_allow_sandbox_retry=bool(self.supervisor_allow_sandbox_retry),
+            supervisor_allow_plugin_confirm=bool(self.supervisor_allow_plugin_confirm),
+            approval_memory_enabled=bool(self.approval_memory_enabled),
+            auto_checkpoint_enabled=bool(self.auto_checkpoint_enabled),
+            max_supervisor_denies_per_turn=max(1, min(20, int(self.max_supervisor_denies_per_turn or 3))),
+            proactive_suggestions_enabled=bool(self.proactive_suggestions_enabled),
+            proactive_suggestions_model=str(self.proactive_suggestions_model or "").strip(),
+            workspace_pulse_enabled=bool(self.workspace_pulse_enabled),
+            stuck_detector_enabled=bool(self.stuck_detector_enabled),
+            stuck_repeat_threshold=max(2, min(10, int(self.stuck_repeat_threshold or 3))),
+            inline_nudges_enabled=bool(self.inline_nudges_enabled),
+            verify_before_finish_enabled=bool(self.verify_before_finish_enabled),
+            verify_command=str(self.verify_command or "").strip(),
+            verify_max_retries=max(0, min(6, int(self.verify_max_retries if self.verify_max_retries is not None else 2))),
+            goal_runs_enabled=bool(self.goal_runs_enabled),
+            goal_default_budget_usd=max(0.0, min(500.0, float(self.goal_default_budget_usd if self.goal_default_budget_usd is not None else 2.0))),
+            goal_default_max_turns=max(5, min(200, int(self.goal_default_max_turns or 40))),
+            autonomy_audit_enabled=bool(self.autonomy_audit_enabled),
+            auto_reflect_enabled=bool(self.auto_reflect_enabled),
+            auto_reflect_min_tool_calls=max(1, min(50, int(self.auto_reflect_min_tool_calls or 4))),
+            watchers_enabled=bool(self.watchers_enabled),
+            watcher_poll_seconds=max(5.0, min(600.0, float(self.watcher_poll_seconds or 15.0))),
+            watchers=clean_watchers,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        c = self.normalized()
+        return {
+            "supervisor_enabled": c.supervisor_enabled,
+            "supervisor_level": c.supervisor_level,
+            "supervisor_model": c.supervisor_model,
+            "supervisor_timeout_s": c.supervisor_timeout_s,
+            "supervisor_min_confidence": c.supervisor_min_confidence,
+            "supervisor_allow_sandbox_retry": c.supervisor_allow_sandbox_retry,
+            "supervisor_allow_plugin_confirm": c.supervisor_allow_plugin_confirm,
+            "approval_memory_enabled": c.approval_memory_enabled,
+            "auto_checkpoint_enabled": c.auto_checkpoint_enabled,
+            "max_supervisor_denies_per_turn": c.max_supervisor_denies_per_turn,
+            "proactive_suggestions_enabled": c.proactive_suggestions_enabled,
+            "proactive_suggestions_model": c.proactive_suggestions_model,
+            "workspace_pulse_enabled": c.workspace_pulse_enabled,
+            "stuck_detector_enabled": c.stuck_detector_enabled,
+            "stuck_repeat_threshold": c.stuck_repeat_threshold,
+            "inline_nudges_enabled": c.inline_nudges_enabled,
+            "verify_before_finish_enabled": c.verify_before_finish_enabled,
+            "verify_command": c.verify_command,
+            "verify_max_retries": c.verify_max_retries,
+            "goal_runs_enabled": c.goal_runs_enabled,
+            "goal_default_budget_usd": c.goal_default_budget_usd,
+            "goal_default_max_turns": c.goal_default_max_turns,
+            "autonomy_audit_enabled": c.autonomy_audit_enabled,
+            "auto_reflect_enabled": c.auto_reflect_enabled,
+            "auto_reflect_min_tool_calls": c.auto_reflect_min_tool_calls,
+            "watchers_enabled": c.watchers_enabled,
+            "watcher_poll_seconds": c.watcher_poll_seconds,
+            "watchers": [dict(w) for w in c.watchers],
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any] | None) -> "AutonomyConfig":
+        if not isinstance(raw, dict):
+            return cls().normalized()
+        d = cls()
+        bool_keys = (
+            "supervisor_enabled", "supervisor_allow_sandbox_retry", "supervisor_allow_plugin_confirm",
+            "approval_memory_enabled", "auto_checkpoint_enabled",
+            "proactive_suggestions_enabled", "workspace_pulse_enabled", "stuck_detector_enabled",
+            "inline_nudges_enabled", "verify_before_finish_enabled", "goal_runs_enabled",
+            "autonomy_audit_enabled", "auto_reflect_enabled", "watchers_enabled",
+        )
+        for k in bool_keys:
+            if k in raw and raw[k] is not None:
+                setattr(d, k, bool(raw[k]))
+        str_keys = ("supervisor_level", "supervisor_model", "proactive_suggestions_model", "verify_command")
+        for k in str_keys:
+            if k in raw and raw[k] is not None:
+                setattr(d, k, str(raw[k]))
+        float_keys = ("supervisor_timeout_s", "supervisor_min_confidence", "goal_default_budget_usd", "watcher_poll_seconds")
+        for k in float_keys:
+            if k in raw and raw[k] is not None:
+                try:
+                    setattr(d, k, float(raw[k]))
+                except (TypeError, ValueError):
+                    pass
+        int_keys = (
+            "max_supervisor_denies_per_turn", "stuck_repeat_threshold", "verify_max_retries",
+            "goal_default_max_turns", "auto_reflect_min_tool_calls",
+        )
+        for k in int_keys:
+            if k in raw and raw[k] is not None:
+                try:
+                    setattr(d, k, int(raw[k]))
+                except (TypeError, ValueError):
+                    pass
+        if isinstance(raw.get("watchers"), list):
+            d.watchers = [dict(w) for w in raw["watchers"] if isinstance(w, dict)]
+        return d.normalized()
+
+
+@dataclass
 class Config:
     # Model + provider (the (provider, model, base_url, api_key) quartet)
     provider: LLMProvider = LLMProvider.ANTHROPIC
@@ -220,6 +377,9 @@ class Config:
 
     # Sandbox (Docker-free native OS sandbox + proxy allowlist + path boundaries)
     sandbox: SandboxConfig = field(default_factory=SandboxConfig)
+
+    # Autonomy & Proactivity (all independently togglable in Settings -> Autonomy)
+    autonomy: AutonomyConfig = field(default_factory=AutonomyConfig)
 
     # Permissions
     permission_mode: PermissionMode = PermissionMode.ASK

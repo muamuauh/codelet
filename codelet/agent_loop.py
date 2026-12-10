@@ -37,6 +37,7 @@ from typing import Any, Awaitable, Callable, Iterator, Union
 from rich.console import Console
 from rich.syntax import Syntax
 
+from .autonomy import AISupervisor, ApprovalMemory, AutonomyAuditLog, CheckpointManager
 from .config import Config, PermissionMode
 from .context import ConversationContext, spill
 from .events import AgentSink, NullSink, Status
@@ -309,6 +310,15 @@ class AgentLoop:
         self._turn_effort_override: str | None = None
         # Duplicate read_file dedup cache: (resolved_path, offset, limit) -> (mtime_ns, size, snippet_len)
         self._read_file_cache: dict[tuple[str, int, int], tuple[int, int, str]] = {}
+        # Autonomy & Proactivity runtimes (all gated by self.config.autonomy toggles)
+        self.autonomy_audit = AutonomyAuditLog()
+        self.approval_memory = ApprovalMemory()
+        self.ai_supervisor = AISupervisor()
+        self.checkpoint_mgr = CheckpointManager()
+        self._turn_user_goal: str = ""
+        self._turn_checkpoint_created: bool = False
+        self._turn_supervisor_denies: int = 0
+        self.last_checkpoint: dict[str, Any] | None = None
         if not _is_subagent:
             self.reload_decision_client()
         # Plugin API v2 host wiring. The UI layer (web Connection) sets
@@ -447,6 +457,10 @@ class AgentLoop:
         self.last_stop_reason = "done"
         self.last_open_todos = 0
         self.last_auto_continues = 0
+        self._turn_user_goal = user_message or ""
+        self._turn_checkpoint_created = False
+        self._turn_supervisor_denies = 0
+        self.last_checkpoint = None
 
         # Optional System-1 (Jev) dynamic reasoning_effort routing for this turn
         # (never switches the main model mid-session, preserving KV cache).
@@ -833,12 +847,154 @@ class AgentLoop:
             if src != "user":
                 return False
         label = (title or "").strip() or f"plugin:{plugin}"
-        decision = cb(label, preview or "")
+        auto_cfg = getattr(self.config, "autonomy", None)
+        allow_sv = bool(auto_cfg and auto_cfg.supervisor_enabled and auto_cfg.supervisor_allow_plugin_confirm)
+        approved, _meta = await self._resolve_approval(
+            label,
+            {"plugin": plugin, "title": label},
+            preview or "",
+            category="plugin_confirm",
+            allow_memory=False,
+            allow_supervisor=allow_sv,
+        )
+        return approved
+
+    async def _resolve_approval(
+        self,
+        tool_name: str,
+        params: dict[str, Any],
+        preview: str,
+        *,
+        category: str = "tool",
+        allow_memory: bool = True,
+        allow_supervisor: bool = True,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Run the 3-layer approval funnel:
+        1) ApprovalMemory (workspace safe rules)
+        2) AI Supervisor (`aux_model` risk-graded, fail-closed, hard-invariant guarded)
+        3) Interactive human confirmation callback
+        """
+        auto_cfg = getattr(self.config, "autonomy", None)
+
+        # Layer A: workspace Approval Memory (only for normal tool/bash confirmations)
+        if allow_memory and auto_cfg is not None and auto_cfg.approval_memory_enabled:
+            matched = await asyncio.to_thread(
+                self.approval_memory.match, self.workspace, tool_name, params, preview
+            )
+            if matched is not None:
+                pat = matched.get("pattern") or tool_name
+                self.autonomy_audit.record(
+                    kind="approval",
+                    tool=tool_name,
+                    decision="allow",
+                    risk="low",
+                    source="approval_memory",
+                    reason=matched.get("note") or f"匹配记住规则: {pat}",
+                    detail=pat,
+                )
+                self._sink.notice(f"⚡ 已按工作区记忆规则放行（{tool_name}: {pat}）", level="dim")
+                return True, {"allow": True, "source": "approval_memory", "rule": matched}
+
+        effective_preview = preview
+        # Layer B: AI Supervisor (fail-closed)
+        if allow_supervisor and auto_cfg is not None and auto_cfg.supervisor_enabled:
+            if self._turn_supervisor_denies < auto_cfg.max_supervisor_denies_per_turn:
+                sv = await self.ai_supervisor.evaluate(
+                    client=self.client,
+                    config=self.config,
+                    telemetry=self.telemetry,
+                    tool_name=tool_name,
+                    params=params,
+                    preview=preview,
+                    user_goal=self._turn_user_goal,
+                    workspace=self.workspace,
+                    category=category,
+                )
+                self.autonomy_audit.record(
+                    kind="approval",
+                    tool=tool_name,
+                    decision=sv.decision,
+                    risk=sv.risk,
+                    source=sv.source,
+                    reason=sv.reason,
+                    confidence=sv.confidence,
+                    detail=sv.model,
+                )
+                if sv.decision == "allow":
+                    self._sink.notice(
+                        f"🤖 AI 审批官已放行（{tool_name} · {sv.risk}）：{sv.reason}",
+                        level="dim",
+                    )
+                    return True, {"allow": True, "source": "supervisor", "supervisor": sv.to_dict()}
+                if sv.decision == "deny":
+                    self._turn_supervisor_denies += 1
+                    self._sink.notice(
+                        f"🤖 AI 审批官已拦截（{tool_name} · {sv.risk}）：{sv.reason}",
+                        level="warn",
+                    )
+                    return False, {"allow": False, "source": "supervisor_deny", "reason": sv.reason}
+                # ask_human -> enrich preview with supervisor note for faster human decision
+                effective_preview = f"[AI 审批官建议人工确认 · risk={sv.risk}] {sv.reason}\n{preview}"
+            else:
+                self._sink.notice(
+                    "AI 审批官本轮拦截已达熔断上限，后续审批交回人工确认",
+                    level="warn",
+                )
+
+        # Layer C: interactive human confirmation
+        cb = self._confirm_callback
+        if cb is None:
+            return False, {"allow": False, "source": "non_interactive"}
+        decision = cb(tool_name, effective_preview)
         if inspect.isawaitable(decision):
             decision = await decision
-        if isinstance(decision, dict):
-            return bool(decision.get("allow"))
-        return bool(decision)
+        meta: dict[str, Any] = dict(decision) if isinstance(decision, dict) else {"allow": bool(decision)}
+        approved = bool(meta.get("allow"))
+        if approved and meta.get("remember") and allow_memory and auto_cfg is not None and auto_cfg.approval_memory_enabled:
+            saved = await asyncio.to_thread(
+                self.approval_memory.remember_from_approval,
+                self.workspace,
+                tool_name,
+                params,
+                preview,
+            )
+            if saved is not None:
+                self._sink.notice(
+                    f"📌 已记住工作区规则：{saved.get('pattern')}（可在 设置 → 自主与主动 中管理）",
+                    level="dim",
+                )
+        return approved, meta
+
+    async def _maybe_create_turn_checkpoint(self, tool_name: str) -> None:
+        auto_cfg = getattr(self.config, "autonomy", None)
+        if not (auto_cfg and auto_cfg.auto_checkpoint_enabled) or self._turn_checkpoint_created:
+            return
+        self._turn_checkpoint_created = True
+        label = (self._turn_user_goal.strip().splitlines()[0][:64] if self._turn_user_goal.strip() else tool_name)
+        cp = await asyncio.to_thread(
+            self.checkpoint_mgr.create,
+            self.workspace,
+            label=label,
+            session_id=self._cache_key,
+        )
+        if cp is not None:
+            self.last_checkpoint = cp
+            self.autonomy_audit.record(
+                kind="checkpoint",
+                tool=tool_name,
+                decision="created",
+                risk="low",
+                source="auto_checkpoint",
+                reason=f"已创建修改前检查点 {cp['id']}",
+                detail=cp.get("label", ""),
+            )
+            self._sink.notice(
+                f"🔖 已创建修改前自动检查点 {cp['id']}（可在 设置 → 自主与主动 一键回滚）",
+                level="dim",
+            )
+            if self.plugin_event_sink is not None:
+                with contextlib.suppress(Exception):
+                    self._call_in_loop(lambda: self.plugin_event_sink({"type": "checkpoint_created", "checkpoint": cp}))
 
     def plugin_refresh_panel(self, panel_id: str) -> None:
         sink = self.plugin_event_sink
@@ -1820,15 +1976,27 @@ class AgentLoop:
                 preview = f"$ {cmd}" if cmd else None
 
             if preview:
-                decision = self._confirm_callback(call.name, preview)
-                if inspect.isawaitable(decision):
-                    decision = await decision
-                approved = bool(decision.get("allow")) if isinstance(decision, dict) else bool(decision)
+                approved, meta = await self._resolve_approval(
+                    call.name,
+                    exec_input,
+                    preview,
+                    category="tool",
+                    allow_memory=True,
+                    allow_supervisor=True,
+                )
                 if not approved:
+                    if meta.get("source") == "supervisor_deny":
+                        reason = str(meta.get("reason") or "Blocked by AI Supervisor")
+                        msg = f"AI Supervisor blocked the proposed change: {reason}"
+                        self._sink.tool_result(call.name, msg, True)
+                        return self._error_result(call.id, msg), "supervisor_denied", msg
                     self._sink.notice("rejected by user", level="warn")
                     msg = "User rejected the proposed change."
                     self._sink.tool_result(call.name, msg, True)
                     return self._error_result(call.id, msg), "user_rejected", msg
+
+        if not tool.is_read_only(exec_input):
+            await self._maybe_create_turn_checkpoint(call.name)
 
         import time as _time
         started_wall = _time.time()
@@ -1870,15 +2038,19 @@ class AgentLoop:
                     f"{hosts_line}"
                     f"$ {cmd}"
                 )
-                decision = self._confirm_callback("bash_sandbox_retry", esc_preview)
-                if inspect.isawaitable(decision):
-                    decision = await decision
-                allow_domains: list[str] = []
-                if isinstance(decision, dict):
-                    approved = bool(decision.get("allow"))
-                    allow_domains = [str(d).strip().lower() for d in (decision.get("allow_domains") or []) if str(d).strip()]
-                else:
-                    approved = bool(decision)
+                auto_cfg = getattr(self.config, "autonomy", None)
+                allow_sv_retry = bool(auto_cfg and auto_cfg.supervisor_enabled and auto_cfg.supervisor_allow_sandbox_retry)
+                approved, meta = await self._resolve_approval(
+                    "bash_sandbox_retry",
+                    exec_input,
+                    esc_preview,
+                    category="sandbox_retry",
+                    allow_memory=False,
+                    allow_supervisor=allow_sv_retry,
+                )
+                allow_domains: list[str] = [
+                    str(d).strip().lower() for d in (meta.get("allow_domains") or []) if str(d).strip()
+                ]
 
                 if approved:
                     retry_input = dict(exec_input)

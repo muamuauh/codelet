@@ -167,6 +167,7 @@ const I18N = {
     "st.nav.general": "通用",
     "st.nav.models": "模型与接口",
     "st.nav.plugins": "插件",
+    "st.nav.autonomy": "自主与主动",
     "st.nav.about": "关于",
     "st.gen.appearance": "外观与窗口行为",
     "st.gen.theme": "主题外观",
@@ -358,6 +359,7 @@ const I18N = {
     "st.nav.general": "General",
     "st.nav.models": "Models & API",
     "st.nav.plugins": "Plugins",
+    "st.nav.autonomy": "Autonomy",
     "st.nav.about": "About",
     "st.gen.appearance": "Appearance & Window",
     "st.gen.theme": "Theme",
@@ -4554,7 +4556,7 @@ function _renderApprovalItem(ev) {
     let cls = "";
     if (line.startsWith("+") && !line.startsWith("+++")) cls = "add";
     else if (line.startsWith("-") && !line.startsWith("---")) cls = "del";
-    else if (line.startsWith("[SANDBOX") || line.startsWith("Reason:") || line.startsWith("Blocked domains:")) cls = "sbx-warn-ln";
+    else if (line.startsWith("[SANDBOX") || line.startsWith("[AI 审批官") || line.startsWith("Reason:") || line.startsWith("Blocked domains:")) cls = "sbx-warn-ln";
     const dm = /^Blocked domains:\s*(.+)$/i.exec(line.trim());
     if (dm) blockedDomains = dm[1].split(",").map((s) => s.trim()).filter(Boolean);
     frag.appendChild(el("span", cls, line + "\n"));
@@ -4563,6 +4565,7 @@ function _renderApprovalItem(ev) {
 
   const approveBtn = $("approve");
   const approveDomBtn = $("approve-domain");
+  const approveRemBtn = $("approve-remember");
   const rejectBtn = $("reject");
   if (approveBtn) {
     approveBtn.textContent = isSbxRetry
@@ -4581,6 +4584,13 @@ function _renderApprovalItem(ev) {
         : `放行 ${blockedDomains[0]} 并在沙盒重试`;
     }
   }
+  if (approveRemBtn) {
+    const canRemember = (ev.tool === "bash" || ev.tool === "write_file" || ev.tool === "edit_file") && !isSbxRetry && !isSbxBypass;
+    approveRemBtn.classList.toggle("hidden", !canRemember);
+    if (canRemember) {
+      approveRemBtn.textContent = currentLang === "en" ? "Approve & Remember" : "批准并记住";
+    }
+  }
 
   $("modal").classList.remove("hidden");
   setTimeout(() => (isSbxRetry && blockedDomains.length > 0 ? approveDomBtn : approveBtn)?.focus(), 0);
@@ -4592,6 +4602,7 @@ function _renderApprovalItem(ev) {
   };
   approveBtn.onclick = () => decide(true);
   if (approveDomBtn) approveDomBtn.onclick = () => decide(true, { allow_domains: blockedDomains });
+  if (approveRemBtn) approveRemBtn.onclick = () => decide(true, { remember: true });
   rejectBtn.onclick = () => decide(false);
 }
 function showDiff(ev) {
@@ -6663,13 +6674,14 @@ function updateSettingsPaneTitle() {
     general: t("st.nav.general"),
     models: t("st.nav.models"),
     plugins: activeSettingsPlugin ? `${t("st.nav.plugins")} · ${activeSettingsPlugin}` : t("st.nav.plugins"),
+    autonomy: t("st.nav.autonomy"),
     about: t("st.nav.about"),
   };
   if ($("st-pane-title")) $("st-pane-title").textContent = titles[activeSettingsTab] || t("st.title");
 }
 
 function switchSettingsTab(tab, pluginName = null) {
-  const target = (tab === "general" || tab === "models" || tab === "plugins" || tab === "about") ? tab : "general";
+  const target = (tab === "general" || tab === "models" || tab === "plugins" || tab === "autonomy" || tab === "about") ? tab : "general";
   activeSettingsTab = target;
   activeSettingsPlugin = target === "plugins" ? (pluginName || null) : null;
 
@@ -6690,6 +6702,10 @@ function switchSettingsTab(tab, pluginName = null) {
       $("st-pl-overview")?.classList.remove("hidden");
       renderSettingsPluginsOverview();
     }
+  } else if (target === "autonomy") {
+    if (settingsState && settingsState.autonomy) populateAutonomySettings(settingsState.autonomy);
+    loadAutonomyRules();
+    loadAutonomyCheckpoints();
   } else if (target === "about") {
     populateAboutSection();
   }
@@ -7095,6 +7111,7 @@ async function openSettingsModal(initialTab = null, pluginName = null) {
     if (Array.isArray(data.plugins)) livePluginsCache = data.plugins;
     closeProviderEditor();
     populateGeneralSettings(data.general);
+    populateAutonomySettings(data.autonomy);
     populateJevCard(data);
     populateAboutSection();
     if (desktopClosePref && $("st-gen-close")) {
@@ -9456,3 +9473,177 @@ $("sched-save-btn")?.addEventListener("click", async () => {
 
 // Populate initial schedule badge count silently on startup
 loadSchedules();
+
+// ---------- Autonomy & Proactivity Settings (Phases 1-4) ----------
+function setAutonomyFeedback(msg, kind = "") { setBoxFeedback("st-auto-feedback", msg, kind); }
+
+function populateAutonomySettings(cfg) {
+  const a = cfg || {};
+  const setChk = (id, val) => { const elx = $(id); if (elx) elx.checked = Boolean(val); };
+  const setVal = (id, val) => { const elx = $(id); if (elx) elx.value = val != null ? String(val) : ""; };
+  setChk("st-auto-sv-on", a.supervisor_enabled);
+  setVal("st-auto-sv-level", a.supervisor_level || "balanced");
+  setVal("st-auto-sv-model", a.supervisor_model || "");
+  setVal("st-auto-sv-conf", a.supervisor_min_confidence ?? 0.80);
+  setVal("st-auto-sv-max-deny", a.max_supervisor_denies_per_turn ?? 3);
+  setChk("st-auto-sv-sbx", a.supervisor_allow_sandbox_retry);
+  setChk("st-auto-sv-plugin", a.supervisor_allow_plugin_confirm);
+  setChk("st-auto-mem-on", a.approval_memory_enabled !== false);
+  setChk("st-auto-cp-on", a.auto_checkpoint_enabled);
+  setChk("st-auto-sug-on", a.proactive_suggestions_enabled);
+  setVal("st-auto-sug-model", a.proactive_suggestions_model || "");
+  setChk("st-auto-pulse-on", a.workspace_pulse_enabled);
+  setChk("st-auto-stuck-on", a.stuck_detector_enabled);
+  setVal("st-auto-stuck-th", a.stuck_repeat_threshold ?? 3);
+  setChk("st-auto-nudge-on", a.inline_nudges_enabled);
+  setChk("st-auto-verify-on", a.verify_before_finish_enabled);
+  setVal("st-auto-verify-cmd", a.verify_command || "");
+  setVal("st-auto-verify-retries", a.verify_max_retries ?? 2);
+  setChk("st-auto-goals-on", a.goal_runs_enabled);
+  setVal("st-auto-goal-budget", a.goal_default_budget_usd ?? 2.0);
+  setVal("st-auto-goal-turns", a.goal_default_max_turns ?? 40);
+  setChk("st-auto-audit-on", a.autonomy_audit_enabled !== false);
+  setChk("st-auto-reflect-on", a.auto_reflect_enabled);
+  setChk("st-auto-watch-on", a.watchers_enabled);
+  if (typeof renderAutonomyWatchers === "function") {
+    renderAutonomyWatchers(Array.isArray(a.watchers) ? a.watchers : []);
+  }
+}
+
+function collectAutonomySettings() {
+  const chk = (id, fb = false) => ($(id) ? Boolean($(id).checked) : fb);
+  const str = (id) => ($(id)?.value || "").trim();
+  const num = (id, fb) => {
+    const v = Number($(id)?.value);
+    return Number.isFinite(v) ? v : fb;
+  };
+  return {
+    supervisor_enabled: chk("st-auto-sv-on", false),
+    supervisor_level: str("st-auto-sv-level") || "balanced",
+    supervisor_model: str("st-auto-sv-model"),
+    supervisor_min_confidence: num("st-auto-sv-conf", 0.80),
+    max_supervisor_denies_per_turn: Math.round(num("st-auto-sv-max-deny", 3)),
+    supervisor_allow_sandbox_retry: chk("st-auto-sv-sbx", false),
+    supervisor_allow_plugin_confirm: chk("st-auto-sv-plugin", false),
+    approval_memory_enabled: chk("st-auto-mem-on", true),
+    auto_checkpoint_enabled: chk("st-auto-cp-on", false),
+    proactive_suggestions_enabled: chk("st-auto-sug-on", false),
+    proactive_suggestions_model: str("st-auto-sug-model"),
+    workspace_pulse_enabled: chk("st-auto-pulse-on", false),
+    stuck_detector_enabled: chk("st-auto-stuck-on", false),
+    stuck_repeat_threshold: Math.round(num("st-auto-stuck-th", 3)),
+    inline_nudges_enabled: chk("st-auto-nudge-on", false),
+    verify_before_finish_enabled: chk("st-auto-verify-on", false),
+    verify_command: str("st-auto-verify-cmd"),
+    verify_max_retries: Math.round(num("st-auto-verify-retries", 2)),
+    goal_runs_enabled: chk("st-auto-goals-on", false),
+    goal_default_budget_usd: num("st-auto-goal-budget", 2.0),
+    goal_default_max_turns: Math.round(num("st-auto-goal-turns", 40)),
+    autonomy_audit_enabled: chk("st-auto-audit-on", true),
+    auto_reflect_enabled: chk("st-auto-reflect-on", false),
+    watchers_enabled: chk("st-auto-watch-on", false),
+  };
+}
+
+async function loadAutonomyRules() {
+  const box = $("st-auto-rules-list");
+  if (!box) return;
+  try {
+    const r = await (await fetch("/api/autonomy/rules")).json();
+    const rules = Array.isArray(r.rules) ? r.rules : [];
+    box.innerHTML = "";
+    if (!rules.length) {
+      box.appendChild(el("div", "st-hint", "暂无记住的规则（审批弹窗点击「批准并记住」即可添加）"));
+      return;
+    }
+    rules.forEach((rule) => {
+      const row = el("div", "st-auto-item");
+      const info = el("div", "st-auto-item-info");
+      info.appendChild(el("code", "mono", `${rule.tool}: ${rule.pattern}`));
+      info.appendChild(el("small", "", `命中 ${rule.hits || 0} 次${rule.note ? " · " + rule.note : ""}`));
+      const del = el("button", "btn ghost sm", "撤销");
+      del.type = "button";
+      del.addEventListener("click", async () => {
+        await fetch(`/api/autonomy/rules/${encodeURIComponent(rule.id)}`, { method: "DELETE" });
+        await loadAutonomyRules();
+      });
+      row.appendChild(info);
+      row.appendChild(del);
+      box.appendChild(row);
+    });
+  } catch (err) {
+    box.innerHTML = "";
+    box.appendChild(el("div", "st-hint", "加载规则失败: " + err.message));
+  }
+}
+
+async function loadAutonomyCheckpoints() {
+  const box = $("st-auto-cp-list");
+  if (!box) return;
+  try {
+    const r = await (await fetch("/api/autonomy/checkpoints")).json();
+    const cps = Array.isArray(r.checkpoints) ? r.checkpoints : [];
+    box.innerHTML = "";
+    if (!cps.length) {
+      box.appendChild(el("div", "st-hint", "暂无检查点（开启自动检查点后，首次改文件前会自动创建）"));
+      return;
+    }
+    cps.forEach((cp) => {
+      const row = el("div", "st-auto-item");
+      const info = el("div", "st-auto-item-info");
+      const dt = cp.ts ? new Date(cp.ts * 1000).toLocaleString() : "";
+      info.appendChild(el("code", "mono", `${cp.id} · ${cp.label || "checkpoint"}`));
+      info.appendChild(el("small", "", `${dt} · HEAD ${(cp.head || "").slice(0, 7)}${cp.clean_tracked ? " · 干净快照" : " · 含未提交修改"}`));
+      const rb = el("button", "btn ghost sm", "回滚至此");
+      rb.type = "button";
+      rb.addEventListener("click", async () => {
+        const ok = await askConfirm({
+          title: `回滚到检查点 ${cp.id}？`,
+          message: `将把当前工作区恢复至「${cp.label || cp.id}」创建前的状态，并清理此后新增的未跟踪文件。`,
+          okText: "确认回滚",
+          danger: true,
+        });
+        if (!ok) return;
+        const res = await (await fetch("/api/autonomy/checkpoints/rollback", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: cp.id }),
+        })).json();
+        setAutonomyFeedback(res.ok ? ("✓ " + res.message) : ("✕ " + (res.message || res.error || "回滚失败")), res.ok ? "ok" : "err");
+      });
+      row.appendChild(info);
+      row.appendChild(rb);
+      box.appendChild(row);
+    });
+  } catch (err) {
+    box.innerHTML = "";
+    box.appendChild(el("div", "st-hint", "加载检查点失败: " + err.message));
+  }
+}
+
+$("st-auto-rules-refresh")?.addEventListener("click", loadAutonomyRules);
+$("st-auto-cp-refresh")?.addEventListener("click", loadAutonomyCheckpoints);
+$("st-auto-save")?.addEventListener("click", async () => {
+  const btn = $("st-auto-save");
+  if (btn) btn.disabled = true;
+  setAutonomyFeedback("正在保存自主与主动设置…");
+  try {
+    const payload = collectAutonomySettings();
+    const r = await (await fetch("/api/settings/autonomy", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    })).json();
+    if (!r.ok) {
+      setAutonomyFeedback("✕ " + (r.error || "保存失败"), "err");
+      return;
+    }
+    settingsState = r;
+    populateAutonomySettings(r.autonomy);
+    setAutonomyFeedback("✓ 自主与主动设置已保存并立即生效", "ok");
+  } catch (err) {
+    setAutonomyFeedback("✕ 保存失败: " + err.message, "err");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});

@@ -911,11 +911,18 @@ class Connection:
             await self._on_prompt(str(frame.get("text", "")), frame.get("attachments") or [])
         elif kind in ("approve", "reject"):
             decision: Any = kind == "approve"
-            if kind == "approve" and isinstance(frame.get("allow_domains"), list) and frame["allow_domains"]:
-                decision = {
-                    "allow": True,
-                    "allow_domains": [str(d).strip().lower() for d in frame["allow_domains"] if str(d).strip()],
-                }
+            if kind == "approve":
+                allow_domains = (
+                    [str(d).strip().lower() for d in frame["allow_domains"] if str(d).strip()]
+                    if isinstance(frame.get("allow_domains"), list) else []
+                )
+                remember = bool(frame.get("remember"))
+                if allow_domains or remember:
+                    decision = {"allow": True}
+                    if allow_domains:
+                        decision["allow_domains"] = allow_domains
+                    if remember:
+                        decision["remember"] = True
             fut = self.pending.get(str(frame.get("id")))
             if fut is not None and not fut.done():
                 fut.set_result(decision)
@@ -1515,16 +1522,25 @@ class Connection:
     def _cockpit_snapshot(self, balance_view: dict[str, Any] | None = None) -> dict[str, Any]:
         rt = getattr(self.agent, "_cockpit", None)
         sid = self.store.id if self.store is not None else ""
+        audit_obj = getattr(self.agent, "autonomy_audit", None)
+        auto_cfg = getattr(self.agent.config, "autonomy", None)
+        autonomy_audit = (
+            audit_obj.summary()
+            if (audit_obj is not None and (auto_cfg is None or auto_cfg.autonomy_audit_enabled))
+            else None
+        )
         if rt is None:
             return {
                 "enabled": False,
                 "session_id": sid,
                 "viewing_history": False,
                 "session": self.agent.telemetry.snapshot(),
+                "autonomy_audit": autonomy_audit,
             }
         snap = rt.snapshot(balance_view=balance_view)
         snap["session_id"] = sid
         snap["viewing_history"] = False
+        snap["autonomy_audit"] = autonomy_audit
         return snap
 
     async def _send_cockpit(self, *, force_balance: bool = False) -> None:
@@ -3613,6 +3629,10 @@ def create_app(
                 "available_backends": detect_available_backends(sbx),
             }
 
+        def _autonomy_settings_view() -> dict[str, Any]:
+            from ..config import AutonomyConfig
+            return AutonomyConfig.from_dict(settings.get("autonomy")).to_dict()
+
         return {
             "version": __version__,
             "active_profile": active_name,
@@ -3625,6 +3645,7 @@ def create_app(
             "profiles": profiles_out,
             "general": general_view,
             "sandbox": _sandbox_settings_view(),
+            "autonomy": _autonomy_settings_view(),
             "plugins": _plugins_settings_view(),
             "decision_model": _decision_model_view(),
             "desktop": bool(token),
@@ -3679,6 +3700,100 @@ def create_app(
             ms.agent.rebuild_system_prompt()
 
         return {"ok": True, **_settings_view()}
+
+    def _active_workspace_for_api() -> str:
+        for conn in list(connections):
+            if getattr(conn, "workspace", None):
+                return conn.workspace
+        return os.getcwd()
+
+    @app.post("/api/settings/autonomy")
+    async def api_save_autonomy_settings(request: Request) -> Any:
+        from ..config import AutonomyConfig, SUPERVISOR_LEVELS
+
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "Body must be an object"}, status_code=400)
+
+        if "supervisor_level" in body and body["supervisor_level"] is not None:
+            lvl = str(body["supervisor_level"]).strip().lower()
+            if lvl not in SUPERVISOR_LEVELS:
+                return JSONResponse({"ok": False, "error": f"Invalid supervisor_level: {lvl}"}, status_code=400)
+
+        user_raw = _read_user_settings_raw()
+        prev = AutonomyConfig.from_dict(user_raw.get("autonomy")).to_dict()
+        merged = dict(prev)
+        for k in prev.keys():
+            if k in body and body[k] is not None:
+                merged[k] = body[k]
+        auto_cfg = AutonomyConfig.from_dict(merged)
+        user_raw["autonomy"] = auto_cfg.to_dict()
+        _write_user_settings_raw(user_raw)
+        fresh = load_settings(user_path=_user_settings_file())
+        settings.clear()
+        settings.update(fresh)
+        app.state.settings = settings
+
+        for conn in list(connections):
+            conn.settings = settings
+            if conn.agent is not None:
+                conn.agent.config.autonomy = AutonomyConfig.from_dict(auto_cfg.to_dict())
+                conn.send({"type": "cockpit", **conn._cockpit_snapshot()})
+        for ms in list(managed.sessions.values()):
+            ms.agent.config.autonomy = AutonomyConfig.from_dict(auto_cfg.to_dict())
+
+        return {"ok": True, **_settings_view()}
+
+    @app.get("/api/autonomy/rules")
+    def api_list_autonomy_rules(workspace: str | None = None) -> dict[str, Any]:
+        from ..autonomy import ApprovalMemory
+        ws = (workspace or "").strip() or _active_workspace_for_api()
+        return {"ok": True, "workspace": ws, "rules": ApprovalMemory().list_rules(ws)}
+
+    @app.delete("/api/autonomy/rules/{rule_id}")
+    def api_delete_autonomy_rule(rule_id: str, workspace: str | None = None) -> Any:
+        from ..autonomy import ApprovalMemory
+        ws = (workspace or "").strip() or _active_workspace_for_api()
+        removed = ApprovalMemory().remove_rule(ws, rule_id)
+        return {"ok": removed, "workspace": ws, "rules": ApprovalMemory().list_rules(ws)}
+
+    @app.get("/api/autonomy/checkpoints")
+    def api_list_autonomy_checkpoints(workspace: str | None = None) -> dict[str, Any]:
+        from ..autonomy import CheckpointManager
+        ws = (workspace or "").strip() or _active_workspace_for_api()
+        return {"ok": True, "workspace": ws, "checkpoints": CheckpointManager().list_checkpoints(ws)}
+
+    @app.post("/api/autonomy/checkpoints/rollback")
+    async def api_rollback_autonomy_checkpoint(request: Request) -> Any:
+        from ..autonomy import CheckpointManager
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict) or not str(body.get("id") or "").strip():
+            return JSONResponse({"ok": False, "error": "Missing checkpoint id"}, status_code=400)
+        ws = str(body.get("workspace") or "").strip() or _active_workspace_for_api()
+        cp_id = str(body["id"]).strip()
+        ok, msg = await asyncio.to_thread(CheckpointManager().rollback, ws, cp_id)
+        if ok:
+            for conn in list(connections):
+                if os.path.normcase(conn.workspace) == os.path.normcase(ws):
+                    conn.send({"type": "notice", "level": "info", "message": f"↩ {msg}"})
+        return JSONResponse(
+            {"ok": ok, "message": msg, "checkpoints": CheckpointManager().list_checkpoints(ws)},
+            status_code=200 if ok else 400,
+        )
+
+    @app.get("/api/autonomy/audit")
+    def api_get_autonomy_audit() -> dict[str, Any]:
+        for conn in list(connections):
+            audit = getattr(conn.agent, "autonomy_audit", None)
+            if audit is not None:
+                return {"ok": True, "audit": audit.summary()}
+        return {"ok": True, "audit": {"total": 0, "recent": []}}
 
     @app.post("/api/settings/sandbox/test")
     async def api_test_sandbox(request: Request) -> Any:

@@ -147,6 +147,9 @@ def _build_config(args: argparse.Namespace, settings: dict[str, Any]) -> Config:
     if "sandbox" in settings and isinstance(settings["sandbox"], dict):
         from .config import SandboxConfig
         cfg.sandbox = SandboxConfig.from_dict(settings["sandbox"])
+    if "autonomy" in settings and isinstance(settings["autonomy"], dict):
+        from .config import AutonomyConfig
+        cfg.autonomy = AutonomyConfig.from_dict(settings["autonomy"])
 
     # ---- profile layer (provider, model, base_url, api_key) ----
     profile = resolve_profile(settings, args.profile)

@@ -2511,6 +2511,23 @@ details.st-sec-collapsible[open] > .st-sec-sum .st-sec-chev { transform: rotate(
 .sched-acts { display: flex; align-items: center; gap: 6px; justify-content: flex-end; }
 .chat-search-flash { animation: plan-pulse .95s ease; }
 
+.st-auto-subbox {
+  margin-top: 8px; padding: 10px 12px; border: 1px solid var(--border);
+  border-radius: 10px; background: var(--panel-2); display: flex; flex-direction: column; gap: 8px;
+}
+.st-auto-subhead {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: 12px; font-weight: 600; color: var(--muted);
+}
+.st-auto-list { display: flex; flex-direction: column; gap: 6px; max-height: 180px; overflow-y: auto; }
+.st-auto-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 6px 8px; border-radius: 8px; background: var(--panel); border: 1px solid var(--border);
+}
+.st-auto-item-info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.st-auto-item-info code { font-size: 12px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.st-auto-item-info small { font-size: 11px; color: var(--faint); }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
 }
