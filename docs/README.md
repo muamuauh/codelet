@@ -7,6 +7,7 @@
 | [flow-diagrams.md](flow-diagrams.md) | 想理解运行时行为 | 9 个 mermaid 时序图：启动、单工具、并行、subagent、hooks、压缩、resume、OpenAI 翻译、sync↔async 桥接 |
 | [technical-details.md](technical-details.md) | 想知道实现细节为什么这么写 | 12 个深入主题：顺序保持、上下文隔离、深度上限、动态工具重绑、压缩安全、hooks 协议、配置优先级、OpenAI 边界、原子写、sync/async 桥接、diff 注入点 |
 | [evaluation.md](evaluation.md) | 关注评测与持续进化 | 轨迹记录、过程指标、自验证任务套件、零成本真实会话审计（`session_audit`）与离线 Harness 优化器（`harness_opt`） |
+| [context-policy-evolution.md](context-policy-evolution.md) | 关注上下文优化与自进化规划 | 结合 CLM 论文（arXiv:2609.37725）设计的缓存友好上下文策略自进化方案（观测层 / `manage_context` 原语 / 经验闭环 / 归因验证） |
 | [interview-qa.md](interview-qa.md) | 想看设计权衡 / 准备讲项目 | 30 个 Q&A：架构决策、实现陷阱、未做的事、性能、可靠性、协作 |
 | [plugin-architecture.md](plugin-architecture.md) | 想扩展功能 / 写插件 | Plugin API v2–v4（后台任务、UI 定制、加密密钥、程序级后台会话）、两层能力集、七大内置插件与自进化（`evolve`） |
 | [releasing.md](releasing.md) | 要发版 / 维护 CI | 版本号脚本、打 tag 发版、发布说明生成规则、手动触发与出错处理 |
