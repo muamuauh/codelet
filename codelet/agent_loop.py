@@ -37,7 +37,15 @@ from typing import Any, Awaitable, Callable, Iterator, Union
 from rich.console import Console
 from rich.syntax import Syntax
 
-from .autonomy import AISupervisor, ApprovalMemory, AutonomyAuditLog, CheckpointManager, StuckDetector
+from .autonomy import (
+    AISupervisor,
+    ApprovalMemory,
+    AutonomyAuditLog,
+    CheckpointManager,
+    StuckDetector,
+    detect_verify_command,
+    run_verification,
+)
 from .config import Config, PermissionMode
 from .context import ConversationContext, spill
 from .events import AgentSink, NullSink, Status
@@ -457,6 +465,8 @@ class AgentLoop:
         # auto_continue_limit | stalled | max_turns | cost_limit
         stop_reason = "done"
         auto_continues = 0
+        verify_retries = 0
+        verify_passed = False
         tool_rounds_since_nudge = 0
         todos_at_nudge = self._todo_signature()
         self.last_stop_reason = "done"
@@ -530,6 +540,58 @@ class AgentLoop:
                     progressed=tool_rounds_since_nudge > 0 or self._todo_signature() != todos_at_nudge,
                 )
                 if stop_reason != "continue":
+                    # Phase 3: optional Verify-Before-Finish self-verification loop
+                    auto_cfg = getattr(self.config, "autonomy", None)
+                    if (
+                        auto_cfg is not None
+                        and auto_cfg.verify_before_finish_enabled
+                        and not verify_passed
+                        and self.last_edited_files
+                        and getattr(self.context, "depth", 0) == 0
+                        and not (self._turn is not None and self._turn.read_only)
+                    ):
+                        vcmd = detect_verify_command(self.workspace, auto_cfg.verify_command)
+                        if vcmd:
+                            self._sink.notice(f"🔎 正在运行完成前验收：{vcmd}", level="dim")
+                            vres = await asyncio.to_thread(run_verification, self.workspace, vcmd)
+                            self.last_ran_tests = True
+                            self.autonomy_audit.record(
+                                kind="verify",
+                                tool="verify",
+                                decision="passed" if vres.ok else "failed",
+                                risk="low",
+                                source="verify_before_finish",
+                                reason=f"{'通过' if vres.ok else f'失败 (rc={vres.exit_code})'}: {vcmd}",
+                                detail=f"{vres.duration_ms}ms",
+                            )
+                            if vres.ok:
+                                verify_passed = True
+                                self._sink.notice(f"✅ 验收通过（{vcmd} · {vres.duration_ms}ms）", level="dim")
+                                break
+                            if verify_retries < auto_cfg.verify_max_retries:
+                                cur_turn_cost = max(0.0, float(getattr(self.telemetry.cumulative, "cost_usd", 0.0) or 0.0) - turn_cost_start)
+                                if cost_limit_usd > 0 and cur_turn_cost >= cost_limit_usd:
+                                    self.last_cost_limit_hit = True
+                                    stop_reason = "cost_limit"
+                                    break
+                                verify_retries += 1
+                                self._sink.notice(
+                                    f"❌ 验收失败（第 {verify_retries}/{auto_cfg.verify_max_retries} 次），自动进入自修循环…",
+                                    level="warn",
+                                )
+                                self.context.add_user_message(
+                                    f"<verify_failed attempt=\"{verify_retries}/{auto_cfg.verify_max_retries}\" command=\"{vcmd}\" exit_code=\"{vres.exit_code}\">\n"
+                                    f"{vres.output}\n"
+                                    "</verify_failed>\n"
+                                    "The pre-finish verification command failed. Diagnose the failure, fix the root cause, "
+                                    "and make sure verification passes before concluding."
+                                )
+                                tool_rounds_since_nudge = 0
+                                continue
+                            self._sink.notice(
+                                f"⚠ 验收仍未通过（已达最大自修次数 {auto_cfg.verify_max_retries}），交回人工查看",
+                                level="warn",
+                            )
                     break
                 cur_turn_cost = max(0.0, float(getattr(self.telemetry.cumulative, "cost_usd", 0.0) or 0.0) - turn_cost_start)
                 if cost_limit_usd > 0 and cur_turn_cost >= cost_limit_usd:

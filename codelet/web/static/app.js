@@ -2957,6 +2957,9 @@ function renderSpendVisuals(usage) {
     bars.appendChild(col);
   });
 
+  if (typeof renderCockpitAutonomyAudit === "function") {
+    renderCockpitAutonomyAudit(ev.autonomy_audit);
+  }
   const models = usage.models_7d || [];
   $("ckModelCnt").textContent = `${models.length} 模型`;
   const mbox = $("ckModelList"); mbox.innerHTML = "";
@@ -9767,4 +9770,40 @@ async function loadWorkspacePulse() {
   } catch (_) {
     box.classList.add("hidden");
   }
+}
+
+// ---------- Phase 3: Cockpit Autonomy Audit Card ----------
+function renderCockpitAutonomyAudit(audit) {
+  const card = $("ckAutonomyCard");
+  if (!card) return;
+  if (!audit || typeof audit !== "object") {
+    card.classList.add("hidden");
+    return;
+  }
+  card.classList.remove("hidden");
+  const total = Number(audit.total || 0);
+  if ($("ckAutoTotal")) $("ckAutoTotal").textContent = `${total} 条`;
+  if ($("ckAutoAllow")) $("ckAutoAllow").textContent = String(audit.ai_allowed || 0);
+  if ($("ckAutoMem")) $("ckAutoMem").textContent = String(audit.memory_allowed || 0);
+  if ($("ckAutoEsc")) $("ckAutoEsc").textContent = String(audit.escalated_to_human || 0);
+  if ($("ckAutoOps")) {
+    const ops = Number(audit.checkpoints || 0) + Number(audit.stuck_interventions || 0) + Number(audit.verify_runs || 0);
+    $("ckAutoOps").textContent = String(ops);
+  }
+  const listEl = $("ckAutoList");
+  if (!listEl) return;
+  listEl.innerHTML = "";
+  const recent = Array.isArray(audit.recent) ? audit.recent.slice(0, 6) : [];
+  if (!recent.length) {
+    listEl.appendChild(el("div", "muted", "本会话暂无自主决策记录"));
+    return;
+  }
+  recent.forEach((e) => {
+    const row = el("div", "ck-auto-row");
+    const badge = el("span", "ck-auto-badge " + (e.decision === "allow" || e.decision === "passed" ? "ok" : (e.decision === "deny" || e.decision === "failed" ? "err" : "warn")), e.decision || e.kind || "op");
+    const txt = el("span", "ck-auto-txt", `${e.tool ? e.tool + " · " : ""}${e.reason || ""}`);
+    row.appendChild(badge);
+    row.appendChild(txt);
+    listEl.appendChild(row);
+  });
 }

@@ -566,6 +566,21 @@
               </div>
             </div>
           </div>
+
+          <!-- Autonomy Audit Card (Phase 3) -->
+          <div class="ck-card hidden" id="ckAutonomyCard">
+            <div class="ck-card-head">
+              <span class="ck-card-title">自主行为审计</span>
+              <span class="mono muted" id="ckAutoTotal">0 条</span>
+            </div>
+            <div class="ck-auto-grid">
+              <div class="ck-auto-stat"><span class="k">AI 放行</span><b class="mono" id="ckAutoAllow">0</b></div>
+              <div class="ck-auto-stat"><span class="k">规则命中</span><b class="mono" id="ckAutoMem">0</b></div>
+              <div class="ck-auto-stat"><span class="k">转人工</span><b class="mono" id="ckAutoEsc">0</b></div>
+              <div class="ck-auto-stat"><span class="k">检查点/自愈</span><b class="mono" id="ckAutoOps">0</b></div>
+            </div>
+            <div id="ckAutoList" class="ck-auto-list"></div>
+          </div>
         </div>
       </section>
 

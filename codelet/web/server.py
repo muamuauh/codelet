@@ -372,6 +372,7 @@ _BUILTIN_SLASH_COMMANDS: list[dict[str, str]] = [
     {"name": "diff", "description": "Open workspace Git Changes & Diff drawer", "source": "builtin"},
     {"name": "todos", "description": "Open the live Tasks checklist drawer", "source": "builtin"},
     {"name": "schedule", "description": "Open the Schedules (Cron / reminders) drawer", "source": "builtin"},
+    {"name": "goal", "description": "Launch a background autonomous goal run (`/goal <objective>`)", "source": "builtin"},
     {"name": "cost", "description": "Show session, today & 7-day token and cost usage", "source": "builtin"},
     {"name": "install", "description": "Install a Skill from a GitHub URL (`/install <url> [--global] [--plugin <pack>]`)", "source": "builtin"},
     {"name": "export", "description": "Download the current conversation as Markdown", "source": "builtin"},
@@ -1946,6 +1947,47 @@ class Connection:
             self.send({"type": "ui_action", "open_drawer": "schedules"})
             self.send({"type": "turn_done"})
             return
+        if name == "goal":
+            auto_cfg = getattr(self.agent.config, "autonomy", None)
+            if not (auto_cfg and auto_cfg.goal_runs_enabled):
+                self.send({
+                    "type": "notice",
+                    "level": "warn",
+                    "message": "后台自主目标任务当前未开启，请在「设置 → 自主与主动」中启用后再使用 /goal。",
+                })
+                self.send({"type": "turn_done"})
+                return
+            if not rest:
+                self.send({
+                    "type": "notice",
+                    "level": "info",
+                    "message": "用法：`/goal <任务目标描述>`（将在后台创建独立托管会话按预算自主推进，并在需拍板时通知你）",
+                })
+                self.send({"type": "turn_done"})
+                return
+            from ..autonomy import GoalRunManager
+            if self.managed_mgr is None:
+                self.send({"type": "notice", "level": "warn", "message": "当前运行模式不支持后台托管目标会话。"})
+                self.send({"type": "turn_done"})
+                return
+            try:
+                rec = GoalRunManager(self.managed_mgr).start_goal(
+                    title=rest.splitlines()[0][:48],
+                    prompt=rest,
+                    workspace=self.workspace,
+                    budget_usd=auto_cfg.goal_default_budget_usd,
+                    max_turns=auto_cfg.goal_default_max_turns,
+                    verify_command=auto_cfg.verify_command if auto_cfg.verify_before_finish_enabled else "",
+                )
+                self.send({
+                    "type": "notice",
+                    "level": "info",
+                    "message": f"🎯 已启动后台自主目标「{rec['title']}」（预算 ${rec['budget_usd']:.2f} · 最多 {rec['max_turns']} 轮），可在左侧会话栏随时查看进度。",
+                })
+            except Exception as exc:
+                self.send({"type": "notice", "level": "warn", "message": f"启动后台目标失败: {exc}"})
+            self.send({"type": "turn_done"})
+            return
         if name == "cockpit":
             self.send({"type": "ui_action", "open_drawer": "cockpit"})
             await self._send_cockpit(force_balance=("refresh" in rest.lower()))
@@ -3315,6 +3357,8 @@ def create_app(
         return blocks
 
     managed = ManagedSessionManager(_managed_agent, broadcast=_broadcast, images_for=_images_for)
+    from ..autonomy import GoalRunManager
+    goal_mgr = GoalRunManager(managed)
 
     def _plugin_enabled_in(name: str, ws_path: Path) -> bool:
         lst = _load_workspace_state(str(ws_path)).get("plugins_enabled")
@@ -3862,6 +3906,52 @@ def create_app(
             build_workspace_pulse, ws, managed_sessions=ms_list, schedules=sched_list
         )
         return {"ok": True, "enabled": True, "pulse": pulse}
+
+    @app.get("/api/autonomy/goals")
+    def api_list_goals() -> dict[str, Any]:
+        from ..config import AutonomyConfig
+        auto_cfg = AutonomyConfig.from_dict(settings.get("autonomy"))
+        return {"ok": True, "enabled": auto_cfg.goal_runs_enabled, "goals": goal_mgr.list_goals()}
+
+    @app.post("/api/autonomy/goals")
+    async def api_start_goal(request: Request) -> Any:
+        from ..config import AutonomyConfig
+        auto_cfg = AutonomyConfig.from_dict(settings.get("autonomy"))
+        if not auto_cfg.goal_runs_enabled:
+            return JSONResponse(
+                {"ok": False, "error": "Goal Runs are disabled; enable them in Settings -> Autonomy first."},
+                status_code=403,
+            )
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict) or not str(body.get("prompt") or "").strip():
+            return JSONResponse({"ok": False, "error": "Missing goal prompt"}, status_code=400)
+        ws = str(body.get("workspace") or "").strip() or _active_workspace_for_api()
+        budget = float(body["budget_usd"]) if body.get("budget_usd") is not None else auto_cfg.goal_default_budget_usd
+        max_t = int(body["max_turns"]) if body.get("max_turns") is not None else auto_cfg.goal_default_max_turns
+        vcmd = str(body.get("verify_command") or "").strip()
+        try:
+            rec = goal_mgr.start_goal(
+                title=str(body.get("title") or ""),
+                prompt=str(body["prompt"]),
+                workspace=ws,
+                budget_usd=budget,
+                max_turns=max_t,
+                verify_command=vcmd,
+            )
+            return {"ok": True, "goal": rec, "goals": goal_mgr.list_goals()}
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    @app.post("/api/autonomy/goals/{goal_id}/cancel")
+    def api_cancel_goal(goal_id: str) -> Any:
+        ok, msg = goal_mgr.cancel_goal(goal_id)
+        return JSONResponse(
+            {"ok": ok, "message": msg, "goals": goal_mgr.list_goals()},
+            status_code=200 if ok else 404,
+        )
 
     @app.post("/api/settings/sandbox/test")
     async def api_test_sandbox(request: Request) -> Any:

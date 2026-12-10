@@ -2566,6 +2566,24 @@ details.st-sec-collapsible[open] > .st-sec-sum .st-sec-chev { transform: rotate(
 .ws-pulse-meta { font-size: 11.5px; color: var(--muted); }
 .ws-pulse-acts { display: flex; flex-wrap: wrap; gap: 6px; }
 
+.ck-auto-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-bottom: 8px; }
+.ck-auto-stat {
+  display: flex; flex-direction: column; gap: 2px; padding: 6px 8px;
+  border-radius: 8px; background: var(--panel-2); border: 1px solid var(--border);
+}
+.ck-auto-stat .k { font-size: 10.5px; color: var(--faint); }
+.ck-auto-stat b { font-size: 13px; color: var(--text); }
+.ck-auto-list { display: flex; flex-direction: column; gap: 4px; max-height: 150px; overflow-y: auto; }
+.ck-auto-row { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); }
+.ck-auto-badge {
+  flex: none; font-size: 10px; padding: 1px 6px; border-radius: 999px;
+  border: 1px solid var(--border); background: var(--panel-2);
+}
+.ck-auto-badge.ok { color: var(--ok, #3fb950); border-color: var(--ok, #3fb950); }
+.ck-auto-badge.warn { color: var(--warn, #d99b38); border-color: var(--warn, #d99b38); }
+.ck-auto-badge.err { color: var(--err, #f85149); border-color: var(--err, #f85149); }
+.ck-auto-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
 }
