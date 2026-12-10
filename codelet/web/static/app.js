@@ -1491,6 +1491,8 @@ function render(ev) {
     case "permission_request": return showDiff(ev);
     case "suggestions": return renderNextStepSuggestions(ev.items || []);
     case "inline_nudges": return renderInlineNudges(ev.items || []);
+    case "reflect_proposal": return renderReflectProposal(ev.proposal);
+    case "watcher_alert": return renderWatcherAlert(ev.alert);
     case "checkpoint_created": return;
     case "user_question": return showUserQuestion(ev);
     case "user_question_resolved": return onUserQuestionResolved(ev);
@@ -9807,3 +9809,131 @@ function renderCockpitAutonomyAudit(audit) {
     listEl.appendChild(row);
   });
 }
+
+// ---------- Phase 4: Auto-Reflect Proposal & Watcher Alert Cards ----------
+function renderReflectProposal(proposal) {
+  if (!proposal || !proposal.key) return;
+  const card = el("div", "proactive-card reflect-card");
+  const head = el("div", "pc-head");
+  head.appendChild(el("span", "pc-title", `🧠 静默复盘提炼出 1 条经验建议（${String(proposal.scope || "dom").toUpperCase()}）`));
+  head.appendChild(el("code", "mono pc-key", proposal.key));
+  card.appendChild(head);
+  card.appendChild(el("div", "pc-line", `触发场景：${proposal.cue || ""}`));
+  card.appendChild(el("div", "pc-line", `经验规则：${proposal.lesson || ""}`));
+  const acts = el("div", "pc-acts");
+  const okBtn = el("button", "btn primary sm", "采纳并入库");
+  okBtn.type = "button";
+  okBtn.addEventListener("click", async () => {
+    okBtn.disabled = true;
+    try {
+      const r = await (await fetch("/api/autonomy/reflect/accept", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ proposal }),
+      })).json();
+      if (r.ok) {
+        card.innerHTML = "";
+        card.appendChild(el("div", "pc-done", `✓ ${r.message || "经验卡已入库"}`));
+      } else {
+        okBtn.disabled = false;
+        showToast("入库失败: " + (r.message || r.error || ""), { level: "warn" });
+      }
+    } catch (err) {
+      okBtn.disabled = false;
+      showToast("入库失败: " + err.message, { level: "warn" });
+    }
+  });
+  const skipBtn = el("button", "btn ghost sm", "忽略");
+  skipBtn.type = "button";
+  skipBtn.addEventListener("click", () => card.remove());
+  acts.appendChild(okBtn);
+  acts.appendChild(skipBtn);
+  card.appendChild(acts);
+  transcript.appendChild(card);
+  scrollBottom();
+}
+
+function renderWatcherAlert(alert) {
+  if (!alert) return;
+  const card = el("div", "proactive-card watcher-card");
+  const head = el("div", "pc-head");
+  head.appendChild(el("span", "pc-title", `👁 观察器预研告警 · ${alert.watcher_name || "watcher"}`));
+  card.appendChild(head);
+  card.appendChild(el("div", "pc-line", alert.diagnosis || alert.summary || ""));
+  if (alert.excerpt) {
+    card.appendChild(el("pre", "pc-pre mono", alert.excerpt));
+  }
+  const acts = el("div", "pc-acts");
+  if (alert.suggested_prompt) {
+    const runBtn = el("button", "btn primary sm", "一键排查处理");
+    runBtn.type = "button";
+    runBtn.addEventListener("click", () => {
+      card.remove();
+      triggerProactivePrompt(alert.suggested_prompt, "", false);
+    });
+    acts.appendChild(runBtn);
+  }
+  const skipBtn = el("button", "btn ghost sm", "忽略");
+  skipBtn.type = "button";
+  skipBtn.addEventListener("click", () => card.remove());
+  acts.appendChild(skipBtn);
+  card.appendChild(acts);
+  transcript.appendChild(card);
+  scrollBottom();
+}
+
+function renderAutonomyWatchers(watchers) {
+  const box = $("st-auto-watchers-list");
+  if (!box) return;
+  box.innerHTML = "";
+  const list = Array.isArray(watchers) ? watchers : [];
+  if (!list.length) {
+    box.appendChild(el("div", "st-hint", "暂无观察器规则（点击右上角「+ 添加观察器」监听日志报错或分支变更）"));
+    return;
+  }
+  list.forEach((w) => {
+    const row = el("div", "st-auto-item");
+    const info = el("div", "st-auto-item-info");
+    info.appendChild(el("code", "mono", `${w.name || w.id} (${w.kind || "log_pattern"})`));
+    info.appendChild(el("small", "", w.kind === "git_branch" ? "监听工作区 Git 分支切换" : `${w.path || ""} · 匹配 /${w.pattern || "ERROR"}/`));
+    const del = el("button", "btn ghost sm", "删除");
+    del.type = "button";
+    del.addEventListener("click", async () => {
+      const r = await (await fetch(`/api/autonomy/watchers/${encodeURIComponent(w.id)}`, { method: "DELETE" })).json();
+      if (r.ok) renderAutonomyWatchers(r.watchers || []);
+    });
+    row.appendChild(info);
+    row.appendChild(del);
+    box.appendChild(row);
+  });
+}
+
+$("st-auto-watch-add")?.addEventListener("click", async () => {
+  const name = window.prompt("观察器名称（例如：后端报错日志）：", "应用报错监控");
+  if (!name) return;
+  const kindRaw = window.prompt("监听类型：输入 log_pattern（日志正则）或 git_branch（分支切换）：", "log_pattern");
+  if (!kindRaw) return;
+  const kind = kindRaw.trim().toLowerCase() === "git_branch" ? "git_branch" : "log_pattern";
+  let path = "";
+  let pattern = "ERROR|Traceback|CRITICAL|FAILED";
+  if (kind === "log_pattern") {
+    path = (window.prompt("要监听的日志文件路径（相对当前工作区或绝对路径）：", "logs/app.log") || "").trim();
+    if (!path) return;
+    pattern = (window.prompt("匹配正则关键字：", pattern) || pattern).trim();
+  }
+  try {
+    const r = await (await fetch("/api/autonomy/watchers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: name.trim(), kind, path, pattern, enabled: true }),
+    })).json();
+    if (r.ok) {
+      renderAutonomyWatchers(r.watchers || []);
+      setAutonomyFeedback(`✓ 已添加观察器「${r.watcher.name}」`, "ok");
+    } else {
+      setAutonomyFeedback("✕ " + (r.error || "添加失败"), "err");
+    }
+  } catch (err) {
+    setAutonomyFeedback("✕ 添加观察器失败: " + err.message, "err");
+  }
+});

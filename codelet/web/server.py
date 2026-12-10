@@ -1253,6 +1253,31 @@ class Connection:
         if items and self.agent is run_agent and (self.store is None or self.store.id == session_id):
             self.send({"type": "suggestions", "session_id": session_id, "items": items})
 
+    async def _run_auto_reflect(
+        self,
+        *,
+        run_agent: AgentLoop,
+        session_id: str,
+        user_text: str,
+        assistant_text: str,
+        edited_files: list[str],
+        tool_calls_count: int,
+    ) -> None:
+        from ..autonomy import propose_experience_card
+        audit_obj = getattr(run_agent, "autonomy_audit", None)
+        proposal = await propose_experience_card(
+            client=run_agent.client,
+            config=run_agent.config,
+            telemetry=run_agent.telemetry,
+            user_text=user_text,
+            assistant_text=assistant_text,
+            edited_files=edited_files,
+            tool_calls_count=tool_calls_count,
+            audit_summary=audit_obj.summary() if audit_obj is not None else None,
+        )
+        if proposal and self.agent is run_agent and (self.store is None or self.store.id == session_id):
+            self.send({"type": "reflect_proposal", "session_id": session_id, "proposal": proposal})
+
     async def _on_prompt(self, text: str, attachments: list[dict[str, Any]] | None = None) -> None:
         attachments = attachments or []
         # Image attachments -> vision content blocks; other files -> a path note the
@@ -1441,6 +1466,17 @@ class Connection:
                         ))
                         self._aux_tasks.add(sug_task)
                         sug_task.add_done_callback(self._aux_tasks.discard)
+                    if auto_cfg.auto_reflect_enabled:
+                        ref_task = asyncio.create_task(self._run_auto_reflect(
+                            run_agent=run_agent,
+                            session_id=run_sid,
+                            user_text=text,
+                            assistant_text=str(getattr(run_agent, "last_turn_final_text", "") or ""),
+                            edited_files=edited,
+                            tool_calls_count=int(getattr(run_agent, "last_turn_tool_calls", 0) or 0),
+                        ))
+                        self._aux_tasks.add(ref_task)
+                        ref_task.add_done_callback(self._aux_tasks.discard)
                 # Plugin-requested turns that arrived while this one ran.
                 asyncio.get_running_loop().call_soon(self._drain_plugin_prompts)
             else:
@@ -3357,8 +3393,27 @@ def create_app(
         return blocks
 
     managed = ManagedSessionManager(_managed_agent, broadcast=_broadcast, images_for=_images_for)
-    from ..autonomy import GoalRunManager
+    from ..autonomy import GoalRunManager, WatcherManager
     goal_mgr = GoalRunManager(managed)
+
+    def _watcher_get_client() -> Any:
+        for conn in list(connections):
+            if getattr(conn, "agent", None) is not None and getattr(conn.agent, "client", None) is not None:
+                return conn.agent.client
+        return None
+
+    def _watcher_get_workspace() -> str:
+        for conn in list(connections):
+            if getattr(conn, "workspace", None):
+                return conn.workspace
+        return os.getcwd()
+
+    watcher_mgr = WatcherManager(
+        broadcast=_broadcast,
+        get_config=lambda: _default_config(),
+        get_workspace=_watcher_get_workspace,
+        get_client=_watcher_get_client,
+    )
 
     def _plugin_enabled_in(name: str, ws_path: Path) -> bool:
         lst = _load_workspace_state(str(ws_path)).get("plugins_enabled")
@@ -3462,6 +3517,7 @@ def create_app(
                 print(f"[plugin] app scope restored: {', '.join(restored)}", file=sys.stderr)
         except Exception as exc:
             print(f"[plugin] app scope restore failed: {exc}", file=sys.stderr)
+        watcher_mgr.start()
         task: asyncio.Task[None] | None = None
         if auto_refresh_enabled:
             task = asyncio.create_task(_periodic_refresh_loop())
@@ -3472,6 +3528,8 @@ def create_app(
             sched_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await sched_task
+            with contextlib.suppress(Exception):
+                watcher_mgr.stop()
             with contextlib.suppress(Exception):
                 app_plugins.shutdown()
             with contextlib.suppress(Exception):
@@ -3952,6 +4010,85 @@ def create_app(
             {"ok": ok, "message": msg, "goals": goal_mgr.list_goals()},
             status_code=200 if ok else 404,
         )
+
+    @app.post("/api/autonomy/reflect/accept")
+    async def api_accept_reflect_proposal(request: Request) -> Any:
+        from ..autonomy import accept_experience_proposal
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "Body must be an object"}, status_code=400)
+        proposal = body.get("proposal") if isinstance(body.get("proposal"), dict) else body
+        ws = str(body.get("workspace") or "").strip() or _active_workspace_for_api()
+        ok, msg = await asyncio.to_thread(accept_experience_proposal, ws, proposal)
+        return JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
+
+    @app.get("/api/autonomy/watchers")
+    def api_list_watchers() -> dict[str, Any]:
+        from ..config import AutonomyConfig
+        auto_cfg = AutonomyConfig.from_dict(settings.get("autonomy"))
+        return {
+            "ok": True,
+            "enabled": auto_cfg.watchers_enabled,
+            "watchers": list(auto_cfg.watchers),
+            "alerts": list(reversed(watcher_mgr.alerts[-20:])),
+        }
+
+    @app.post("/api/autonomy/watchers")
+    async def api_add_watcher(request: Request) -> Any:
+        from ..autonomy import normalize_watcher_rule
+        from ..config import AutonomyConfig
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400)
+        rule = normalize_watcher_rule(body if isinstance(body, dict) else {})
+        if rule is None:
+            return JSONResponse({"ok": False, "error": "Invalid watcher rule (log_pattern requires path)"}, status_code=400)
+        user_raw = _read_user_settings_raw()
+        auto_dict = AutonomyConfig.from_dict(user_raw.get("autonomy")).to_dict()
+        watchers = [w for w in auto_dict.get("watchers", []) if str(w.get("id")) != rule["id"]]
+        watchers.append(rule)
+        auto_dict["watchers"] = watchers
+        auto_cfg = AutonomyConfig.from_dict(auto_dict)
+        user_raw["autonomy"] = auto_cfg.to_dict()
+        _write_user_settings_raw(user_raw)
+        fresh = load_settings(user_path=_user_settings_file())
+        settings.clear()
+        settings.update(fresh)
+        app.state.settings = settings
+        for conn in list(connections):
+            conn.settings = settings
+            if conn.agent is not None:
+                conn.agent.config.autonomy = AutonomyConfig.from_dict(auto_cfg.to_dict())
+        return {"ok": True, "watcher": rule, "watchers": auto_cfg.watchers}
+
+    @app.delete("/api/autonomy/watchers/{watcher_id}")
+    def api_delete_watcher(watcher_id: str) -> dict[str, Any]:
+        from ..config import AutonomyConfig
+        user_raw = _read_user_settings_raw()
+        auto_dict = AutonomyConfig.from_dict(user_raw.get("autonomy")).to_dict()
+        watchers = [w for w in auto_dict.get("watchers", []) if str(w.get("id")) != watcher_id]
+        auto_dict["watchers"] = watchers
+        auto_cfg = AutonomyConfig.from_dict(auto_dict)
+        user_raw["autonomy"] = auto_cfg.to_dict()
+        _write_user_settings_raw(user_raw)
+        fresh = load_settings(user_path=_user_settings_file())
+        settings.clear()
+        settings.update(fresh)
+        app.state.settings = settings
+        for conn in list(connections):
+            conn.settings = settings
+            if conn.agent is not None:
+                conn.agent.config.autonomy = AutonomyConfig.from_dict(auto_cfg.to_dict())
+        return {"ok": True, "watchers": auto_cfg.watchers}
+
+    @app.post("/api/autonomy/watchers/tick")
+    async def api_tick_watchers() -> dict[str, Any]:
+        alerts = await watcher_mgr.tick_once()
+        return {"ok": True, "alerts": alerts}
 
     @app.post("/api/settings/sandbox/test")
     async def api_test_sandbox(request: Request) -> Any:

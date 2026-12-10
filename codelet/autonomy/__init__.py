@@ -19,6 +19,8 @@ from .advisor import (
 )
 from .verifier import VerifyResult, detect_verify_command, run_verification
 from .goals import GoalRunManager
+from .reflector import accept_experience_proposal, propose_experience_card
+from .watchers import WatcherManager, normalize_watcher_rule
 
 __all__ = [
     "AISupervisor",
@@ -29,10 +31,14 @@ __all__ = [
     "StuckDetector",
     "SupervisorDecision",
     "VerifyResult",
+    "WatcherManager",
+    "accept_experience_proposal",
     "build_workspace_pulse",
     "check_hard_invariant",
     "collect_inline_nudges",
     "detect_verify_command",
     "generate_next_steps",
+    "normalize_watcher_rule",
+    "propose_experience_card",
     "run_verification",
 ]
