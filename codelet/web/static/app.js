@@ -2016,6 +2016,15 @@ function syncInspectorTabsDOM() {
       ? (currentLang === "en" ? "Pinned tab (right-click to unpin)" : "已固定标签（右键取消固定）")
       : (currentLang === "en" ? "Middle-click to close · Right-click to pin" : "中键关闭 · 右键固定");
   });
+  updateInspectorTabsOverflow();
+}
+
+function updateInspectorTabsOverflow() {
+  const bar = document.querySelector(".insp-tabs");
+  if (!bar) return;
+  const overflow = bar.scrollWidth > bar.clientWidth + 2;
+  bar.classList.toggle("fade-left", overflow && bar.scrollLeft > 4);
+  bar.classList.toggle("fade-right", overflow && bar.scrollLeft + bar.clientWidth < bar.scrollWidth - 4);
 }
 
 function ensureInspectorTabOpen(tab) {
@@ -2331,6 +2340,7 @@ function syncPluginPanels(panels) {
       const titleEl = el("span", "git-branch mono", formatPluginPanelHeaderTitle(p));
       titleEl.title = `${p.plugin || "plugin"} · ${p.title || p.id}`;
       bar.appendChild(titleEl);
+      bar.appendChild(el("div", "pl-tabs-slot"));
       const right = el("div", "pl-head-right");
       const refBtn = el("button", "ck-tb-btn pl-refresh-btn");
       refBtn.type = "button";
@@ -2380,6 +2390,95 @@ function renderPluginPanelRefreshControl(id, bar) {
   host.insertBefore(select, host.querySelector("button"));
 }
 
+const pluginPanelLastHash = new Map();
+const pluginPanelLastView = new Map();
+const pluginPanelUiState = new Map();
+
+function _getPluginUiState(pid) {
+  let st = pluginPanelUiState.get(pid);
+  if (!st) {
+    st = { details: new Map(), collapsedCards: new Map(), filters: new Map(), queries: new Map() };
+    pluginPanelUiState.set(pid, st);
+  }
+  return st;
+}
+
+function _closeAllPluginMoreMenus(except = null) {
+  document.querySelectorAll(".pl-more-menu:not(.hidden)").forEach((m) => {
+    if (m !== except) m.classList.add("hidden");
+  });
+}
+
+let _mdReaderState = { markdown: "", filename: "document.md" };
+function openMarkdownReader({ title = "", subtitle = "", markdown = "", filename = "document.md" } = {}) {
+  const modal = $("md-reader-modal");
+  if (!modal || !markdown) return;
+  _mdReaderState = { markdown: String(markdown), filename: String(filename || "document.md") };
+  $("md-reader-title").textContent = title || (currentLang === "en" ? "Document Reader" : "文档阅读");
+  const subEl = $("md-reader-sub");
+  if (subEl) {
+    subEl.textContent = subtitle || "";
+    subEl.classList.toggle("hidden", !subtitle);
+  }
+  const body = $("md-reader-body");
+  if (body) {
+    body.innerHTML = renderMarkdown(_mdReaderState.markdown);
+    body.scrollTop = 0;
+  }
+  modal.classList.remove("hidden");
+}
+function closeMarkdownReader() {
+  $("md-reader-modal")?.classList.add("hidden");
+}
+$("md-reader-close")?.addEventListener("click", closeMarkdownReader);
+$("md-reader-modal")?.addEventListener("click", (e) => {
+  if (e.target === $("md-reader-modal")) closeMarkdownReader();
+});
+$("md-reader-copy")?.addEventListener("click", async () => {
+  if (!_mdReaderState.markdown) return;
+  try {
+    await navigator.clipboard.writeText(_mdReaderState.markdown);
+    const btn = $("md-reader-copy");
+    if (btn) {
+      btn.textContent = currentLang === "en" ? "Copied" : "已复制";
+      setTimeout(() => { btn.textContent = currentLang === "en" ? "Copy" : "复制"; }, 1200);
+    }
+  } catch (_) {}
+});
+$("md-reader-dl")?.addEventListener("click", () => {
+  if (!_mdReaderState.markdown) return;
+  downloadMarkdown(_mdReaderState.filename, _mdReaderState.markdown);
+});
+
+function _wirePluginActionButton(btn, pid, act, { defaultEphemeral = true, onAfterClick = null } = {}) {
+  btn.onclick = async (e) => {
+    e.stopPropagation();
+    if (act.disabled) return;
+    if (act.copy) {
+      try {
+        await navigator.clipboard.writeText(String(act.copy));
+        const orig = btn.textContent;
+        btn.textContent = currentLang === "en" ? "Copied" : "已复制";
+        setTimeout(() => { btn.textContent = orig; }, 1200);
+      } catch (_) {}
+      if (onAfterClick) onAfterClick();
+      return;
+    }
+    if (act.confirm) {
+      const ok = await askConfirm({
+        title: String(act.label),
+        message: String(act.confirm),
+        okText: currentLang === "en" ? "Confirm" : "确认",
+        danger: act.style === "danger",
+      });
+      if (!ok) return;
+    }
+    const ephemeral = act.ephemeral !== undefined ? Boolean(act.ephemeral) : defaultEphemeral;
+    if (onAfterClick) onAfterClick();
+    if (requestPluginPanel(pid, act.params || {}, { ephemeral })) btn.disabled = true;
+  };
+}
+
 function renderPluginPanelData(ev) {
   const pid = ev.id || "";
   const key = "plugin:" + pid;
@@ -2387,6 +2486,74 @@ function renderPluginPanelData(ev) {
   paneRoot?.querySelector(".pl-refresh-btn")?.classList.remove("spinning");
   const pane = paneRoot ? paneRoot.querySelector(".plugin-pane-body") : null;
   if (!pane) return;
+
+  // Skip full DOM rebuild when background polling returns identical payload (prevents flicker & scroll jumps).
+  let payloadHash = "";
+  try { payloadHash = JSON.stringify(ev); } catch (_) {}
+  if (payloadHash && pluginPanelLastHash.get(pid) === payloadHash && pane.hasChildNodes()) {
+    return;
+  }
+
+  const uiState = _getPluginUiState(pid);
+  const prevScrollTop = paneRoot ? paneRoot.scrollTop : 0;
+  pane.querySelectorAll("details[data-pl-key]").forEach((det) => {
+    uiState.details.set(det.dataset.plKey, det.open);
+  });
+
+  const viewSig = JSON.stringify([
+    ev.tabs?.selected ?? "",
+    ev.selector?.selected ?? "",
+    ev.subtitle ?? "",
+    Boolean(ev.markdown),
+  ]);
+  const viewChanged = pluginPanelLastView.has(pid) && pluginPanelLastView.get(pid) !== viewSig;
+  if (payloadHash) pluginPanelLastHash.set(pid, payloadHash);
+  pluginPanelLastView.set(pid, viewSig);
+
+  // Render optional secondary tabs directly into the top header bar to save vertical space.
+  const topBar = paneRoot?.querySelector(".changes-bar");
+  const tabsSlot = topBar?.querySelector(".pl-tabs-slot");
+  if (topBar && tabsSlot) {
+    tabsSlot.innerHTML = "";
+    const tabsSpec = ev.tabs && typeof ev.tabs === "object" && Array.isArray(ev.tabs.items) && ev.tabs.items.length ? ev.tabs : null;
+    if (tabsSpec) {
+      topBar.classList.add("has-tabs");
+      const tabParam = String(tabsSpec.param || "tab");
+      const curTab = tabsSpec.selected != null ? String(tabsSpec.selected) : String(tabsSpec.items[0]?.value ?? "");
+      if (curTab) {
+        const prev = pluginPanelParams.get(pid) || {};
+        pluginPanelParams.set(pid, { ...prev, [tabParam]: curTab });
+      }
+      const tabsWrap = el("div", "pl-tabs");
+      tabsWrap.setAttribute("role", "tablist");
+      tabsSpec.items.forEach((tItem) => {
+        if (!tItem || typeof tItem !== "object") return;
+        const val = String(tItem.value ?? "");
+        const btn = el("button", "pl-tab-btn" + (val === curTab ? " active" : ""));
+        btn.type = "button";
+        btn.setAttribute("role", "tab");
+        btn.setAttribute("aria-selected", val === curTab ? "true" : "false");
+        if (tItem.title) btn.title = String(tItem.title);
+        btn.appendChild(el("span", null, String(tItem.label || val)));
+        if (tItem.badge_text != null && String(tItem.badge_text) !== "") {
+          const bCls = tItem.badge === "ok" ? " good" : tItem.badge === "warn" ? " warn" : tItem.badge === "err" ? " err" : "";
+          btn.appendChild(el("span", "pl-tab-badge" + bCls, String(tItem.badge_text)));
+        } else if (tItem.dot) {
+          const dCls = ["ok", "warn", "err"].includes(tItem.dot) ? ` ${tItem.dot}` : "";
+          btn.appendChild(el("span", "pl-tab-dot" + dCls));
+        }
+        btn.onclick = () => {
+          const patch = tItem.params && typeof tItem.params === "object" ? tItem.params : { [tabParam]: val };
+          requestPluginPanel(pid, patch);
+        };
+        tabsWrap.appendChild(btn);
+      });
+      tabsSlot.appendChild(tabsWrap);
+    } else {
+      topBar.classList.remove("has-tabs");
+    }
+  }
+
   pane.innerHTML = "";
   if (ev.error) {
     pane.appendChild(el("div", "note error", ev.error));
@@ -2405,31 +2572,77 @@ function renderPluginPanelData(ev) {
     }
   }
 
-  // Optional interactive action buttons (e.g. Run Preflight / Pause / Resume)
+  // Optional compact status strip (replaces verbose status cards)
+  if (ev.status_bar && typeof ev.status_bar === "object") {
+    const sb = ev.status_bar;
+    const tone = ["ok", "warn", "err"].includes(sb.tone) ? sb.tone : "";
+    const box = el("div", "pl-status-bar" + (tone ? ` tone-${tone}` : ""));
+    const top = el("div", "pl-sb-top");
+    const left = el("div", "pl-sb-left");
+    left.appendChild(el("span", "pl-sb-dot" + (tone ? ` ${tone}` : "")));
+    left.appendChild(el("span", null, String(sb.status || "")));
+    top.appendChild(left);
+    if (sb.right) {
+      top.appendChild(el("span", "pl-sb-right" + (sb.right_mono ? " mono" : ""), String(sb.right)));
+    }
+    box.appendChild(top);
+    if (sb.sub) {
+      box.appendChild(el("div", "pl-sb-sub", String(sb.sub)));
+    }
+    pane.appendChild(box);
+    renderedAny = true;
+  }
+
+  // Optional interactive action buttons (supports overflow: true for "... 更多" menu)
   if (Array.isArray(ev.actions) && ev.actions.length) {
     const actBar = el("div", "pl-actions-bar");
+    const primaryActs = [];
+    const overflowActs = [];
     ev.actions.forEach((act) => {
       if (!act || typeof act !== "object" || !act.label) return;
+      if (act.overflow) overflowActs.push(act);
+      else primaryActs.push(act);
+    });
+    primaryActs.forEach((act) => {
       const stCls = act.style === "primary" ? " primary" : act.style === "danger" ? " danger" : "";
       const btn = el("button", "pl-act-btn" + stCls, String(act.label));
       btn.type = "button";
       if (act.title) btn.title = String(act.title);
       if (act.disabled) btn.disabled = true;
-      btn.onclick = async () => {
-        if (act.disabled) return;
-        if (act.confirm) {
-          const ok = await askConfirm({
-            title: String(act.label),
-            message: String(act.confirm),
-            okText: currentLang === "en" ? "Confirm" : "确认",
-            danger: act.style === "danger",
-          });
-          if (!ok) return;
-        }
-        if (requestPluginPanel(pid, act.params || {}, { ephemeral: true })) btn.disabled = true;
-      };
+      _wirePluginActionButton(btn, pid, act, { defaultEphemeral: Boolean(act.params && act.params.action) });
       actBar.appendChild(btn);
     });
+    if (overflowActs.length) {
+      const moreWrap = el("div", "pl-more-wrap");
+      const moreBtn = el("button", "pl-act-btn pl-more-btn", currentLang === "en" ? "More ▾" : "更多 ▾");
+      moreBtn.type = "button";
+      moreBtn.setAttribute("aria-haspopup", "menu");
+      const menu = el("div", "pl-more-menu hidden");
+      menu.setAttribute("role", "menu");
+      overflowActs.forEach((act) => {
+        const item = el("button", "pl-more-item" + (act.style === "danger" ? " danger" : ""));
+        item.type = "button";
+        item.setAttribute("role", "menuitem");
+        if (act.title) item.title = String(act.title);
+        if (act.disabled) item.disabled = true;
+        item.appendChild(el("span", null, String(act.label)));
+        if (act.hint) item.appendChild(el("span", "ia-state", String(act.hint)));
+        _wirePluginActionButton(item, pid, act, {
+          defaultEphemeral: Boolean(act.params && act.params.action),
+          onAfterClick: () => menu.classList.add("hidden"),
+        });
+        menu.appendChild(item);
+      });
+      moreBtn.onclick = (e) => {
+        e.stopPropagation();
+        const willOpen = menu.classList.contains("hidden");
+        _closeAllPluginMoreMenus(menu);
+        menu.classList.toggle("hidden", !willOpen);
+      };
+      moreWrap.appendChild(moreBtn);
+      moreWrap.appendChild(menu);
+      actBar.appendChild(moreWrap);
+    }
     if (actBar.childNodes.length) {
       pane.appendChild(actBar);
       renderedAny = true;
@@ -2516,7 +2729,7 @@ function renderPluginPanelData(ev) {
         if (g && typeof g === "object" && Array.isArray(g.entries) && g.entries.length) itemSpecs.push(g);
       });
     }
-    itemSpecs.forEach((itemsObj) => {
+    itemSpecs.forEach((itemsObj, specIdx) => {
       if (!itemsObj.entries.length) return;
       const paramName = String(itemsObj.param || "selected");
       const selectedVal = itemsObj.selected != null
@@ -2545,7 +2758,11 @@ function renderPluginPanelData(ev) {
       if (wantCollapsible) {
         const det = document.createElement("details");
         det.className = "pl-idx-box";
-        det.open = itemsObj.collapsed === undefined ? !ev.markdown : !itemsObj.collapsed;
+        const detKey = String(itemsObj.key || itemsObj.title || `idx_${specIdx}`);
+        det.dataset.plKey = detKey;
+        const defaultOpen = itemsObj.collapsed === undefined ? !ev.markdown : !itemsObj.collapsed;
+        det.open = uiState.details.has(detKey) ? uiState.details.get(detKey) : defaultOpen;
+        det.addEventListener("toggle", () => uiState.details.set(detKey, det.open));
         const sum = document.createElement("summary");
         sum.className = "pl-idx-sum";
         sum.textContent = String(itemsObj.title || (currentLang === "en" ? `History (${itemsObj.entries.length})` : `历史索引 (${itemsObj.entries.length})`));
@@ -2562,14 +2779,102 @@ function renderPluginPanelData(ev) {
     });
   };
 
-  // Structured KPI / KV sections (supports optional sub-line, clickable params, inline actions)
+  // Structured KPI / KV sections (supports optional sub-line, clickable params, inline actions, collapsible, filters)
   const renderSections = () => {
     if (!Array.isArray(ev.sections) || !ev.sections.length) return;
-    ev.sections.forEach((sec) => {
+    ev.sections.forEach((sec, secIdx) => {
+      const secKey = String(sec.key || sec.title || `sec_${secIdx}`);
       const card = el("div", "ck-card" + (sec.tone ? ` pl-tone-${sec.tone}` : ""));
-      card.appendChild(el("div", "ck-toggle", sec.title || ""));
+      const collapsible = Boolean(sec.collapsible);
+      const isCollapsed = collapsible
+        ? (uiState.collapsedCards.has(secKey) ? uiState.collapsedCards.get(secKey) : Boolean(sec.collapsed))
+        : false;
+      if (isCollapsed) card.classList.add("collapsed");
+
+      const head = el("div", "pl-card-head");
+      if (collapsible) {
+        const tog = el("button", "ck-toggle");
+        tog.type = "button";
+        tog.innerHTML = `<svg class="ic ck-chev" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>`;
+        tog.appendChild(el("span", null, sec.title || ""));
+        tog.onclick = () => {
+          const next = card.classList.toggle("collapsed");
+          uiState.collapsedCards.set(secKey, next);
+        };
+        head.appendChild(tog);
+      } else {
+        head.appendChild(el("div", "ck-toggle", sec.title || ""));
+      }
+      if (sec.header_action && typeof sec.header_action === "object" && sec.header_action.label) {
+        const hAct = sec.header_action;
+        const linkBtn = el("button", "pl-card-link", String(hAct.label));
+        linkBtn.type = "button";
+        _wirePluginActionButton(linkBtn, pid, hAct, { defaultEphemeral: false });
+        head.appendChild(linkBtn);
+      }
+      card.appendChild(head);
+
       const body = el("div", "ck-body");
-      (sec.items || []).forEach((it) => {
+      const allItems = Array.isArray(sec.items) ? sec.items : [];
+      const rowNodes = [];
+
+      // Optional client-side filter chips & search box
+      const hasFilters = Array.isArray(sec.filters) && sec.filters.length > 0;
+      const hasSearch = Boolean(sec.searchable);
+      let activeFilter = uiState.filters.get(secKey) || (hasFilters ? String(sec.filters[0].value ?? "all") : "all");
+      let activeQuery = uiState.queries.get(secKey) || "";
+      let emptyHint = null;
+
+      const applySectionFilter = () => {
+        if (!hasFilters && !hasSearch) return;
+        const q = activeQuery.trim().toLowerCase();
+        let visibleCount = 0;
+        rowNodes.forEach(({ node, item }) => {
+          const tags = Array.isArray(item.tags) ? item.tags.map(String) : [];
+          if (item.badge) tags.push(String(item.badge));
+          const passChip = !hasFilters || activeFilter === "all" || tags.includes(activeFilter);
+          const hay = `${item.label || ""} ${item.value || ""} ${item.sub || ""}`.toLowerCase();
+          const passQuery = !q || hay.includes(q);
+          const show = passChip && passQuery;
+          node.classList.toggle("hidden", !show);
+          if (show) visibleCount += 1;
+        });
+        if (emptyHint) emptyHint.classList.toggle("hidden", visibleCount > 0);
+      };
+
+      if (hasFilters || hasSearch) {
+        const fBar = el("div", "pl-filter-bar");
+        if (hasFilters) {
+          sec.filters.forEach((f) => {
+            const val = String(f.value ?? "all");
+            const chip = el("button", "pl-chip" + (val === activeFilter ? " active" : ""), String(f.label || val));
+            chip.type = "button";
+            chip.onclick = () => {
+              activeFilter = val;
+              uiState.filters.set(secKey, val);
+              fBar.querySelectorAll(".pl-chip").forEach((c) => c.classList.toggle("active", c === chip));
+              applySectionFilter();
+            };
+            fBar.appendChild(chip);
+          });
+        }
+        if (hasSearch) {
+          const inp = document.createElement("input");
+          inp.type = "search";
+          inp.className = "pl-search";
+          inp.value = activeQuery;
+          inp.placeholder = String(sec.search_placeholder || (currentLang === "en" ? "Filter…" : "筛选关键词…"));
+          inp.addEventListener("input", () => {
+            activeQuery = inp.value;
+            uiState.queries.set(secKey, activeQuery);
+            applySectionFilter();
+          });
+          fBar.appendChild(inp);
+        }
+        body.appendChild(fBar);
+      }
+
+      allItems.forEach((it) => {
         const bCls = it.badge === "ok" ? " good" : it.badge === "warn" ? " warn" : it.badge === "err" ? " err" : "";
         const hasRich = Boolean(it.sub) || (it.params && typeof it.params === "object") || (Array.isArray(it.actions) && it.actions.length);
         if (!hasRich) {
@@ -2578,6 +2883,7 @@ function renderPluginPanelData(ev) {
           const val = el("span", "kv-v" + (it.mono ? " mono" : "") + bCls, it.value || "");
           row.appendChild(val);
           body.appendChild(row);
+          rowNodes.push({ node: row, item: it });
           return;
         }
         const clickable = it.params && typeof it.params === "object";
@@ -2596,21 +2902,7 @@ function renderPluginPanelData(ev) {
             btn.type = "button";
             if (act.title) btn.title = String(act.title);
             if (act.disabled) btn.disabled = true;
-            btn.onclick = async (e) => {
-              e.stopPropagation();
-              if (act.disabled) return;
-              if (act.confirm) {
-                const ok = await askConfirm({
-                  title: String(act.label),
-                  message: String(act.confirm),
-                  okText: currentLang === "en" ? "Confirm" : "确认",
-                  danger: act.style === "danger",
-                });
-                if (!ok) return;
-              }
-              const ephemeral = act.ephemeral !== undefined ? Boolean(act.ephemeral) : Boolean(act.params && act.params.action);
-              if (requestPluginPanel(pid, act.params || {}, { ephemeral })) btn.disabled = true;
-            };
+            _wirePluginActionButton(btn, pid, act, { defaultEphemeral: Boolean(act.params && act.params.action) });
             actWrap.appendChild(btn);
           });
           if (actWrap.childNodes.length) wrap.appendChild(actWrap);
@@ -2622,7 +2914,14 @@ function renderPluginPanelData(ev) {
           wrap.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); requestPluginPanel(pid, it.params); } };
         }
         body.appendChild(wrap);
+        rowNodes.push({ node: wrap, item: it });
       });
+
+      if (hasFilters || hasSearch) {
+        emptyHint = el("div", "pl-empty-filter hidden", currentLang === "en" ? "No matching records" : "无匹配记录");
+        body.appendChild(emptyHint);
+        applySectionFilter();
+      }
       card.appendChild(body);
       pane.appendChild(card);
     });
@@ -2638,10 +2937,22 @@ function renderPluginPanelData(ev) {
     renderItemSpecs();
   }
 
-  // Markdown report body with Copy + Download .md actions
+  // Markdown report body with Expand Reader + Copy + Download .md actions
   if (hasMarkdown) {
     const wrap = el("div", "ck-card pl-md-card");
     const tools = el("div", "pl-md-tools");
+    const expandBtn = el("button", "ck-mini-btn", currentLang === "en" ? "Expand" : "放大阅读");
+    expandBtn.type = "button";
+    expandBtn.title = currentLang === "en" ? "Open in wide reader modal" : "在大弹窗中宽屏阅读";
+    expandBtn.onclick = () => {
+      const meta = pluginPanelsMeta.find((p) => p.id === pid);
+      openMarkdownReader({
+        title: ev.subtitle || meta?.title || pid || "Report",
+        subtitle: ev.filename || "",
+        markdown: ev.markdown,
+        filename: ev.filename || `${pid || "report"}.md`,
+      });
+    };
     const copyBtn = el("button", "ck-mini-btn", currentLang === "en" ? "Copy" : "复制");
     copyBtn.type = "button";
     copyBtn.onclick = async () => {
@@ -2654,6 +2965,7 @@ function renderPluginPanelData(ev) {
     const dlBtn = el("button", "ck-mini-btn", currentLang === "en" ? "Download .md" : "下载 .md");
     dlBtn.type = "button";
     dlBtn.onclick = () => downloadMarkdown(ev.filename || `${pid || "report"}.md`, ev.markdown);
+    tools.appendChild(expandBtn);
     tools.appendChild(copyBtn);
     tools.appendChild(dlBtn);
     wrap.appendChild(tools);
@@ -2666,6 +2978,10 @@ function renderPluginPanelData(ev) {
 
   if (!renderedAny) {
     pane.appendChild(el("pre", "diff", JSON.stringify(ev, null, 2)));
+  }
+
+  if (paneRoot) {
+    paneRoot.scrollTop = viewChanged ? 0 : prevScrollTop;
   }
 }
 $("toggle-inspector").addEventListener("click", () => {
@@ -2680,6 +2996,11 @@ document.querySelector(".insp-tabs")?.addEventListener("wheel", (e) => {
     bar.scrollLeft += e.deltaY;
   }
 }, { passive: true });
+document.querySelector(".insp-tabs")?.addEventListener("scroll", updateInspectorTabsOverflow, { passive: true });
+window.addEventListener("resize", updateInspectorTabsOverflow);
+document.addEventListener("click", (e) => {
+  if (!e.target.closest(".pl-more-wrap")) _closeAllPluginMoreMenus();
+});
 $("insp-add-btn")?.addEventListener("click", (e) => {
   e.stopPropagation();
   const menu = $("insp-add-menu");
@@ -3176,7 +3497,10 @@ document.querySelectorAll("#ckSpendUnit .ck-tab").forEach((b) => {
 document.querySelectorAll("[data-ck-toggle]").forEach((btn) => {
   const key = btn.dataset.ckToggle;
   const card = btn.closest(".ck-card");
-  try { if (localStorage.getItem("codelet_ck_" + key) === "1") card.classList.add("collapsed"); } catch (_) {}
+  try {
+    const saved = localStorage.getItem("codelet_ck_" + key);
+    if (saved === "1" || (saved === null && key === "mode")) card.classList.add("collapsed");
+  } catch (_) {}
   btn.addEventListener("click", () => {
     const col = card.classList.toggle("collapsed");
     try { localStorage.setItem("codelet_ck_" + key, col ? "1" : "0"); } catch (_) {}
@@ -4768,12 +5092,41 @@ $("toggle-sidebar").addEventListener("click", () => {
 });
 
 // ---------- draggable pane resizers ----------
-const DEFAULT_SIDE_W = 284, DEFAULT_INSP_W = 428;
+const DEFAULT_SIDE_W = 284, DEFAULT_INSP_W = 428, WIDE_INSP_W = 680, MAX_INSP_W = 920;
+let _prevNarrowInspW = DEFAULT_INSP_W;
+function syncInspectorExpandBtn() {
+  const btn = $("insp-expand-btn");
+  const app = $("app");
+  if (!btn || !app) return;
+  const curW = parseFloat(getComputedStyle(app).getPropertyValue("--insp-w")) || DEFAULT_INSP_W;
+  const isWide = curW >= 560;
+  btn.classList.toggle("active", isWide);
+  btn.setAttribute("aria-pressed", isWide ? "true" : "false");
+  btn.title = isWide
+    ? (currentLang === "en" ? "Restore standard inspector width" : "恢复标准侧栏宽度")
+    : (currentLang === "en" ? "Expand inspector to wide mode" : "切换宽屏侧栏（适合阅读报告与 Diff）");
+}
 function setPaneWidth(varName, px, storageKey) {
   const app = $("app");
   app.style.setProperty(varName, Math.round(px) + "px");
   if (storageKey) { try { localStorage.setItem(storageKey, String(Math.round(px))); } catch (_) {} }
+  if (varName === "--insp-w") {
+    syncInspectorExpandBtn();
+    updateInspectorTabsOverflow();
+  }
 }
+$("insp-expand-btn")?.addEventListener("click", () => {
+  const app = $("app");
+  const curW = parseFloat(getComputedStyle(app).getPropertyValue("--insp-w")) || DEFAULT_INSP_W;
+  if (curW >= 560) {
+    setPaneWidth("--insp-w", Math.max(320, Math.min(520, _prevNarrowInspW || DEFAULT_INSP_W)), "codelet_insp_w");
+  } else {
+    _prevNarrowInspW = curW;
+    const otherW = app.classList.contains("side-collapsed") ? 0 : (parseFloat(getComputedStyle(app).getPropertyValue("--side-w")) || DEFAULT_SIDE_W);
+    const maxAllowed = Math.max(480, Math.min(MAX_INSP_W, Math.floor(window.innerWidth * 0.62), window.innerWidth - otherW - 320));
+    setPaneWidth("--insp-w", Math.min(WIDE_INSP_W, maxAllowed), "codelet_insp_w");
+  }
+});
 function wireResizer(elId, { side, varName, storageKey, minW, maxW, defaultW }) {
   const handle = $(elId);
   if (!handle) return;
@@ -4791,10 +5144,15 @@ function wireResizer(elId, { side, varName, storageKey, minW, maxW, defaultW }) 
       const otherW = side === "left"
         ? (app.classList.contains("insp-open") ? parseFloat(getComputedStyle(app).getPropertyValue("--insp-w")) || DEFAULT_INSP_W : 0)
         : (app.classList.contains("side-collapsed") ? 0 : parseFloat(getComputedStyle(app).getPropertyValue("--side-w")) || DEFAULT_SIDE_W);
-      const availMax = Math.max(minW, Math.min(maxW, vw - otherW - 360));
+      const viewportCap = side === "right" ? Math.floor(vw * 0.65) : maxW;
+      const availMax = Math.max(minW, Math.min(maxW, viewportCap, vw - otherW - 320));
       const raw = side === "left" ? ev.clientX : (vw - ev.clientX);
       const clamped = Math.max(minW, Math.min(availMax, raw));
       app.style.setProperty(varName, Math.round(clamped) + "px");
+      if (varName === "--insp-w") {
+        syncInspectorExpandBtn();
+        updateInspectorTabsOverflow();
+      }
     };
     const onUp = () => {
       handle.classList.remove("active");
@@ -4811,7 +5169,7 @@ function wireResizer(elId, { side, varName, storageKey, minW, maxW, defaultW }) 
   });
 }
 wireResizer("resizer-left", { side: "left", varName: "--side-w", storageKey: "codelet_side_w", minW: 200, maxW: 520, defaultW: DEFAULT_SIDE_W });
-wireResizer("resizer-right", { side: "right", varName: "--insp-w", storageKey: "codelet_insp_w", minW: 300, maxW: 720, defaultW: DEFAULT_INSP_W });
+wireResizer("resizer-right", { side: "right", varName: "--insp-w", storageKey: "codelet_insp_w", minW: 300, maxW: MAX_INSP_W, defaultW: DEFAULT_INSP_W });
 ["nav-sessions", "nav-plugins", "nav-tools", "nav-skills"].forEach((id) => {
   const d = $(id);
   if (!d) return;
@@ -5409,10 +5767,22 @@ document.addEventListener("keydown", (e) => {
     $("approve")?.click();
     return;
   }
+  if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === "]" || e.key === "[") && isInspectorOpen() && openInspectorTabs.length > 1) {
+    e.preventDefault();
+    const curIdx = Math.max(0, openInspectorTabs.indexOf(activeInspectorTab));
+    const step = e.key === "]" ? 1 : -1;
+    const nextIdx = (curIdx + step + openInspectorTabs.length) % openInspectorTabs.length;
+    switchInspectorTab(openInspectorTabs[nextIdx]);
+    return;
+  }
   if (e.key === "Escape") {
     // Layered Escape: dismiss only the topmost active modal / overlay per keypress.
     if ($("confirm-modal") && !$("confirm-modal").classList.contains("hidden")) {
       $("confirm-cancel")?.click();
+      return;
+    }
+    if ($("md-reader-modal") && !$("md-reader-modal").classList.contains("hidden")) {
+      closeMarkdownReader();
       return;
     }
     if ($("modal") && !$("modal").classList.contains("hidden")) {
@@ -5439,6 +5809,7 @@ document.addEventListener("keydown", (e) => {
       }
     }
     closeModeMenu(); closeEffortMenu(); hideSlashMenu();
+    _closeAllPluginMoreMenus();
     $("tel-popover")?.classList.add("hidden");
     $("insp-add-menu")?.classList.add("hidden");
     if (typeof hidePlanOverlays === "function") hidePlanOverlays();
@@ -8967,6 +9338,18 @@ if ($("plan-complete-btn")) {
     send({ type: "set_plan_status", status: "completed" });
   });
 }
+if ($("plan-expand-btn")) {
+  $("plan-expand-btn").addEventListener("click", () => {
+    const cur = getDisplayedPlanEntry();
+    if (!cur || !cur.content) return;
+    openMarkdownReader({
+      title: `Plan · v${cur.version}`,
+      subtitle: activePlan?.path || "",
+      markdown: cur.content,
+      filename: activeSession ? `plan-${activeSession}-v${cur.version}.md` : `plan-v${cur.version}.md`,
+    });
+  });
+}
 if ($("plan-copy-btn")) {
   $("plan-copy-btn").addEventListener("click", async () => {
     const cur = getDisplayedPlanEntry();
@@ -9042,7 +9425,8 @@ try {
   const savedSideW = Number(localStorage.getItem("codelet_side_w"));
   if (savedSideW >= 200 && savedSideW <= 520) setPaneWidth("--side-w", savedSideW);
   const savedInspW = Number(localStorage.getItem("codelet_insp_w"));
-  if (savedInspW >= 300 && savedInspW <= 720) setPaneWidth("--insp-w", savedInspW);
+  if (savedInspW >= 300 && savedInspW <= MAX_INSP_W) setPaneWidth("--insp-w", savedInspW);
+  else syncInspectorExpandBtn();
   if (localStorage.getItem("codelet_side_collapsed") === "1") $("app").classList.add("side-collapsed");
   const savedTab = localStorage.getItem("codelet_insp_tab");
   if (savedTab) activeInspectorTab = savedTab;

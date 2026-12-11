@@ -365,6 +365,9 @@
           </button>
           <div id="insp-add-menu" class="insp-add-menu hidden" role="menu"></div>
         </div>
+        <button id="insp-expand-btn" class="top-btn insp-expand-btn" type="button" title="切换宽屏侧栏（标准 / 宽屏）" aria-label="Toggle wide inspector" aria-pressed="false">
+          <svg class="ic" viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+        </button>
         <button id="close-inspector" class="top-btn" type="button" title="Close drawer" aria-label="Close panel">
           <svg class="ic" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
         </button>
@@ -629,6 +632,7 @@
               <select id="plan-ver-select" class="ck-tb-sel plan-ver-sel" title="版本历史"></select>
             </div>
             <div class="plan-pane-tools">
+              <button id="plan-expand-btn" class="ck-mini-btn" type="button" title="在大弹窗中阅读">放大阅读</button>
               <button id="plan-collapse-btn" class="ck-mini-btn hidden" type="button" data-i18n="plan.pane_collapse">折叠</button>
               <button id="plan-complete-btn" class="ck-mini-btn hidden" type="button" data-i18n="plan.pane_mark_done">标记完成</button>
               <button id="plan-copy-btn" class="ck-mini-btn" type="button" data-i18n="plan.pane_copy">复制</button>
@@ -1622,6 +1626,26 @@
         <button id="confirm-cancel" class="btn ghost" type="button">Cancel</button>
         <button id="confirm-ok" class="btn primary" type="button">Confirm</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Full-width Markdown reader modal (for long plugin reports & plans) -->
+  <div id="md-reader-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="md-reader-title">
+    <div class="modal-card md-reader-card">
+      <div class="md-reader-head">
+        <div class="md-reader-titles">
+          <h3 id="md-reader-title">文档阅读</h3>
+          <span id="md-reader-sub" class="md-reader-sub mono"></span>
+        </div>
+        <div class="md-reader-acts">
+          <button id="md-reader-copy" class="ck-mini-btn" type="button">复制</button>
+          <button id="md-reader-dl" class="ck-mini-btn" type="button">下载 .md</button>
+          <button id="md-reader-close" class="top-btn" type="button" title="关闭 (Esc)" aria-label="Close reader">
+            <svg class="ic" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+      </div>
+      <div id="md-reader-body" class="md-reader-body md"></div>
     </div>
   </div>
 

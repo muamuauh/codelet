@@ -82,3 +82,17 @@ test('overview renders sections before collapsible index lists and keeps markdow
   assert.match(body, /renderSections\(\);\s+renderItemSpecs\(\);/);
   assert.ok(body.includes('pl-row-sub') && body.includes('pl-row-acts'));
 });
+
+test('plugin panel supports secondary tabs, compact status bar, overflow menu, filter chips, scroll preservation and reader modal', () => {
+  const fnIdx = app.indexOf('function renderPluginPanelData(ev)');
+  const fnEnd = app.indexOf('$("toggle-inspector")', fnIdx);
+  const body = app.slice(fnIdx, fnEnd);
+  assert.ok(body.includes('pluginPanelLastHash.get(pid) === payloadHash'), 'skips rebuild on identical payload');
+  assert.ok(body.includes('paneRoot.scrollTop = viewChanged ? 0 : prevScrollTop'), 'preserves scroll position across polling refreshes');
+  assert.ok(body.includes('topBar.classList.add("has-tabs")'), 'mounts secondary tabs into top header bar');
+  assert.ok(body.includes('pl-status-bar'), 'renders compact status_bar primitive');
+  assert.ok(body.includes('pl-more-menu'), 'groups overflow actions into More menu');
+  assert.ok(body.includes('pl-filter-bar') && body.includes('pl-chip'), 'supports client-side filter chips');
+  assert.ok(body.includes('openMarkdownReader'), 'wires Expand button to full-width reader modal');
+  assert.ok(app.includes('$("insp-expand-btn")') && app.includes('MAX_INSP_W = 920'), 'supports wide inspector toggle and wider resize cap');
+});
