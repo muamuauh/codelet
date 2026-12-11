@@ -147,6 +147,21 @@
               <div class="tp-row"><span class="tp-k">上下文占用</span><span class="tp-v mono" id="tp-ctx">0%</span></div>
             </div>
           </div>
+          <div class="tel-wrap inbox-wrap" id="inbox-wrap">
+            <button id="inbox-btn" class="top-btn inbox-btn" type="button" title="自治收件箱（待审批 · 后台目标 · 告警 · 检查点）" aria-label="Autonomy Inbox" aria-expanded="false">
+              <svg class="ic" viewBox="0 0 24 24"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+              <span id="inbox-badge" class="inbox-badge hidden">0</span>
+            </button>
+            <div id="inbox-popover" class="tel-popover inbox-popover hidden" role="dialog" aria-label="Autonomy Inbox">
+              <div class="tp-head">
+                <span class="tp-title">自治收件箱</span>
+                <button id="inbox-refresh" class="tp-link" type="button">刷新</button>
+              </div>
+              <div id="inbox-body" class="inbox-body">
+                <div class="muted">暂无待处理事项</div>
+              </div>
+            </div>
+          </div>
           <button id="theme-toggle" class="top-btn" type="button" title="Toggle light / dark theme" aria-label="Toggle theme"></button>
           <button id="toggle-inspector" class="top-btn" type="button" title="Toggle Cockpit / Side / Tasks / Changes drawer" aria-label="Toggle right panel">
             <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
@@ -651,26 +666,59 @@
         </div>
       </section>
 
-      <!-- Tab 4: Live Tasks -->
+      <!-- Tab 4: Live Tasks & Background Goals -->
       <section class="insp-pane" data-pane="tasks">
-        <div class="tasks-head">
-          <div class="tasks-head-row">
-            <span id="tasks-progress-lbl" class="muted">No active checklist</span>
-            <div id="tasks-acts" class="tasks-acts hidden">
-              <button id="tasks-complete-all" class="ck-mini-btn" type="button" data-i18n="tasks.complete_all">全部完成</button>
-              <button id="tasks-clear" class="ck-mini-btn" type="button" data-i18n="tasks.clear">清空</button>
+        <div class="tasks-subtabs">
+          <button id="tasks-tab-todo" class="pl-tab-btn active" type="button">当前清单</button>
+          <button id="tasks-tab-goals" class="pl-tab-btn" type="button">后台目标 <span id="tasks-goals-cnt" class="pl-tab-badge hidden">0</span></button>
+        </div>
+        <div id="tasks-todo-view" class="tasks-view">
+          <div class="tasks-head">
+            <div class="tasks-head-row">
+              <span id="tasks-progress-lbl" class="muted">No active checklist</span>
+              <div id="tasks-acts" class="tasks-acts hidden">
+                <button id="tasks-complete-all" class="ck-mini-btn" type="button" data-i18n="tasks.complete_all">全部完成</button>
+                <button id="tasks-clear" class="ck-mini-btn" type="button" data-i18n="tasks.clear">清空</button>
+              </div>
+            </div>
+            <div class="tasks-track"><div id="tasks-fill" class="tasks-fill" style="width:0%"></div></div>
+          </div>
+          <ul id="tasks-list" class="tasks-list"></ul>
+        </div>
+        <div id="tasks-goals-view" class="tasks-view hidden">
+          <div class="changes-bar">
+            <span class="git-branch">后台自主目标 (Goal Runs)</span>
+            <div style="display:flex;gap:6px;">
+              <button id="goals-new-toggle" class="ck-mini-btn" type="button">+ 新建目标</button>
+              <button id="goals-refresh" class="ck-mini-btn" type="button">刷新</button>
             </div>
           </div>
-          <div class="tasks-track"><div id="tasks-fill" class="tasks-fill" style="width:0%"></div></div>
+          <div id="goals-create-form" class="sched-form hidden">
+            <input id="goal-title" class="st-input" type="text" placeholder="目标标题（可选）" />
+            <textarea id="goal-prompt" class="st-input" rows="3" placeholder="描述希望 Agent 在后台自主完成的完整目标…"></textarea>
+            <div class="st-row">
+              <input id="goal-budget" class="st-input mono" type="number" min="0" max="100" step="0.5" value="2.0" title="费用上限 (USD)" />
+              <input id="goal-turns" class="st-input mono" type="number" min="5" max="200" step="5" value="40" title="最大轮次" />
+            </div>
+            <div id="goal-form-err" class="st-feedback err hidden"></div>
+            <div style="display:flex;justify-content:flex-end;gap:6px;">
+              <button id="goal-cancel-btn" class="btn ghost sm" type="button">取消</button>
+              <button id="goal-start-btn" class="btn primary sm" type="button">启动后台目标</button>
+            </div>
+          </div>
+          <div id="goals-list" class="goals-list"><div class="muted" style="padding:8px 4px;">暂无后台目标任务</div></div>
         </div>
-        <ul id="tasks-list" class="tasks-list"></ul>
       </section>
 
-      <!-- Tab 4: Git Changes & Diff -->
+      <!-- Tab 5: Git Changes & Diff -->
       <section class="insp-pane changes-pane" data-pane="changes">
         <div class="changes-bar">
           <span id="git-branch" class="git-branch mono">—</span>
-          <button id="git-refresh" class="ck-mini-btn" type="button">刷新</button>
+          <div style="display:flex;align-items:center;gap:6px;position:relative;">
+            <button id="git-cp-btn" class="ck-mini-btn" type="button" title="查看并回滚自动检查点">检查点 ▾</button>
+            <div id="git-cp-menu" class="pl-more-menu hidden" role="menu"></div>
+            <button id="git-refresh" class="ck-mini-btn" type="button">刷新</button>
+          </div>
         </div>
         <ul id="git-files" class="git-files"></ul>
         <div id="git-diff-wrap" class="git-diff-wrap hidden">
@@ -732,13 +780,21 @@
   <!-- diff / command approval -->
   <div id="modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-tool">
     <div class="modal-card">
-      <h3>Approve <span id="modal-tool"></span>?</h3>
+      <div class="modal-head">
+        <h3>Approve <span id="modal-tool"></span>?</h3>
+        <span id="modal-ws-badge" class="ck-src-pill mono hidden"></span>
+        <button id="modal-minimize" class="btn ghost sm" type="button" title="收起到顶栏收件箱，稍后再处理 (Esc)">稍后处理</button>
+      </div>
       <pre id="modal-diff" class="diff"></pre>
+      <label id="approve-domain-persist-wrap" class="modal-persist-opt hidden">
+        <input id="approve-domain-persist" type="checkbox" checked />
+        <span>永久加入沙盒域名白名单（写入设置）</span>
+      </label>
       <div class="modal-actions">
         <button id="reject" class="btn ghost" type="button">Reject</button>
         <button id="approve-remember" class="btn secondary hidden" type="button">批准并记住</button>
         <button id="approve-domain" class="btn secondary hidden" type="button">放行域名并在沙盒重试</button>
-        <button id="approve" class="btn primary" type="button">Approve</button>
+        <button id="approve" class="btn primary" type="button">Approve (Ctrl+Enter)</button>
       </div>
     </div>
   </div>
@@ -1141,6 +1197,56 @@
                 <button id="st-sbx-save" class="btn primary sm" type="button">保存沙盒配置</button>
                 <span id="st-sbx-feedback" class="st-hint" style="margin:0;"></span>
               </div>
+              </div>
+            </details>
+
+            <details class="st-sec st-sec-collapsible" data-st-sec="ws-profile">
+              <summary class="st-sec-title st-sec-sum">
+                <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+                <span>当前工作区安全与环境轮廓（Workspace Profile）</span>
+                <span id="st-wsp-name" class="ck-src-pill mono" style="margin-left:auto;"></span>
+              </summary>
+              <div class="st-sec-body">
+                <div class="st-hint">针对当前工作区覆盖专属 Python 解释器、验收命令、沙盒模式、额外放行域名与 AI 审批上限；切换工作区自动生效。</div>
+                <div class="st-row">
+                  <label class="st-field">
+                    <span class="st-lbl">专属 Python 路径（可选）</span>
+                    <input id="st-wsp-python" class="st-input mono" type="text" placeholder="留空自动探测，如 C:\...\envs\qtagent\python.exe" />
+                  </label>
+                  <label class="st-field">
+                    <span class="st-lbl">完成前验收命令（可选）</span>
+                    <input id="st-wsp-verify" class="st-input mono" type="text" placeholder="留空自动探测，如 pytest -q" />
+                  </label>
+                </div>
+                <div class="st-row">
+                  <label class="st-field">
+                    <span class="st-lbl">工作区沙盒模式覆盖</span>
+                    <select id="st-wsp-sbx" class="st-input">
+                      <option value="">跟随全局设置</option>
+                      <option value="workspace-write">仅允许工作区写 (workspace-write)</option>
+                      <option value="read-only">严格只读 (read-only)</option>
+                      <option value="off">关闭沙盒 (off)</option>
+                    </select>
+                  </label>
+                  <label class="st-field">
+                    <span class="st-lbl">AI 审批官权限上限</span>
+                    <select id="st-wsp-sv-cap" class="st-input">
+                      <option value="">跟随全局设置</option>
+                      <option value="off">禁止 AI 自动审批（严格人工）</option>
+                      <option value="conservative">仅保守档 (conservative)</option>
+                      <option value="balanced">最高平衡档 (balanced)</option>
+                      <option value="aggressive">允许激进档 (aggressive)</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="st-field">
+                  <span class="st-lbl">额外放行域名（逗号或换行分隔）</span>
+                  <input id="st-wsp-domains" class="st-input mono" type="text" placeholder="例如：api.example.com, data.local.org" />
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;margin-top:6px;">
+                  <button id="st-wsp-save" class="btn primary sm" type="button">保存当前工作区轮廓</button>
+                  <span id="st-wsp-feedback" class="st-hint" style="margin:0;"></span>
+                </div>
               </div>
             </details>
 
@@ -1553,6 +1659,21 @@
                 </div>
                 <div id="st-auto-watchers-box" class="st-auto-subbox">
                   <div class="st-auto-subhead"><span>观察器规则（Phase 4 可视化管理）</span><button id="st-auto-watch-add" class="btn ghost sm" type="button">+ 添加观察器</button></div>
+                  <div id="st-auto-watch-form" class="sched-form hidden">
+                    <input id="st-w-name" class="st-input" type="text" placeholder="观察器名称（如：应用报错监控）" />
+                    <div class="st-row">
+                      <select id="st-w-kind" class="st-input">
+                        <option value="log_pattern">日志正则匹配 (log_pattern)</option>
+                        <option value="git_branch">Git 分支切换 (git_branch)</option>
+                      </select>
+                      <input id="st-w-pattern" class="st-input mono" type="text" value="ERROR|Traceback|CRITICAL|FAILED" placeholder="匹配正则" />
+                    </div>
+                    <input id="st-w-path" class="st-input mono" type="text" placeholder="日志文件路径（相对当前工作区或绝对路径，如 logs/app.log）" />
+                    <div style="display:flex;justify-content:flex-end;gap:6px;">
+                      <button id="st-w-cancel" class="btn ghost sm" type="button">取消</button>
+                      <button id="st-w-save" class="btn primary sm" type="button">保存观察器</button>
+                    </div>
+                  </div>
                   <div id="st-auto-watchers-list" class="st-auto-list"><div class="st-hint">暂无观察器规则</div></div>
                 </div>
               </div>

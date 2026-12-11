@@ -171,7 +171,9 @@ class ManagedSession:
         self.notes: list[dict[str, Any]] = all_notes[-self._max_mem_notes:]
         self.busy = False
         self.unread = False
-        self._queue: "asyncio.Queue[tuple[str, str, list[dict[str, Any]]]]" = asyncio.Queue()
+        self.cancelled_last_turn = False
+        self._cancel_requested = False
+        self._queue: "asyncio.Queue[tuple[str, str, list[dict[str, Any]]]]" = asyncio.Queue(maxsize=32)
         self._runner: asyncio.Task[Any] | None = None
         self._current: asyncio.Task[Any] | None = None
         self.pending: dict[str, tuple[asyncio.Future[Any], dict[str, Any]]] = {}
@@ -229,12 +231,24 @@ class ManagedSession:
         self.manager.call_soon(lambda: self._enqueue(text, source, attachments or []))
 
     def _enqueue(self, text: str, source: str, attachments: list[dict[str, Any]]) -> None:
-        self._queue.put_nowait((text, source, attachments))
+        self._cancel_requested = False
+        try:
+            self._queue.put_nowait((text, source, attachments))
+        except asyncio.QueueFull:
+            return
         if self._runner is None or self._runner.done():
             self._runner = asyncio.get_running_loop().create_task(self._run_queue())
         self.manager.changed()
 
     def cancel(self) -> None:
+        self._cancel_requested = True
+        self.cancelled_last_turn = True
+        # Drain pending queued prompts so cancel stops the whole queue, not just the current turn.
+        while not self._queue.empty():
+            try:
+                self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
         for fut, _frame in list(self.pending.values()):
             if not fut.done():
                 fut.set_result(False if _frame.get("type") == "permission_request" else {"skipped": True, "answers": {}})
@@ -242,14 +256,17 @@ class ManagedSession:
             self._current.cancel()
 
     async def _run_queue(self) -> None:
-        while not self._queue.empty():
+        while not self._queue.empty() and not self._cancel_requested:
             text, source, attachments = await self._queue.get()
             self._current = asyncio.current_task()
             await self._run_turn(text, source, attachments)
+            if self._cancel_requested:
+                break
 
     async def _run_turn(self, text: str, source: str, attachments: list[dict[str, Any]]) -> None:
         prompt = text if source == "user" else f"[auto · plugin {source}]\n{text}"
         self.busy = True
+        self.cancelled_last_turn = False
         self.manager.changed()
         if source != "user":
             self.sink.emit({"type": "external_prompt", "text": prompt, "source": source, "ts": time.time()}, record=False)
@@ -275,6 +292,7 @@ class ManagedSession:
                     plan_updated = True
         except asyncio.CancelledError:
             cancelled = True
+            self.cancelled_last_turn = True
         except Exception as exc:                                    # never kill the runner
             error = f"{type(exc).__name__}: {exc}"
         finally:
@@ -282,7 +300,7 @@ class ManagedSession:
             # Save BEFORE flipping busy: anyone who sees "not busy" (sidebar, API,
             # another tab) must find the finished turn on disk.
             just_completed_todos = self.agent.todo_store.archive_completed()
-            self._persist()
+            await asyncio.to_thread(self._persist)
             self.busy = False
             if plan_updated:
                 self.sink.emit({"type": "plan", "plan": self.agent.plan_state}, record=False)

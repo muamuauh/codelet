@@ -192,3 +192,24 @@ def test_web_phase4_watchers_and_reflect_endpoints(tmp_path: Path, monkeypatch):
         # 3. Delete watcher
         r_del = client.delete(f"/api/autonomy/watchers/{wid}").json()
         assert r_del["ok"] is True and r_del["watchers"] == []
+
+        # 4. Autonomy Inbox & Workspace Profile endpoints
+        inbox = client.get("/api/autonomy/inbox")
+        assert inbox.status_code == 200
+        ij = inbox.json()
+        assert ij["ok"] is True
+        assert len(ij["watcher_alerts"]) >= 1
+        assert isinstance(ij["checkpoints"], list)
+
+        r_prof = client.post("/api/workspace/profile", json={
+            "python_path": "C:/python/python.exe",
+            "verify_command": "pytest -q",
+            "sandbox_mode": "read-only",
+            "supervisor_level_cap": "conservative",
+            "extra_allowed_domains": "api.example.com, data.test.org",
+        })
+        assert r_prof.status_code == 200 and r_prof.json()["ok"] is True
+        got_prof = client.get("/api/workspace/profile").json()
+        assert got_prof["ok"] is True
+        assert got_prof["profile"]["sandbox_mode"] == "read-only"
+        assert got_prof["profile"]["extra_allowed_domains"] == ["api.example.com", "data.test.org"]

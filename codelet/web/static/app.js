@@ -1183,11 +1183,39 @@ function appendTraceEvent(a, text, tsSec = 0) {
   a.traceSteps.appendChild(row);
 }
 
+function flushTraceThinking(a) {
+  if (!a) return;
+  if (a._thinkRaf) { cancelAnimationFrame(a._thinkRaf); a._thinkRaf = 0; }
+  if (a._thinkPending && a.activeThinkBody) {
+    a.activeThinkBody.appendChild(document.createTextNode(a._thinkPending));
+    a._thinkPending = "";
+    updateTraceSummary(a, { done: false });
+    if (atBottom()) scroll();
+  }
+}
+
 function appendTraceThinking(a, text, { streaming = false } = {}) {
   ensureTrace(a, { open: !a.finalized, running: !a.finalized });
   if (streaming && a.activeThinkBody) {
     a.activeThinkText += text;
-    a.activeThinkBody.textContent = a.activeThinkText;
+    a._thinkPending = (a._thinkPending || "") + text;
+    const now = performance.now();
+    if (!a._thinkRaf) {
+      const delay = Math.max(0, 65 - (now - (a._thinkLastFlush || 0)));
+      if (delay <= 8) {
+        a._thinkRaf = requestAnimationFrame(() => {
+          a._thinkRaf = 0;
+          a._thinkLastFlush = performance.now();
+          flushTraceThinking(a);
+        });
+      } else {
+        a._thinkRaf = setTimeout(() => {
+          a._thinkRaf = 0;
+          a._thinkLastFlush = performance.now();
+          flushTraceThinking(a);
+        }, delay);
+      }
+    }
     return;
   }
   const box = el("div", "trace-think");
@@ -1201,6 +1229,8 @@ function appendTraceThinking(a, text, { streaming = false } = {}) {
   if (streaming) {
     a.activeThinkBody = body;
     a.activeThinkText = text || "";
+    a._thinkPending = "";
+    a._thinkLastFlush = performance.now();
   }
 }
 
@@ -1263,6 +1293,12 @@ function appendToolCard(a, { name, input, output = "", is_error = false, status 
   a.traceSteps.appendChild(card);
   a.toolCount += 1;
   a.toolNames.push(name || "?");
+  if (isRunning) {
+    if (!a._openTools) a._openTools = new Map();
+    const q = a._openTools.get(name) || [];
+    q.push(card);
+    a._openTools.set(name, q);
+  }
   if (is_error) a.errCount += 1;
   return card;
 }
@@ -1390,12 +1426,11 @@ function render(ev) {
       const a = ensureAssistant(); clearThinking(a);
       _bumpLiveTokens(a, ev.text || "");
       appendTraceThinking(a, ev.text || "", { streaming: true });
-      updateTraceSummary(a, { done: false });
-      if (atBottom()) scroll();
       return;
     }
     case "text_delta": {
       const a = ensureAssistant(); clearThinking(a);
+      flushTraceThinking(a);
       _bumpLiveTokens(a, ev.text || "");
       a.activeThinkBody = null;
       a.text += ev.text;
@@ -1404,12 +1439,13 @@ function render(ev) {
       return;
     }
     case "stream_end": {
-      if (current) flushAssistantMarkdown(current);
+      if (current) { flushTraceThinking(current); flushAssistantMarkdown(current); }
       if (atBottom()) scroll();
       return;
     }
     case "tool_start": {
       const a = ensureAssistant(); clearThinking(a);
+      flushTraceThinking(a);
       flushAssistantMarkdown(a);
       a.activeThinkBody = null;
       // Any text emitted before a tool call is intermediate narration -> move it into the trace above the final answer.
@@ -1427,8 +1463,15 @@ function render(ev) {
     }
     case "tool_result": {
       const a = ensureAssistant();
-      const scope = a.traceSteps || a.body;
-      const card = [...scope.querySelectorAll(".tool")].reverse().find((c) => c._name === ev.name && !c._done);
+      let card = null;
+      const q = a._openTools?.get(ev.name);
+      if (q && q.length) {
+        card = q.pop();
+        if (!q.length) a._openTools.delete(ev.name);
+      } else {
+        const scope = a.traceSteps || a.body;
+        card = [...scope.querySelectorAll(".tool")].reverse().find((c) => c._name === ev.name && !c._done) || null;
+      }
       if (card) {
         card._done = true;
         card.classList.remove("is-running");
@@ -1442,7 +1485,13 @@ function render(ev) {
         badge.className = "badge " + (ev.is_error ? "err" : "ok");
         badge.textContent = ev.is_error ? "error" : "ok";
         if (ev.output) {
-          card._tbody.appendChild(el("div", "t-sec-lbl", "Output"));
+          const outHead = el("div", "t-sec-head");
+          outHead.appendChild(el("div", "t-sec-lbl", "Output"));
+          const outCopy = el("button", "t-copy-btn", "Copy");
+          outCopy.type = "button";
+          outCopy.onclick = (e) => { e.stopPropagation(); copyText(ev.output, outCopy, false); };
+          outHead.appendChild(outCopy);
+          card._tbody.appendChild(outHead);
           card._tbody.appendChild(el("div", "out", ev.output));
         }
         if (ev.is_error) {
@@ -1452,7 +1501,7 @@ function render(ev) {
       }
       updateTraceSummary(a, { done: false });
       if (["write_file", "edit_file", "bash"].includes(ev.name) && activeInspectorTab === "changes" && $("app").classList.contains("insp-open")) {
-        loadGitChanges();
+        scheduleGitChangesRefresh();
       }
       if (atBottom()) scroll();
       return;
@@ -1489,11 +1538,26 @@ function render(ev) {
       return;
     }
     case "permission_request": return showDiff(ev);
+    case "bg_permission_request": {
+      if (typeof _enqueueBgApproval === "function") _enqueueBgApproval(ev);
+      return;
+    }
+    case "supervisor_denied": {
+      if (typeof renderSupervisorDeniedCard === "function") renderSupervisorDeniedCard(ev);
+      return;
+    }
     case "suggestions": return renderNextStepSuggestions(ev.items || []);
     case "inline_nudges": return renderInlineNudges(ev.items || []);
     case "reflect_proposal": return renderReflectProposal(ev.proposal);
-    case "watcher_alert": return renderWatcherAlert(ev.alert);
-    case "checkpoint_created": return;
+    case "watcher_alert": {
+      renderWatcherAlert(ev.alert);
+      if (typeof refreshAutonomyInbox === "function") refreshAutonomyInbox({ silent: true });
+      return;
+    }
+    case "checkpoint_created": {
+      if (typeof attachInlineCheckpoint === "function") attachInlineCheckpoint(ev.checkpoint || ev);
+      return;
+    }
     case "user_question": return showUserQuestion(ev);
     case "user_question_resolved": return onUserQuestionResolved(ev);
     case "question_expired": return onQuestionExpired(ev);
@@ -3162,6 +3226,9 @@ function onCockpit(ev, { fromHistory = false, forceRender = false } = {}) {
   renderSpendSub($("ckWeekCalls"), usage.last_7d);
   $("ckAllTime").textContent = `累计 ${fmtUsd(usage.all_time?.cost_usd || 0)}`;
   renderSpendVisuals(usage);
+  if (typeof renderCockpitAutonomyAudit === "function") {
+    renderCockpitAutonomyAudit(ev.autonomy_audit);
+  }
 }
 
 function renderContextPopover(ctx) {
@@ -3280,9 +3347,6 @@ function renderSpendVisuals(usage) {
     bars.appendChild(col);
   });
 
-  if (typeof renderCockpitAutonomyAudit === "function") {
-    renderCockpitAutonomyAudit(ev.autonomy_audit);
-  }
   const models = usage.models_7d || [];
   $("ckModelCnt").textContent = `${models.length} 模型`;
   const mbox = $("ckModelList"); mbox.innerHTML = "";
@@ -3409,6 +3473,15 @@ async function refreshCockpitData({ manual = false, reloadList = false } = {}) {
   }
 }
 
+let _gitChangesDebounceTimer = 0;
+function scheduleGitChangesRefresh() {
+  if (_gitChangesDebounceTimer) return;
+  _gitChangesDebounceTimer = setTimeout(() => {
+    _gitChangesDebounceTimer = 0;
+    loadGitChanges();
+  }, 450);
+}
+
 function resetCockpitPoller() {
   if (cockpitPollTimer) { clearInterval(cockpitPollTimer); cockpitPollTimer = null; }
   const ms = Number($("ckPollSelect")?.value || 0);
@@ -3417,7 +3490,8 @@ function resetCockpitPoller() {
       if (document.hidden) return;
       const cockpitOpen = $("app").classList.contains("insp-open") && activeInspectorTab === "cockpit";
       const telPopOpen = Boolean($("tel-popover") && !$("tel-popover").classList.contains("hidden"));
-      if (cockpitOpen || telPopOpen || busy) {
+      // Only poll when telemetry UI is actually visible; turn_done pushes updates otherwise.
+      if (cockpitOpen || telPopOpen) {
         refreshCockpitData({ manual: false, reloadList: false });
       }
     }, ms);
@@ -3510,6 +3584,8 @@ document.querySelectorAll("[data-ck-toggle]").forEach((btn) => {
 // ---------- Side /btw panel ----------
 function clearBtwUI() {
   btwItems.clear();
+  btwLocalUrls.forEach((url) => { try { URL.revokeObjectURL(url); } catch (_) {} });
+  btwLocalUrls.clear();
   $("btw-messages").innerHTML =
     '<div class="btw-empty"><p><b>/btw 独立侧栏提问</b></p>' +
     '<p class="muted">随时顺嘴问旁枝问题，绝不污染主对话上下文；即使主任务正在运行中也可以并发提问。</p></div>';
@@ -3865,7 +3941,9 @@ function buildPaletteActions() {
     { name: "Refresh model list", desc: "Fetch latest models from endpoint", cat: "model", run: () => triggerModelRefresh() },
     { name: "Open Cockpit", desc: "Context gauge, speed, cache & usage spend", cat: "panel", run: () => openInspector("cockpit") },
     { name: "Open Side /btw", desc: "Ask a side question without polluting main context", cat: "panel", run: () => openInspector("btw") },
-    { name: "Open Tasks", desc: "View live todo checklist", cat: "panel", run: () => openInspector("tasks") },
+    { name: "Open Tasks", desc: "View live todo checklist & background goals", cat: "panel", run: () => openInspector("tasks") },
+    { name: "Start Background Goal (/goal)", desc: "Launch an autonomous background goal run with budget & turn limits", cat: "autonomy", run: () => { openInspector("tasks"); switchTasksSubtab("goals"); $("goals-create-form")?.classList.remove("hidden"); $("goal-prompt")?.focus(); } },
+    { name: "Open Autonomy Inbox", desc: "Review pending approvals, goals, watcher alerts & checkpoints", cat: "autonomy", run: () => $("inbox-btn")?.click() },
     { name: "Open Git Changes", desc: "Inspect modified files & diffs", cat: "panel", run: () => openInspector("changes") },
     { name: "New conversation", desc: "Clear messages and start fresh", cat: "chat", run: () => send({ type: "new_conversation" }) },
     { name: "Search in conversation (Ctrl+Shift+F)", desc: "Search across folded day/week history & notes", cat: "chat", run: () => openChatSearch() },
@@ -4044,19 +4122,32 @@ function fmtSessionTime(raw) {
   const mdhm = `${_pad2(d.getMonth() + 1)}-${_pad2(d.getDate())} ${_pad2(d.getHours())}:${_pad2(d.getMinutes())}`;
   return d.getFullYear() === now.getFullYear() ? mdhm : `${d.getFullYear()}-${mdhm}`;
 }
-// Live 1s ticker for running tool cards and active turn trace elapsed timers.
+// Live 1s ticker for running tool cards and active turn trace elapsed timers (skips DOM scan when idle).
 setInterval(() => {
   if (document.hidden) return;
-  const runningTools = transcript?.querySelectorAll(".tool.is-running");
-  if (runningTools && runningTools.length) {
+  const activeTurn = current && !current.finalized;
+  const hasOpenTools = Boolean(activeTurn && current._openTools && current._openTools.size > 0);
+  if (hasOpenTools) {
     const now = Date.now();
-    runningTools.forEach((card) => {
-      if (card._ttime && card._startedMs > 0) {
-        card._ttime.textContent = `${fmtClockTime(card._startedMs / 1000)} · ${fmtDurationMs(Math.max(0, now - card._startedMs), true)}`;
-      }
+    current._openTools.forEach((cards) => {
+      cards.forEach((card) => {
+        if (card._ttime && card._startedMs > 0) {
+          card._ttime.textContent = `${fmtClockTime(card._startedMs / 1000)} · ${fmtDurationMs(Math.max(0, now - card._startedMs), true)}`;
+        }
+      });
     });
+  } else if (busy) {
+    const runningTools = transcript?.querySelectorAll(".tool.is-running");
+    if (runningTools && runningTools.length) {
+      const now = Date.now();
+      runningTools.forEach((card) => {
+        if (card._ttime && card._startedMs > 0) {
+          card._ttime.textContent = `${fmtClockTime(card._startedMs / 1000)} · ${fmtDurationMs(Math.max(0, now - card._startedMs), true)}`;
+        }
+      });
+    }
   }
-  if (current && !current.finalized && current.traceMeta) {
+  if (activeTurn && current.traceMeta) {
     _refreshLiveThinkingStats(current);
   }
 }, 1000);
@@ -4928,18 +5019,45 @@ function _renderApprovalItem(ev) {
     }
   }
 
+  const wsBadge = $("modal-ws-badge");
+  if (wsBadge) {
+    const wsName = ev.workspace_name || "";
+    wsBadge.textContent = wsName ? `[${wsName}]` : "";
+    wsBadge.classList.toggle("hidden", !wsName);
+  }
+  const persistWrap = $("approve-domain-persist-wrap");
+  const persistCb = $("approve-domain-persist");
+  if (persistWrap) {
+    const showDom = isSbxRetry && blockedDomains.length > 0;
+    persistWrap.classList.toggle("hidden", !showDom);
+    if (showDom && persistCb) persistCb.checked = true;
+  }
+
   $("modal").classList.remove("hidden");
   setTimeout(() => (isSbxRetry && blockedDomains.length > 0 ? approveDomBtn : approveBtn)?.focus(), 0);
   const decide = (ok, extra = {}) => {
     $("modal").classList.add("hidden");
     send({ type: ok ? "approve" : "reject", id: ev.id, ...extra });
     _approvalActive = null;
+    if (typeof _minimizedApprovals !== "undefined") _minimizedApprovals.delete(ev.id);
     if (_approvalQueue.length > 0) _renderApprovalItem(_approvalQueue.shift());
+    if (typeof refreshAutonomyInbox === "function") refreshAutonomyInbox({ silent: true });
   };
   approveBtn.onclick = () => decide(true);
-  if (approveDomBtn) approveDomBtn.onclick = () => decide(true, { allow_domains: blockedDomains });
+  if (approveDomBtn) {
+    approveDomBtn.onclick = () => decide(true, {
+      allow_domains: blockedDomains,
+      persist_domain: Boolean($("approve-domain-persist")?.checked),
+    });
+  }
   if (approveRemBtn) approveRemBtn.onclick = () => decide(true, { remember: true });
   rejectBtn.onclick = () => decide(false);
+  const minBtn = $("modal-minimize");
+  if (minBtn) {
+    minBtn.onclick = () => {
+      if (typeof _minimizeActiveApproval === "function") _minimizeActiveApproval();
+    };
+  }
 }
 function showDiff(ev) {
   if (!ev) return;
@@ -5003,9 +5121,10 @@ function connect() {
     wsPingTimer = setInterval(() => {
       if (ws && ws.readyState === 1) send({ type: "ping", ts: Date.now() });
     }, 25000);
-    if (isReconnect && activeSession && busy) {
-      // Resync with backend after a transient disconnect so the UI never stays
-      // stuck in `running` if the previous connection's turn was interrupted.
+    if (isReconnect && activeSession) {
+      // Always re-attach activeSession after a disconnect (idle or busy) so the
+      // new backend Connection never splits into an empty session; clear stale modals.
+      if (typeof _dismissStaleApprovalModal === "function") _dismissStaleApprovalModal();
       send({ type: "resume", id: activeSession });
     }
   };
@@ -5018,7 +5137,18 @@ function connect() {
     _wsReconnectTimer = setTimeout(connect, wait);
   };
   ws.onerror = () => setConnState("err");
-  ws.onmessage = (e) => render(JSON.parse(e.data));
+  ws.onmessage = (e) => {
+    try {
+      render(JSON.parse(e.data));
+    } catch (err) {
+      console.error("ws message render error:", err);
+    }
+  };
+}
+function _dismissStaleApprovalModal() {
+  const m = $("modal");
+  if (m && !m.classList.contains("hidden")) m.classList.add("hidden");
+  if (typeof _approvalActive !== "undefined") _approvalActive = false;
 }
 function setBusy(b) {
   busy = b;
@@ -5775,6 +5905,24 @@ document.addEventListener("keydown", (e) => {
     switchInspectorTab(openInspectorTabs[nextIdx]);
     return;
   }
+  if ((e.ctrlKey || e.metaKey) && e.key === "," && !$("settings-modal")?.classList.contains("hidden") === false) {
+    e.preventDefault();
+    openSettingsModal("general");
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "b") {
+    const ae = document.activeElement;
+    if (!ae || (ae.tagName !== "INPUT" && ae.tagName !== "TEXTAREA")) {
+      e.preventDefault();
+      $("toggle-sidebar")?.click();
+      return;
+    }
+  }
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key === "\\") {
+    e.preventDefault();
+    $("toggle-inspector")?.click();
+    return;
+  }
   if (e.key === "Escape") {
     // Layered Escape: dismiss only the topmost active modal / overlay per keypress.
     if ($("confirm-modal") && !$("confirm-modal").classList.contains("hidden")) {
@@ -5786,7 +5934,9 @@ document.addEventListener("keydown", (e) => {
       return;
     }
     if ($("modal") && !$("modal").classList.contains("hidden")) {
-      $("reject")?.click();
+      // Minimize pending approval to the topbar Inbox instead of accidentally rejecting.
+      if (typeof _minimizeActiveApproval === "function") _minimizeActiveApproval();
+      else $("reject")?.click();
       return;
     }
     const searchBar = $("chat-search-bar");
@@ -5811,6 +5961,8 @@ document.addEventListener("keydown", (e) => {
     closeModeMenu(); closeEffortMenu(); hideSlashMenu();
     _closeAllPluginMoreMenus();
     $("tel-popover")?.classList.add("hidden");
+    $("inbox-popover")?.classList.add("hidden");
+    $("git-cp-menu")?.classList.add("hidden");
     $("insp-add-menu")?.classList.add("hidden");
     if (typeof hidePlanOverlays === "function") hidePlanOverlays();
   }
@@ -7886,6 +8038,25 @@ $("st-gen-save")?.addEventListener("click", async () => {
     if (!r.ok) {
       setGeneralFeedback("✕ " + (r.error || (currentLang === "en" ? "Save failed" : "保存失败")), "err");
       return;
+    }
+    // Also persist sandbox section if user edited sandbox fields and clicked the sticky General Save button.
+    if ($("st-sbx-mode")) {
+      try {
+        const sbxMode = $("st-sbx-mode").value || "workspace-write";
+        const sbxPayload = {
+          enabled: sbxMode !== "off",
+          mode: sbxMode,
+          backend: $("st-sbx-backend")?.value || "auto",
+          network: $("st-sbx-network")?.value || "allowlist",
+          allowed_domains: ($("st-sbx-domains")?.value || "").split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean),
+          extra_write_dirs: ($("st-sbx-extra-dirs")?.value || "").split(/\n+/).map((s) => s.trim()).filter(Boolean),
+        };
+        await fetch("/api/settings/sandbox", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(sbxPayload),
+        });
+      } catch (_) {}
     }
     settingsState = r;
     populateGeneralSettings(r.general);
@@ -10058,16 +10229,13 @@ function triggerProactivePrompt(promptText, slashCmd = "", fillOnly = false) {
   }
   const text = String(promptText || "").trim();
   if (!text) return;
+  input.value = text;
+  input.dispatchEvent(new Event("input"));
   if (fillOnly) {
-    input.value = text;
     input.focus();
-    autoResize();
     return;
   }
-  input.value = text;
-  autoResize();
-  const form = $("composer");
-  if (form) form.dispatchEvent(new Event("submit", { cancelable: true }));
+  submit({ fromStopButton: false });
 }
 
 function renderNextStepSuggestions(items) {
@@ -10088,7 +10256,7 @@ function renderNextStepSuggestions(items) {
   dismiss.addEventListener("click", () => bar.remove());
   bar.appendChild(dismiss);
   transcript.appendChild(bar);
-  scrollBottom();
+  if (atBottom()) scroll();
 }
 
 function renderInlineNudges(items) {
@@ -10117,7 +10285,7 @@ function renderInlineNudges(items) {
     bar.appendChild(row);
   });
   transcript.appendChild(bar);
-  scrollBottom();
+  if (atBottom()) scroll();
 }
 
 async function loadWorkspacePulse() {
@@ -10234,14 +10402,16 @@ function renderReflectProposal(proposal) {
   acts.appendChild(skipBtn);
   card.appendChild(acts);
   transcript.appendChild(card);
-  scrollBottom();
+  toggleEmpty();
+  if (atBottom()) scroll();
 }
 
 function renderWatcherAlert(alert) {
   if (!alert) return;
   const card = el("div", "proactive-card watcher-card");
   const head = el("div", "pc-head");
-  head.appendChild(el("span", "pc-title", `👁 观察器预研告警 · ${alert.watcher_name || "watcher"}`));
+  const wsTag = alert.workspace ? ` · ${alert.workspace.split(/[\\/]/).filter(Boolean).pop() || alert.workspace}` : "";
+  head.appendChild(el("span", "pc-title", `👁 观察器预研告警 · ${alert.watcher_name || "watcher"}${wsTag}`));
   card.appendChild(head);
   card.appendChild(el("div", "pc-line", alert.diagnosis || alert.summary || ""));
   if (alert.excerpt) {
@@ -10263,7 +10433,8 @@ function renderWatcherAlert(alert) {
   acts.appendChild(skipBtn);
   card.appendChild(acts);
   transcript.appendChild(card);
-  scrollBottom();
+  toggleEmpty();
+  if (atBottom()) scroll();
 }
 
 function renderAutonomyWatchers(watchers) {
@@ -10292,27 +10463,46 @@ function renderAutonomyWatchers(watchers) {
   });
 }
 
-$("st-auto-watch-add")?.addEventListener("click", async () => {
-  const name = window.prompt("观察器名称（例如：后端报错日志）：", "应用报错监控");
-  if (!name) return;
-  const kindRaw = window.prompt("监听类型：输入 log_pattern（日志正则）或 git_branch（分支切换）：", "log_pattern");
-  if (!kindRaw) return;
-  const kind = kindRaw.trim().toLowerCase() === "git_branch" ? "git_branch" : "log_pattern";
-  let path = "";
-  let pattern = "ERROR|Traceback|CRITICAL|FAILED";
-  if (kind === "log_pattern") {
-    path = (window.prompt("要监听的日志文件路径（相对当前工作区或绝对路径）：", "logs/app.log") || "").trim();
-    if (!path) return;
-    pattern = (window.prompt("匹配正则关键字：", pattern) || pattern).trim();
+function _syncWatcherFormKind() {
+  const kind = $("st-w-kind")?.value || "log_pattern";
+  const isLog = kind === "log_pattern";
+  $("st-w-path")?.classList.toggle("hidden", !isLog);
+  $("st-w-pattern")?.classList.toggle("hidden", !isLog);
+}
+$("st-w-kind")?.addEventListener("change", _syncWatcherFormKind);
+$("st-auto-watch-add")?.addEventListener("click", () => {
+  const form = $("st-auto-watch-form");
+  if (!form) return;
+  form.classList.toggle("hidden");
+  if (!form.classList.contains("hidden")) {
+    _syncWatcherFormKind();
+    $("st-w-name")?.focus();
+  }
+});
+$("st-w-cancel")?.addEventListener("click", () => {
+  $("st-auto-watch-form")?.classList.add("hidden");
+});
+$("st-w-save")?.addEventListener("click", async () => {
+  const name = ($("st-w-name")?.value || "").trim() || "应用报错监控";
+  const kind = ($("st-w-kind")?.value || "log_pattern").trim();
+  const path = ($("st-w-path")?.value || "").trim();
+  const pattern = ($("st-w-pattern")?.value || "").trim() || "ERROR|Traceback|CRITICAL|FAILED";
+  if (kind === "log_pattern" && !path) {
+    setAutonomyFeedback("✕ 请填写要监听的日志文件路径", "err");
+    $("st-w-path")?.focus();
+    return;
   }
   try {
     const r = await (await fetch("/api/autonomy/watchers", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: name.trim(), kind, path, pattern, enabled: true }),
+      body: JSON.stringify({ name, kind, path, pattern, enabled: true }),
     })).json();
     if (r.ok) {
       renderAutonomyWatchers(r.watchers || []);
+      if ($("st-w-name")) $("st-w-name").value = "";
+      if ($("st-w-path")) $("st-w-path").value = "";
+      $("st-auto-watch-form")?.classList.add("hidden");
       setAutonomyFeedback(`✓ 已添加观察器「${r.watcher.name}」`, "ok");
     } else {
       setAutonomyFeedback("✕ " + (r.error || "添加失败"), "err");
@@ -10321,3 +10511,417 @@ $("st-auto-watch-add")?.addEventListener("click", async () => {
     setAutonomyFeedback("✕ 添加观察器失败: " + err.message, "err");
   }
 });
+
+// ---------- Batch 3 & 4: Autonomy Inbox, Goals Board, Inline Checkpoints, Supervisor Override & Workspace Profile ----------
+const _minimizedApprovals = new Map();
+
+function _minimizeActiveApproval() {
+  if (!_approvalActive) return;
+  const ev = _approvalActive;
+  _minimizedApprovals.set(ev.id, ev);
+  $("modal")?.classList.add("hidden");
+  _approvalActive = null;
+  if (_approvalQueue.length > 0) _renderApprovalItem(_approvalQueue.shift());
+  showToast("审批已收起到顶栏「自治收件箱」，可随时继续处理", { level: "info" });
+  refreshAutonomyInbox({ silent: true });
+}
+
+function _enqueueBgApproval(ev) {
+  if (!ev || !ev.id) return;
+  _minimizedApprovals.set(ev.id, ev);
+  const wsTag = ev.workspace_name ? `[${ev.workspace_name}] ` : "";
+  showToast(`🔔 ${wsTag}后台会话请求审批：${ev.tool || "tool"}（请打开顶栏收件箱处理）`, { level: "warn" });
+  refreshAutonomyInbox({ silent: true });
+}
+
+function attachInlineCheckpoint(cp) {
+  if (!cp || !cp.id) return;
+  const host = current?.body;
+  if (!host || host.querySelector(`[data-cp-id="${CSS.escape(cp.id)}"]`)) return;
+  const btn = el("button", "msg-cp-btn", `↩ 回滚本轮前 (${cp.id})`);
+  btn.type = "button";
+  btn.dataset.cpId = cp.id;
+  btn.title = cp.label || "一键回滚到本轮 AI 修改之前的工作区状态";
+  btn.addEventListener("click", async () => {
+    const ok = await askConfirm({
+      title: "回滚到本轮修改前",
+      message: `确认将工作区回滚到检查点 ${cp.id}？本轮之后未提交的改动将被还原。`,
+      okText: "确认回滚",
+      danger: true,
+    });
+    if (!ok) return;
+    btn.disabled = true;
+    try {
+      const r = await (await fetch("/api/autonomy/checkpoints/rollback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: cp.id }),
+      })).json();
+      if (r.ok) {
+        showToast("✓ " + (r.message || "已回滚工作区"), { level: "ok" });
+        loadGitChanges();
+        if (typeof loadAutonomySettings === "function") loadAutonomySettings();
+      } else {
+        btn.disabled = false;
+        showToast("✕ " + (r.message || "回滚失败"), { level: "warn" });
+      }
+    } catch (err) {
+      btn.disabled = false;
+      showToast("✕ 回滚失败: " + err.message, { level: "warn" });
+    }
+  });
+  host.appendChild(btn);
+}
+
+function renderSupervisorDeniedCard(ev) {
+  if (!ev) return;
+  const card = el("div", "proactive-card reflect-card");
+  const head = el("div", "pc-head");
+  head.appendChild(el("span", "pc-title", `🤖 AI 审批官已拦截 · ${ev.tool || "tool"} (${ev.risk || "risk"})`));
+  card.appendChild(head);
+  card.appendChild(el("div", "pc-line", `拦截理由：${ev.reason || "存在风险"}`));
+  if (ev.preview) card.appendChild(el("pre", "pc-pre mono", String(ev.preview).slice(0, 500)));
+  const acts = el("div", "pc-acts");
+  const overrideBtn = el("button", "btn primary sm", "我确认安全，继续执行");
+  overrideBtn.type = "button";
+  overrideBtn.addEventListener("click", () => {
+    card.remove();
+    triggerProactivePrompt(`我已人工核对刚才被 AI 审批官拦截的 ${ev.tool || "工具"} 操作并确认安全，请继续执行该步骤。`, "", false);
+  });
+  const dismissBtn = el("button", "btn ghost sm", "知道了");
+  dismissBtn.type = "button";
+  dismissBtn.addEventListener("click", () => card.remove());
+  acts.appendChild(overrideBtn);
+  acts.appendChild(dismissBtn);
+  card.appendChild(acts);
+  transcript.appendChild(card);
+  toggleEmpty();
+  if (atBottom()) scroll();
+}
+
+// Changes panel quick checkpoints dropdown
+$("git-cp-btn")?.addEventListener("click", async (e) => {
+  e.stopPropagation();
+  const menu = $("git-cp-menu");
+  if (!menu) return;
+  const opening = menu.classList.contains("hidden");
+  if (!opening) { menu.classList.add("hidden"); return; }
+  menu.innerHTML = '<div class="muted" style="padding:6px 8px;font-size:12px;">加载检查点…</div>';
+  menu.classList.remove("hidden");
+  try {
+    const r = await (await fetch("/api/autonomy/checkpoints")).json();
+    const cps = (r && r.ok && Array.isArray(r.checkpoints)) ? r.checkpoints.slice(0, 6) : [];
+    menu.innerHTML = "";
+    if (!cps.length) {
+      menu.appendChild(el("div", "muted", "暂无自动检查点"));
+      return;
+    }
+    cps.forEach((cp) => {
+      const item = el("button", "pl-more-item");
+      item.type = "button";
+      item.appendChild(el("span", null, `${cp.id} · ${(cp.label || "").slice(0, 22)}`));
+      item.appendChild(el("span", "ia-state", "回滚"));
+      item.onclick = async () => {
+        menu.classList.add("hidden");
+        const ok = await askConfirm({
+          title: "回滚到检查点",
+          message: `确认将当前工作区回滚到 ${cp.id}？`,
+          okText: "确认回滚",
+          danger: true,
+        });
+        if (!ok) return;
+        const rr = await (await fetch("/api/autonomy/checkpoints/rollback", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: cp.id }),
+        })).json();
+        showToast(rr.ok ? ("✓ " + (rr.message || "已回滚")) : ("✕ " + (rr.message || "回滚失败")), { level: rr.ok ? "ok" : "warn" });
+        if (rr.ok) loadGitChanges();
+      };
+      menu.appendChild(item);
+    });
+  } catch (_) {
+    menu.innerHTML = '<div class="muted" style="padding:6px 8px;font-size:12px;">读取失败</div>';
+  }
+});
+document.addEventListener("click", (e) => {
+  if (!e.target.closest("#git-cp-btn") && !e.target.closest("#git-cp-menu")) {
+    $("git-cp-menu")?.classList.add("hidden");
+  }
+});
+
+// Tasks panel subtabs: Current Checklist vs Background Goals
+function switchTasksSubtab(which) {
+  const isGoals = which === "goals";
+  $("tasks-tab-todo")?.classList.toggle("active", !isGoals);
+  $("tasks-tab-goals")?.classList.toggle("active", isGoals);
+  $("tasks-todo-view")?.classList.toggle("hidden", isGoals);
+  $("tasks-goals-view")?.classList.toggle("hidden", !isGoals);
+  if (isGoals) loadGoalsBoard();
+}
+$("tasks-tab-todo")?.addEventListener("click", () => switchTasksSubtab("todo"));
+$("tasks-tab-goals")?.addEventListener("click", () => switchTasksSubtab("goals"));
+$("goals-new-toggle")?.addEventListener("click", () => {
+  $("goals-create-form")?.classList.toggle("hidden");
+  if (!$("goals-create-form")?.classList.contains("hidden")) $("goal-prompt")?.focus();
+});
+$("goal-cancel-btn")?.addEventListener("click", () => $("goals-create-form")?.classList.add("hidden"));
+$("goals-refresh")?.addEventListener("click", () => loadGoalsBoard());
+$("goal-start-btn")?.addEventListener("click", async () => {
+  const errEl = $("goal-form-err");
+  const prompt = ($("goal-prompt")?.value || "").trim();
+  const title = ($("goal-title")?.value || "").trim();
+  const budget_usd = Number($("goal-budget")?.value || 2.0);
+  const max_turns = Number($("goal-turns")?.value || 40);
+  if (!prompt) {
+    if (errEl) { errEl.textContent = "请填写后台目标指令"; errEl.classList.remove("hidden"); }
+    return;
+  }
+  errEl?.classList.add("hidden");
+  try {
+    const r = await (await fetch("/api/autonomy/goals", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title, prompt, budget_usd, max_turns }),
+    })).json();
+    if (!r.ok) {
+      if (errEl) { errEl.textContent = r.error || "启动失败（请先在设置中启用后台自主目标）"; errEl.classList.remove("hidden"); }
+      return;
+    }
+    if ($("goal-title")) $("goal-title").value = "";
+    if ($("goal-prompt")) $("goal-prompt").value = "";
+    $("goals-create-form")?.classList.add("hidden");
+    showToast(`🎯 已启动后台目标：${r.goal?.title || ""}`, { level: "ok" });
+    loadGoalsBoard();
+    refreshAutonomyInbox({ silent: true });
+  } catch (err) {
+    if (errEl) { errEl.textContent = "启动失败: " + err.message; errEl.classList.remove("hidden"); }
+  }
+});
+
+async function loadGoalsBoard() {
+  const box = $("goals-list");
+  if (!box) return;
+  try {
+    const r = await (await fetch("/api/autonomy/goals")).json();
+    const goals = (r && r.ok && Array.isArray(r.goals)) ? r.goals : [];
+    const activeCnt = goals.filter((g) => g.status === "running").length;
+    const cntEl = $("tasks-goals-cnt");
+    if (cntEl) {
+      cntEl.textContent = String(activeCnt);
+      cntEl.classList.toggle("hidden", activeCnt === 0);
+    }
+    box.innerHTML = "";
+    if (!goals.length) {
+      box.appendChild(el("div", "muted", r?.enabled ? "暂无后台目标任务（点击「+ 新建目标」或输入 /goal 启动）" : "后台目标尚未启用（可在 设置 → 自主与主动 开启）"));
+      return;
+    }
+    goals.forEach((g) => {
+      const card = el("div", "goal-card");
+      const head = el("div", "goal-card-head");
+      head.appendChild(el("span", null, g.title || g.id));
+      const stMap = { running: "运行中", completed: "已完成", cancelled: "已取消", interrupted: "已中断" };
+      const stCls = g.status === "running" ? "warn" : (g.status === "completed" ? "good" : "err");
+      head.appendChild(el("span", `pl-idx-badge ${stCls}`, stMap[g.status] || g.status));
+      card.appendChild(head);
+      const costStr = g.cost_usd != null ? `$${Number(g.cost_usd).toFixed(3)} / $${Number(g.budget_usd || 0).toFixed(2)}` : `预算 $${Number(g.budget_usd || 0).toFixed(2)}`;
+      const turnsStr = g.turns_used != null ? `${g.turns_used}/${g.max_turns || 40} 轮` : `最多 ${g.max_turns || 40} 轮`;
+      const meta = el("div", "goal-card-meta mono");
+      meta.appendChild(el("span", null, costStr));
+      meta.appendChild(el("span", null, turnsStr));
+      if (g.attention) meta.appendChild(el("span", "err", "⚠ 待审批"));
+      card.appendChild(meta);
+      const acts = el("div", "goal-card-acts");
+      if (g.session_id) {
+        const viewBtn = el("button", "ck-mini-btn", "查看会话");
+        viewBtn.type = "button";
+        viewBtn.onclick = () => send({ type: "resume", id: g.session_id });
+        acts.appendChild(viewBtn);
+      }
+      if (g.status === "running") {
+        const cancelBtn = el("button", "ck-mini-btn", "取消");
+        cancelBtn.type = "button";
+        cancelBtn.onclick = async () => {
+          await fetch(`/api/autonomy/goals/${encodeURIComponent(g.id)}/cancel`, { method: "POST" });
+          loadGoalsBoard();
+          refreshAutonomyInbox({ silent: true });
+        };
+        acts.appendChild(cancelBtn);
+      }
+      card.appendChild(acts);
+      box.appendChild(card);
+    });
+  } catch (_) {}
+}
+
+// Topbar Autonomy Inbox
+async function refreshAutonomyInbox({ silent = false } = {}) {
+  try {
+    const r = await (await fetch("/api/autonomy/inbox")).json();
+    if (!r || !r.ok) return;
+    const serverApprovals = Array.isArray(r.pending_approvals) ? r.pending_approvals : [];
+    const mergedApprovals = new Map();
+    serverApprovals.forEach((a) => { if (a && a.id) mergedApprovals.set(a.id, a); });
+    _minimizedApprovals.forEach((a, id) => { if (!mergedApprovals.has(id)) mergedApprovals.set(id, a); });
+    const approvals = [...mergedApprovals.values()];
+    const runningGoals = (r.goals || []).filter((g) => g.status === "running");
+    const alerts = Array.isArray(r.watcher_alerts) ? r.watcher_alerts : [];
+    const totalCount = approvals.length + runningGoals.length + alerts.length;
+    const badge = $("inbox-badge");
+    if (badge) {
+      badge.textContent = String(totalCount);
+      badge.classList.toggle("hidden", totalCount === 0);
+    }
+    if (silent && $("inbox-popover")?.classList.contains("hidden")) return;
+
+    const body = $("inbox-body");
+    if (!body) return;
+    body.innerHTML = "";
+
+    if (approvals.length) {
+      const sec = el("div", "inbox-sec");
+      sec.appendChild(el("div", "inbox-sec-title", `待处理审批 (${approvals.length})`));
+      approvals.forEach((ap) => {
+        const item = el("div", "inbox-item warn");
+        const h = el("div", "inbox-item-head");
+        h.appendChild(el("span", null, `${ap.tool || "tool"}${ap.workspace_name ? ` · ${ap.workspace_name}` : ""}`));
+        item.appendChild(h);
+        item.appendChild(el("div", "inbox-item-sub mono", String(ap.diff || "").slice(0, 120)));
+        const acts = el("div", "inbox-item-acts");
+        const openBtn = el("button", "btn primary sm", "立即审批");
+        openBtn.type = "button";
+        openBtn.onclick = () => {
+          $("inbox-popover")?.classList.add("hidden");
+          _minimizedApprovals.delete(ap.id);
+          showDiff(ap);
+        };
+        acts.appendChild(openBtn);
+        if (ap.session_id && ap.session_id !== activeSession) {
+          const jumpBtn = el("button", "btn ghost sm", "切到会话");
+          jumpBtn.type = "button";
+          jumpBtn.onclick = () => {
+            $("inbox-popover")?.classList.add("hidden");
+            send({ type: "resume", id: ap.session_id });
+          };
+          acts.appendChild(jumpBtn);
+        }
+        item.appendChild(acts);
+        sec.appendChild(item);
+      });
+      body.appendChild(sec);
+    }
+
+    if (runningGoals.length) {
+      const sec = el("div", "inbox-sec");
+      sec.appendChild(el("div", "inbox-sec-title", `运行中后台目标 (${runningGoals.length})`));
+      runningGoals.forEach((g) => {
+        const item = el("div", "inbox-item");
+        item.appendChild(el("div", "inbox-item-head", g.title || g.id));
+        item.appendChild(el("div", "inbox-item-sub mono", `已用 ${g.turns_used || 0}/${g.max_turns || 40} 轮 · $${Number(g.cost_usd || 0).toFixed(3)} / $${Number(g.budget_usd || 0).toFixed(2)}`));
+        const acts = el("div", "inbox-item-acts");
+        if (g.session_id) {
+          const vb = el("button", "btn ghost sm", "查看进度");
+          vb.type = "button";
+          vb.onclick = () => { $("inbox-popover")?.classList.add("hidden"); send({ type: "resume", id: g.session_id }); };
+          acts.appendChild(vb);
+        }
+        const cb = el("button", "btn ghost sm", "取消");
+        cb.type = "button";
+        cb.onclick = async () => {
+          await fetch(`/api/autonomy/goals/${encodeURIComponent(g.id)}/cancel`, { method: "POST" });
+          refreshAutonomyInbox();
+        };
+        acts.appendChild(cb);
+        item.appendChild(acts);
+        sec.appendChild(item);
+      });
+      body.appendChild(sec);
+    }
+
+    if (alerts.length) {
+      const sec = el("div", "inbox-sec");
+      sec.appendChild(el("div", "inbox-sec-title", `观察器告警 (${alerts.length})`));
+      alerts.slice(0, 6).forEach((al) => {
+        const item = el("div", "inbox-item err");
+        const wsNm = al.workspace ? al.workspace.split(/[\\/]/).filter(Boolean).pop() : "";
+        item.appendChild(el("div", "inbox-item-head", `${al.watcher_name || "watcher"}${wsNm ? ` · ${wsNm}` : ""}`));
+        item.appendChild(el("div", "inbox-item-sub", al.diagnosis || al.summary || ""));
+        const acts = el("div", "inbox-item-acts");
+        if (al.suggested_prompt) {
+          const goBtn = el("button", "btn primary sm", "排查处理");
+          goBtn.type = "button";
+          goBtn.onclick = () => {
+            $("inbox-popover")?.classList.add("hidden");
+            if (al.workspace && activeWorkspace && al.workspace.toLowerCase() !== activeWorkspace.toLowerCase()) {
+              send({ type: "set_workspace", path: al.workspace });
+            }
+            setTimeout(() => triggerProactivePrompt(al.suggested_prompt, "", false), 150);
+          };
+          acts.appendChild(goBtn);
+        }
+        item.appendChild(acts);
+        sec.appendChild(item);
+      });
+      body.appendChild(sec);
+    }
+
+    if (!body.children.length) {
+      body.appendChild(el("div", "muted", "暂无待处理审批、运行中目标或告警"));
+    }
+  } catch (_) {}
+}
+
+$("inbox-btn")?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  const pop = $("inbox-popover");
+  if (!pop) return;
+  const open = pop.classList.toggle("hidden") === false;
+  $("inbox-btn").setAttribute("aria-expanded", open ? "true" : "false");
+  if (open) refreshAutonomyInbox({ silent: false });
+});
+$("inbox-refresh")?.addEventListener("click", () => refreshAutonomyInbox({ silent: false }));
+document.addEventListener("click", (e) => {
+  const wrap = $("inbox-wrap");
+  if (wrap && !wrap.contains(e.target)) {
+    $("inbox-popover")?.classList.add("hidden");
+    $("inbox-btn")?.setAttribute("aria-expanded", "false");
+  }
+});
+
+// Per-workspace Safety & Runtime Profile in General Settings
+async function loadWorkspaceProfileSettings() {
+  try {
+    const r = await (await fetch("/api/workspace/profile")).json();
+    if (!r || !r.ok) return;
+    if ($("st-wsp-name")) $("st-wsp-name").textContent = r.workspace_name || "";
+    const p = r.profile || {};
+    if ($("st-wsp-python")) $("st-wsp-python").value = p.python_path || "";
+    if ($("st-wsp-verify")) $("st-wsp-verify").value = p.verify_command || "";
+    if ($("st-wsp-sbx")) $("st-wsp-sbx").value = p.sandbox_mode || "";
+    if ($("st-wsp-sv-cap")) $("st-wsp-sv-cap").value = p.supervisor_level_cap || "";
+    if ($("st-wsp-domains")) $("st-wsp-domains").value = Array.isArray(p.extra_allowed_domains) ? p.extra_allowed_domains.join(", ") : "";
+  } catch (_) {}
+}
+$("st-wsp-save")?.addEventListener("click", async () => {
+  const fb = $("st-wsp-feedback");
+  if (fb) fb.textContent = "保存中…";
+  try {
+    const r = await (await fetch("/api/workspace/profile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        python_path: ($("st-wsp-python")?.value || "").trim(),
+        verify_command: ($("st-wsp-verify")?.value || "").trim(),
+        sandbox_mode: $("st-wsp-sbx")?.value || "",
+        supervisor_level_cap: $("st-wsp-sv-cap")?.value || "",
+        extra_allowed_domains: ($("st-wsp-domains")?.value || "").trim(),
+      }),
+    })).json();
+    if (fb) fb.textContent = r.ok ? "✓ 已保存并立即应用于当前工作区" : ("✕ " + (r.error || "保存失败"));
+  } catch (err) {
+    if (fb) fb.textContent = "✕ 保存失败: " + err.message;
+  }
+});
+// Load workspace profile whenever Settings Center opens & pull inbox badge on boot
+$("settings-btn")?.addEventListener("click", () => { loadWorkspaceProfileSettings(); });
+setTimeout(() => refreshAutonomyInbox({ silent: true }), 1200);

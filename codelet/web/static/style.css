@@ -2110,6 +2110,7 @@ sup.plan-hl-tag.submitted {
   padding: 1px 6px; border-radius: 999px; background: var(--bg-soft); border: 1px solid var(--border);
 }
 .msg { content-visibility: auto; contain-intrinsic-size: auto 120px; }
+.plugin-note, .tool { content-visibility: auto; contain-intrinsic-size: auto 44px; }
 .load-older-bar { display: flex; justify-content: center; padding: 6px 0 12px; }
 .load-older-btn {
   padding: 5px 14px; border-radius: 999px; border: 1px solid var(--border);
@@ -2435,6 +2436,57 @@ details.st-sec-collapsible[open] > .st-sec-sum .st-sec-chev { transform: rotate(
   font-size: 14px; line-height: 1.72;
 }
 .md-reader-body table { width: max-content; min-width: 100%; border-collapse: collapse; }
+
+/* ---------- Autonomy Inbox, Goals Board & Inline Checkpoint ---------- */
+.inbox-btn { position: relative; }
+.inbox-badge {
+  position: absolute; top: -3px; right: -3px; min-width: 16px; height: 16px; padding: 0 4px;
+  border-radius: 999px; background: var(--err); color: #fff; font-size: 10px; font-weight: 700;
+  display: inline-flex; align-items: center; justify-content: center; line-height: 1;
+}
+.inbox-badge.hidden { display: none; }
+.inbox-popover { width: 360px; max-width: 92vw; max-height: 74vh; display: flex; flex-direction: column; }
+.inbox-body { overflow-y: auto; display: flex; flex-direction: column; gap: 10px; max-height: 62vh; padding-top: 4px; }
+.inbox-sec { display: flex; flex-direction: column; gap: 6px; }
+.inbox-sec-title { font-size: 11px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+.inbox-item {
+  background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px;
+  padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; font-size: 12px;
+}
+.inbox-item.warn { border-color: color-mix(in srgb, var(--warn) 45%, var(--border)); }
+.inbox-item.err { border-color: color-mix(in srgb, var(--err) 48%, var(--border)); }
+.inbox-item-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-weight: 600; }
+.inbox-item-sub { font-size: 11.5px; color: var(--muted); line-height: 1.4; }
+.inbox-item-acts { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 2px; }
+
+.tasks-subtabs {
+  display: inline-flex; align-items: center; gap: 3px; padding: 3px;
+  border-radius: 9px; background: var(--panel-2); border: 1px solid var(--border); align-self: flex-start;
+}
+.tasks-view { display: flex; flex-direction: column; gap: 10px; }
+.tasks-view.hidden { display: none; }
+.goals-list { display: flex; flex-direction: column; gap: 8px; }
+.goal-card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+  padding: 10px 11px; display: flex; flex-direction: column; gap: 6px; font-size: 12.2px;
+}
+.goal-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-weight: 600; }
+.goal-card-meta { font-size: 11.5px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 8px; }
+.goal-card-acts { display: flex; gap: 6px; flex-wrap: wrap; }
+
+.msg-cp-btn {
+  border: 1px solid var(--border); background: var(--panel-2); color: var(--muted);
+  border-radius: 999px; font-size: 11px; padding: 2px 8px; cursor: pointer;
+  display: inline-flex; align-items: center; gap: 4px; margin-top: 6px; align-self: flex-start;
+  transition: border-color .14s, color .14s;
+}
+.msg-cp-btn:hover { border-color: var(--accent); color: var(--accent); }
+.modal-persist-opt {
+  display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; color: var(--muted);
+  margin-top: 8px; cursor: pointer; user-select: none;
+}
+.modal-persist-opt.hidden { display: none; }
+.modal-persist-opt input { accent-color: var(--accent); margin: 0; }
 
 /* ---------- Queued messages tray & Settings segmented toggle ---------- */
 .st-seg {

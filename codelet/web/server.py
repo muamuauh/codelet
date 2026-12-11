@@ -516,12 +516,15 @@ class Connection:
         catalog: ModelCatalog | None = None,
         managed: "ManagedSessionManager | None" = None,
         all_connections: "set[Connection] | None" = None,
+        bg_registry: "dict[str, _BgSession] | None" = None,
+        on_persist_domains: "Callable[[list[str]], None] | None" = None,
     ) -> None:
         self.ws = ws
         # App-level managed sessions (plugin-owned, run without a viewer) and the one
         # this connection is currently looking at, if any.
         self.managed_mgr = managed
         self._all_connections = all_connections
+        self._on_persist_domains = on_persist_domains
         self.managed: "ManagedSession | None" = None
         self.settings = dict(settings)
         raw_plugins = settings.get("plugins") or {}
@@ -538,10 +541,12 @@ class Connection:
         self.outbound: "asyncio.Queue[dict[str, Any]]" = asyncio.Queue()
         self.sink = WebSocketSink(self.outbound)
         self.pending: dict[str, asyncio.Future[bool]] = {}
+        self.pending_meta: dict[str, dict[str, Any]] = {}
         self.pending_questions: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self.busy = False
         self._active_turn_task: asyncio.Task[Any] | None = None
-        self._bg_sessions: dict[str, _BgSession] = {}
+        # Share background running sessions across reconnects when bg_registry is supplied.
+        self._bg_sessions: dict[str, _BgSession] = bg_registry if bg_registry is not None else {}
         self._turn_base_msg_count: int = 0
         self._turn_user_text: str = ""
         self._btw_history: list[dict[str, str]] = []
@@ -693,11 +698,14 @@ class Connection:
             config=config,
             console=quiet,
             sink=bound_sink,
-            confirm_callback=self._confirm,
+            confirm_callback=lambda tn, df, _s=bound_sink: self._confirm(tn, df, _s),
             ask_user_callback=lambda qs, _s=bound_sink: self._ask_user(qs, _s),
             skill_index=loaded_skills,
             workspace=self.workspace,
         )
+        if self._on_persist_domains is not None:
+            self.agent._on_persist_sandbox_domains = self._on_persist_domains
+        self._apply_workspace_profile(self.agent, ws_state.get("profile"))
         self._wire_plugin_host(self.agent)
         for tname in ws_state.get("disabled_tools") or []:
             if isinstance(tname, str) and tname:
@@ -712,6 +720,37 @@ class Connection:
             self.store = None
         self._title_finalized = False
         self._apply_catalog_metadata(self._catalog_snapshot())
+
+    @staticmethod
+    def _apply_workspace_profile(agent: AgentLoop, raw_prof: Any) -> None:
+        """Apply per-workspace safety & runtime profile overrides (Python path,
+        verify command, sandbox mode, extra allowed domains, supervisor cap)."""
+        if not isinstance(raw_prof, dict):
+            return
+        py_path = str(raw_prof.get("python_path") or "").strip()
+        if py_path:
+            agent._workspace_python_path = py_path
+        vcmd = str(raw_prof.get("verify_command") or "").strip()
+        if vcmd and getattr(agent.config, "autonomy", None) is not None:
+            agent.config.autonomy.verify_command = vcmd
+        sbx_mode = str(raw_prof.get("sandbox_mode") or "").strip().lower()
+        if sbx_mode in ("workspace-write", "read-only", "off") and getattr(agent.config, "sandbox", None) is not None:
+            agent.config.sandbox.mode = sbx_mode
+            agent.config.sandbox.enabled = sbx_mode != "off"
+        extra_doms = raw_prof.get("extra_allowed_domains")
+        if isinstance(extra_doms, list) and getattr(agent.config, "sandbox", None) is not None:
+            for d in extra_doms:
+                ds = str(d or "").strip().lower()
+                if ds and ds not in agent.config.sandbox.allowed_domains:
+                    agent.config.sandbox.allowed_domains.append(ds)
+        sv_cap = str(raw_prof.get("supervisor_level_cap") or "").strip().lower()
+        order = {"off": 0, "conservative": 1, "balanced": 2, "aggressive": 3}
+        if sv_cap in order and getattr(agent.config, "autonomy", None) is not None:
+            cur_lvl = str(agent.config.autonomy.supervisor_level or "balanced").lower()
+            if sv_cap == "off":
+                agent.config.autonomy.supervisor_enabled = False
+            elif order.get(cur_lvl, 2) > order[sv_cap]:
+                agent.config.autonomy.supervisor_level = sv_cap
 
     # ---- plugin API v2: host hooks ----
 
@@ -801,18 +840,47 @@ class Connection:
                            "level": "info"})
         return snap
 
-    async def _confirm(self, tool_name: str, diff: str) -> bool:
-        """Async diff approval: ask the browser, await the click."""
+    async def _confirm(self, tool_name: str, diff: str, sink: WebSocketSink | None = None) -> Any:
+        """Async diff approval: ask the browser, await the click (tracks source session/workspace)."""
         req_id = uuid.uuid4().hex[:8]
-        fut: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self.pending[req_id] = fut
-        self.outbound.put_nowait({
-            "type": "permission_request", "id": req_id, "tool": tool_name, "diff": diff,
-        })
+        is_bg = sink is not None and sink is not self.sink
+        src_sid = self.store.id if self.store is not None else ""
+        src_ws = self.workspace
+        if is_bg:
+            for bg_sid, bg in list(self._bg_sessions.items()):
+                if bg.sink is sink:
+                    src_sid = bg_sid
+                    src_ws = bg.workspace
+                    break
+        ws_name = Path(src_ws).name if src_ws else ""
+        frame = {
+            "type": "permission_request",
+            "id": req_id,
+            "tool": tool_name,
+            "diff": diff,
+            "session_id": src_sid,
+            "workspace": src_ws,
+            "workspace_name": ws_name,
+            "background": is_bg,
+            "ts": time.time(),
+        }
+        self.pending_meta[req_id] = frame
+        # Push to current outbound (or active connections if original WS disconnected).
+        if not is_bg:
+            self.outbound.put_nowait(frame)
+        elif self._all_connections:
+            for c in list(self._all_connections):
+                with contextlib.suppress(Exception):
+                    c.outbound.put_nowait({**frame, "type": "bg_permission_request"})
+        else:
+            self.outbound.put_nowait(frame)
         try:
             return await fut
         finally:
             self.pending.pop(req_id, None)
+            self.pending_meta.pop(req_id, None)
 
     async def _ask_user(
         self,
@@ -918,19 +986,32 @@ class Connection:
                     if isinstance(frame.get("allow_domains"), list) else []
                 )
                 remember = bool(frame.get("remember"))
-                if allow_domains or remember:
+                persist_domain = bool(frame.get("persist_domain"))
+                if allow_domains or remember or persist_domain:
                     decision = {"allow": True}
                     if allow_domains:
                         decision["allow_domains"] = allow_domains
+                    if persist_domain:
+                        decision["persist_domain"] = True
                     if remember:
                         decision["remember"] = True
-            fut = self.pending.get(str(frame.get("id")))
+            req_key = str(frame.get("id"))
+            fut = self.pending.get(req_key)
             if fut is not None and not fut.done():
                 fut.set_result(decision)
-            elif self.managed_mgr is not None:
-                for ms in list(self.managed_mgr.sessions.values()):
-                    if ms.resolve(str(frame.get("id")), decision):
-                        break
+            else:
+                resolved = False
+                if self._all_connections:
+                    for peer in list(self._all_connections):
+                        pfut = peer.pending.get(req_key)
+                        if pfut is not None and not pfut.done():
+                            pfut.set_result(decision)
+                            resolved = True
+                            break
+                if not resolved and self.managed_mgr is not None:
+                    for ms in list(self.managed_mgr.sessions.values()):
+                        if ms.resolve(req_key, decision):
+                            break
         elif kind == "ping":
             self.send({"type": "pong", "ts": frame.get("ts")})
         elif kind == "answer_question":
@@ -1447,11 +1528,29 @@ class Connection:
                     if auto_cfg.inline_nudges_enabled:
                         from ..autonomy import collect_inline_nudges
                         ctx_win = max(1, int(getattr(run_agent.config, "context_window", 200_000) or 200_000))
-                        ctx_tok = int(getattr(run_agent.telemetry.last, "input_tokens", 0) or 0)
+                        turns_list = getattr(run_agent.telemetry, "turns", None) or []
+                        if turns_list:
+                            ctx_tok = int(getattr(turns_list[-1], "input_tokens", 0) or 0)
+                        else:
+                            ctx_tok = int(run_agent.context.estimate_tokens())
+                        dirty_cnt = 0
+                        if edited:
+                            with contextlib.suppress(Exception):
+                                r_git = await asyncio.to_thread(
+                                    subprocess.run,
+                                    ["git", "status", "--porcelain"],
+                                    cwd=str(run_agent.workspace),
+                                    capture_output=True,
+                                    text=True,
+                                    timeout=2,
+                                )
+                                if r_git.returncode == 0:
+                                    dirty_cnt = len([ln for ln in (r_git.stdout or "").splitlines() if ln.strip()])
                         nudges = collect_inline_nudges(
                             edited_files=edited,
                             ran_tests=ran_tests,
                             context_ratio=ctx_tok / ctx_win,
+                            dirty_files_count=dirty_cnt,
                         )
                         if nudges:
                             self.send({"type": "inline_nudges", "session_id": run_sid, "items": nudges})
@@ -2473,6 +2572,8 @@ class Connection:
             self.agent = bg.agent
             self.store = bg.store
             self.sink = bg.sink
+            self.sink.queue = self.outbound
+            self._wire_plugin_host(self.agent)
             self._sync_plugins_setting_for_workspace()
             self._active_turn_task = bg.task
             self.busy = bg.task is not None and not bg.task.done()
@@ -3408,11 +3509,56 @@ def create_app(
                 return conn.workspace
         return os.getcwd()
 
+    shared_bg_registry: dict[str, _BgSession] = {}
+
+    def _persist_sandbox_domains(domains: list[str]) -> None:
+        sbx = dict(settings.get("sandbox") or {})
+        cur = [str(d).strip().lower() for d in (sbx.get("allowed_domains") or []) if str(d).strip()]
+        changed = False
+        for d in domains:
+            ds = str(d or "").strip().lower()
+            if ds and ds not in cur:
+                cur.append(ds)
+                changed = True
+        if not changed:
+            return
+        sbx["allowed_domains"] = cur
+        settings["sandbox"] = sbx
+        with contextlib.suppress(Exception):
+            save_settings(settings)
+        for c in list(connections):
+            if getattr(c, "agent", None) is not None and getattr(c.agent.config, "sandbox", None) is not None:
+                for ds in cur:
+                    if ds not in c.agent.config.sandbox.allowed_domains:
+                        c.agent.config.sandbox.allowed_domains.append(ds)
+                c.send({"type": "sandbox_status", **c._sandbox_status_data()})
+
+    from ..plugins.builtin.cockpit import CockpitStore as _SharedCockpitStore
+    shared_cockpit_store = _SharedCockpitStore()
+
+    def _record_watcher_usage(model_name: str, usage: dict[str, Any]) -> None:
+        from ..telemetry import Telemetry
+        t_tmp = Telemetry()
+        t_tmp.record_aux(model_name, usage, "watcher_triage")
+        if t_tmp.aux:
+            a_rec = t_tmp.aux[-1]
+            shared_cockpit_store.record({
+                "model": model_name,
+                "input_tokens": a_rec.input_tokens,
+                "output_tokens": a_rec.output_tokens,
+                "cache_read_tokens": a_rec.cache_read_tokens,
+                "cache_write_tokens": a_rec.cache_write_tokens,
+                "cost_usd": a_rec.cost_usd,
+                "cost_basis": a_rec.cost_basis,
+                "source": "watcher_triage",
+            })
+
     watcher_mgr = WatcherManager(
         broadcast=_broadcast,
         get_config=lambda: _default_config(),
         get_workspace=_watcher_get_workspace,
         get_client=_watcher_get_client,
+        on_usage=_record_watcher_usage,
     )
 
     def _plugin_enabled_in(name: str, ws_path: Path) -> bool:
@@ -3939,6 +4085,76 @@ def create_app(
             status_code=200 if ok else 400,
         )
 
+    @app.get("/api/autonomy/inbox")
+    def api_autonomy_inbox() -> dict[str, Any]:
+        pending_approvals: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for c in list(connections):
+            for req_id, meta in list(getattr(c, "pending_meta", {}).items()):
+                if req_id not in seen_ids:
+                    seen_ids.add(req_id)
+                    pending_approvals.append(dict(meta))
+        if managed is not None:
+            for ms in list(managed.sessions.values()):
+                for req_id, (_fut, frame) in list(ms.pending.items()):
+                    if req_id not in seen_ids and frame.get("type") == "permission_request":
+                        seen_ids.add(req_id)
+                        pending_approvals.append({
+                            **frame,
+                            "session_id": ms.id,
+                            "workspace": str(ms.workspace),
+                            "workspace_name": Path(ms.workspace).name,
+                            "managed": True,
+                        })
+        from ..autonomy import CheckpointManager
+        ws = _active_workspace_for_api()
+        return {
+            "ok": True,
+            "pending_approvals": pending_approvals,
+            "goals": goal_mgr.list_goals()[:12],
+            "watcher_alerts": list(reversed(watcher_mgr.alerts[-20:])),
+            "checkpoints": CheckpointManager().list_checkpoints(ws)[:8],
+        }
+
+    @app.get("/api/workspace/profile")
+    def api_get_workspace_profile(workspace: str | None = None) -> dict[str, Any]:
+        ws = (workspace or "").strip() or _active_workspace_for_api()
+        st = _load_workspace_state(ws)
+        prof = st.get("profile") if isinstance(st.get("profile"), dict) else {}
+        return {"ok": True, "workspace": ws, "workspace_name": Path(ws).name, "profile": prof}
+
+    @app.post("/api/workspace/profile")
+    async def api_save_workspace_profile(request: Request) -> dict[str, Any]:
+        body = await request.json()
+        ws = str(body.get("workspace") or "").strip() or _active_workspace_for_api()
+        raw_doms = body.get("extra_allowed_domains")
+        if isinstance(raw_doms, str):
+            doms = [x.strip().lower() for x in re.split(r"[\s,;]+", raw_doms) if x.strip()]
+        elif isinstance(raw_doms, list):
+            doms = [str(x).strip().lower() for x in raw_doms if str(x).strip()]
+        else:
+            doms = []
+        sbx_mode = str(body.get("sandbox_mode") or "").strip().lower()
+        if sbx_mode not in ("", "workspace-write", "read-only", "off"):
+            sbx_mode = ""
+        sv_cap = str(body.get("supervisor_level_cap") or "").strip().lower()
+        if sv_cap not in ("", "off", "conservative", "balanced", "aggressive"):
+            sv_cap = ""
+        prof = {
+            "python_path": str(body.get("python_path") or "").strip(),
+            "verify_command": str(body.get("verify_command") or "").strip(),
+            "sandbox_mode": sbx_mode,
+            "extra_allowed_domains": doms,
+            "supervisor_level_cap": sv_cap,
+        }
+        _save_workspace_state(ws, {"profile": prof})
+        norm_ws = os.path.normcase(str(Path(ws).expanduser().resolve()))
+        for c in list(connections):
+            if os.path.normcase(str(Path(c.workspace).expanduser().resolve())) == norm_ws:
+                c._apply_workspace_profile(c.agent, prof)
+                c.send({"type": "sandbox_status", **c._sandbox_status_data()})
+        return {"ok": True, "workspace": ws, "profile": prof}
+
     @app.get("/api/autonomy/audit")
     def api_get_autonomy_audit() -> dict[str, Any]:
         for conn in list(connections):
@@ -3958,8 +4174,7 @@ def create_app(
         ms_list = managed.state() if managed is not None else []
         sched_list: list[dict[str, Any]] = []
         with contextlib.suppress(Exception):
-            from ..scheduler import list_schedules
-            sched_list = [s.to_dict() if hasattr(s, "to_dict") else dict(s) for s in list_schedules()]
+            sched_list = list(user_scheduler.list_jobs() or [])
         pulse = await asyncio.to_thread(
             build_workspace_pulse, ws, managed_sessions=ms_list, schedules=sched_list
         )
@@ -4824,11 +5039,15 @@ def create_app(
         agent can read them by path. Returns absolute paths for prompt injection."""
         dest = Path.cwd() / ".codelet" / "uploads" / uuid.uuid4().hex[:8]
         dest.mkdir(parents=True, exist_ok=True)
+        max_upload_bytes = 25 * 1024 * 1024
         saved = []
         for f in files:
             name = Path(f.filename or "file").name
+            data = await f.read(max_upload_bytes + 1)
+            if len(data) > max_upload_bytes:
+                return JSONResponse({"detail": f"File '{name}' exceeds 25 MB limit"}, status_code=413)
             p = dest / name
-            p.write_bytes(await f.read())
+            p.write_bytes(data)
             saved.append({"name": name, "path": str(p.resolve()),
                           "is_image": p.suffix.lower() in _IMAGE_EXTS})
         return {"files": saved}
@@ -4869,8 +5088,20 @@ def create_app(
                 continue                               # disposed by managed.shutdown()
             with contextlib.suppress(Exception):
                 conn.agent._applied_plugins.dispose_all(conn.agent.registry)
+        for bg in list(shared_bg_registry.values()):
+            if bg.task is not None and not bg.task.done():
+                bg.task.cancel()
+            with contextlib.suppress(Exception):
+                bg.agent._applied_plugins.dispose_all(bg.agent.registry)
+        shared_bg_registry.clear()
         with contextlib.suppress(Exception):
             managed.shutdown()
+        with contextlib.suppress(Exception):
+            from ..sandbox.windows_native import _cleanup_granted_acls
+            _cleanup_granted_acls()
+        with contextlib.suppress(Exception):
+            from ..sandbox.docker_backend import _cleanup_warm_containers
+            _cleanup_warm_containers()
 
         def _bye() -> None:
             import time
@@ -5141,12 +5372,26 @@ def create_app(
         for idx, item in enumerate(all_ui):
             role = str(item.get("role") or "")
             hay = str(item.get("text") or "")
-            if not hay and item.get("tools"):
-                hay = " ".join(
-                    f"{t.get('name', '')} {t.get('summary', '')} {t.get('output', '')}"
-                    for t in (item.get("tools") or [])
-                    if isinstance(t, dict)
-                )
+            if not hay:
+                parts: list[str] = []
+                for step in (item.get("steps") or []):
+                    if not isinstance(step, dict):
+                        continue
+                    if step.get("type") == "tool":
+                        parts.append(
+                            f"{step.get('name', '')} {step.get('summary', '')} "
+                            f"{json.dumps(step.get('input', ''), ensure_ascii=False) if isinstance(step.get('input'), (dict, list)) else ''} "
+                            f"{step.get('output', '')}"
+                        )
+                    elif step.get("text"):
+                        parts.append(str(step.get("text")))
+                if not parts and item.get("tools"):
+                    for t in (item.get("tools") or []):
+                        if isinstance(t, dict):
+                            parts.append(f"{t.get('name', '')} {t.get('summary', '')} {t.get('output', '')}")
+                        elif isinstance(t, str):
+                            parts.append(t)
+                hay = " ".join(parts)
             pos = hay.lower().find(qlow)
             if pos < 0:
                 continue
@@ -5281,6 +5526,14 @@ def create_app(
     def api_cockpit(session_id: str = "") -> dict[str, Any]:
         sid = (session_id or "").strip()
         if sid and sid != "__live__":
+            ms_live = managed.get(sid) if managed is not None else None
+            if ms_live is not None:
+                rt_ms = getattr(ms_live.agent, "_cockpit", None)
+                if rt_ms is not None:
+                    snap_live = rt_ms.snapshot()
+                    snap_live["session_id"] = sid
+                    snap_live["viewing_history"] = False
+                    return snap_live
             for conn in list(connections):
                 if conn.store is not None and conn.store.id == sid:
                     return conn._cockpit_snapshot()
@@ -5293,7 +5546,6 @@ def create_app(
                         snap_live["viewing_history"] = False
                         return snap_live
             from ..context import ConversationContext
-            from ..plugins.builtin.cockpit import CockpitStore
             from ..telemetry import Telemetry
             try:
                 snap = load_session(sid)
@@ -5333,14 +5585,14 @@ def create_app(
                 "context": ctx_info,
                 "cache": hist_tele.cache_stats(),
                 "perf": hist_tele.perf_summary(),
-                "usage": CockpitStore().summary(),
+                "usage": shared_cockpit_store.summary(),
             }
         for conn in list(connections):
             return conn._cockpit_snapshot()
-        from ..plugins.builtin.cockpit import CockpitStore, ZenMuxBalanceClient
+        from ..plugins.builtin.cockpit import ZenMuxBalanceClient
         return {
             "enabled": True,
-            "usage": CockpitStore().summary(),
+            "usage": shared_cockpit_store.summary(),
             "balance": ZenMuxBalanceClient().cached_view(),
         }
 
@@ -5413,7 +5665,15 @@ def create_app(
                 await websocket.close(code=1008)
                 return
         await websocket.accept()
-        conn = Connection(websocket, settings, catalog=model_catalog, managed=managed, all_connections=connections)
+        conn = Connection(
+            websocket,
+            settings,
+            catalog=model_catalog,
+            managed=managed,
+            all_connections=connections,
+            bg_registry=shared_bg_registry,
+            on_persist_domains=_persist_sandbox_domains,
+        )
         connections.add(conn)
         conn.send({"type": "profile", **conn._profile_data()})
         conn.send({"type": "workspace", **conn._workspace_data()})
@@ -5458,20 +5718,25 @@ def create_app(
         finally:
             connections.discard(conn)
             sender_task.cancel()
+            # Keep actively running foreground turns alive in shared_bg_registry across
+            # transient WS disconnects or page refreshes instead of killing them.
+            detached_fg = False
+            fg_task = conn._active_turn_task
+            if conn.busy and conn.managed is None and conn.store is not None and fg_task is not None and not fg_task.done():
+                detached_fg = conn._detach_foreground_if_busy()
             for t in tasks:
+                if detached_fg and t is fg_task:
+                    continue
+                if any(bg.task is t for bg in shared_bg_registry.values()):
+                    continue
                 t.cancel()
             conn._plugin_prompt_queue.clear()
             for t in list(conn._aux_tasks):
                 t.cancel()
-            for bg in list(conn._bg_sessions.values()):
-                if bg.task is not None and not bg.task.done():
-                    bg.task.cancel()
-                with contextlib.suppress(Exception):
-                    bg.agent._applied_plugins.dispose_all(bg.agent.registry)
-            conn._bg_sessions.clear()
+            conn._dispose_saved_fg()
             if conn._leave_managed():
                 pass                                   # a managed session outlives its viewers
-            else:
+            elif not detached_fg:
                 with contextlib.suppress(Exception):
                     conn.agent._applied_plugins.dispose_all(conn.agent.registry)
 
