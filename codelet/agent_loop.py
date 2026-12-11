@@ -303,7 +303,9 @@ class AgentLoop:
         self._cockpit: Any = None
         self._turn: TurnPolicy | None = None     # policy of the turn in progress
         self._prev_turn_read_only: bool = False  # whether the immediately preceding turn was read-only
-        self._turn_transient_note: str = ""      # per-turn transient directive (never persisted to history)
+        self._turn_transient_note: str = ""
+        self._turn_todo_reminder: str | None = None
+        self._turn_user_idx: int | None = None      # per-turn transient directive (never persisted to history)
         # Runtime tool/skill toggles (GUI hot-plug). Disabled tools are hidden
         # from the model and refused if called; disabled skills drop out of the
         # system-prompt index.
@@ -453,6 +455,8 @@ class AgentLoop:
             self.context.add_user_message(content)
         else:
             self.context.add_user_message(user_message)
+        self._turn_user_idx = len(self.context.messages) - 1
+        self._turn_todo_reminder = None
         final_text = ""
         llm_calls = 0
         max_turns_hit = False
@@ -709,6 +713,8 @@ class AgentLoop:
             self.context.record_last_assistant_cost(self.last_turn_cost_usd)
         self._prev_turn_read_only = bool(self._turn and self._turn.read_only)
         self._turn_transient_note = ""
+        self._turn_todo_reminder = None
+        self._turn_user_idx = None
         self._trace("turn_end", final_chars=len(final_text), llm_calls=llm_calls,
                     max_turns_hit=max_turns_hit, stop_reason=stop_reason,
                     auto_continues=auto_continues, turn_cost_usd=self.last_turn_cost_usd,
@@ -1740,9 +1746,40 @@ class AgentLoop:
                 return
             last["content"] = [*content, {"type": "text", "text": directive}]
 
+    @staticmethod
+    def _inject_ephemeral_at(
+        api_messages: list[dict[str, Any]],
+        idx: int,
+        directive: str,
+    ) -> list[dict[str, Any]]:
+        """Return a shallow-copied message list with `directive` appended to
+        `api_messages[idx]` without mutating `self.context.messages`."""
+        if not api_messages or idx < 0 or idx >= len(api_messages):
+            return api_messages
+        target = api_messages[idx]
+        if target.get("role") != "user":
+            return api_messages
+        content = target.get("content")
+        if isinstance(content, str):
+            new_content: Any = f"{content}\n\n{directive}"
+        elif isinstance(content, list):
+            new_content = [*content, {"type": "text", "text": directive}]
+        else:
+            return api_messages
+        out = list(api_messages)
+        out[idx] = {**target, "content": new_content}
+        return out
+
+    def _ephemeral_user_idx(self, api_messages: list[dict[str, Any]]) -> int:
+        idx = getattr(self, "_turn_user_idx", None)
+        if isinstance(idx, int) and 0 <= idx < len(api_messages) and api_messages[idx].get("role") == "user":
+            return idx
+        return len(api_messages) - 1
+
     def _with_todo_reminder(self, api_messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Persist a cache-friendly reminder of open tasks onto the trailing user
-        message (with cooldown) so consecutive turns keep an immutable prefix."""
+        """Attach an ephemeral `<todo_reminder>` at the current turn's anchor
+        user message: stays byte-identical across all tool steps in the same turn
+        (preserving prompt cache) while never mutating persisted history."""
         if (
             self.context.depth != 0
             or not self.todo_store.todos
@@ -1751,28 +1788,30 @@ class AgentLoop:
             or not api_messages
         ):
             return api_messages
+        cached = getattr(self, "_turn_todo_reminder", None)
+        if cached is not None:
+            if not cached:
+                return api_messages
+            return self._inject_ephemeral_at(api_messages, self._ephemeral_user_idx(api_messages), cached)
+
         open_items = [t for t in self.todo_store.todos if t.status != "completed"]
         if not open_items:
+            self._turn_todo_reminder = ""
             return api_messages
-        # Skip nagging if the model already called todo_write OR was reminded in the last 6 messages.
+        # Skip nagging if the model already called todo_write in the last 6 messages.
         for msg in api_messages[-6:]:
             c = msg.get("content")
             if msg.get("role") == "assistant" and isinstance(c, list):
                 for block in c:
                     if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") == "todo_write":
+                        self._turn_todo_reminder = ""
                         return api_messages
-            elif msg.get("role") == "user":
-                if isinstance(c, str) and "<todo_reminder>" in c:
-                    return api_messages
-                if isinstance(c, list) and any(
-                    isinstance(b, dict) and b.get("type") == "text" and "<todo_reminder>" in str(b.get("text") or "")
-                    for b in c
-                ):
-                    return api_messages
-        last = api_messages[-1]
-        if last.get("role") != "user":
+        idx = self._ephemeral_user_idx(api_messages)
+        target = api_messages[idx]
+        if target.get("role") != "user":
             return api_messages
-        if isinstance(last.get("content"), str) and last["content"].startswith(self.AUTO_CONTINUE_TAG):
+        if isinstance(target.get("content"), str) and target["content"].startswith(self.AUTO_CONTINUE_TAG):
+            self._turn_todo_reminder = ""
             return api_messages                          # the auto-continue prompt already lists open items
 
         done = len(self.todo_store.todos) - len(open_items)
@@ -1790,9 +1829,8 @@ class AgentLoop:
         )
         lines.append("</todo_reminder>")
         reminder = "\n".join(lines)
-
-        self._append_directive_once("<todo_reminder>", reminder)
-        return self.context.get_api_messages()
+        self._turn_todo_reminder = reminder
+        return self._inject_ephemeral_at(api_messages, idx, reminder)
 
     def _with_mode_notice(self, api_messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """When permission_mode changed mid-session without rebuilding the static
@@ -1812,18 +1850,13 @@ class AgentLoop:
         return self.context.get_api_messages()
 
     def _with_turn_note(self, api_messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Attach this turn's `<turn_note>` / `<turn_policy_reset>` once onto
-        the trailing user message and clear it so multi-step loops keep an
-        immutable cached prefix."""
+        """Attach this turn's ephemeral `<turn_note>` / `<turn_policy_reset>` at
+        the turn's anchor user message so multi-step loops keep an immutable
+        cached prefix without polluting persisted history."""
         note = self._turn_transient_note
         if not note or not api_messages:
             return api_messages
-        last = api_messages[-1]
-        if last.get("role") != "user":
-            return api_messages
-        self._append_directive_once(note[:32], note)
-        self._turn_transient_note = ""
-        return self.context.get_api_messages()
+        return self._inject_ephemeral_at(api_messages, self._ephemeral_user_idx(api_messages), note)
 
     def _chat_blocking(
         self,
@@ -1836,8 +1869,8 @@ class AgentLoop:
             key=lambda s: str(s.get("name") or ""),
         )
         api_msgs = self._with_turn_note(
-            self._with_mode_notice(
-                self._with_todo_reminder(self.context.get_api_messages())
+            self._with_todo_reminder(
+                self._with_mode_notice(self.context.get_api_messages())
             )
         )
         kwargs: dict[str, Any] = {
@@ -1909,7 +1942,7 @@ class AgentLoop:
         cjk = sum(1 for ch in sample if "\u4e00" <= ch <= "\u9fff" or "\u3000" <= ch <= "\u303f")
         cjk_ratio = cjk / max(1, len(sample))
         cap = int(raw_cap / (1.0 + 1.5 * cjk_ratio))
-        cap = max(2000, min(raw_cap, cap))
+        cap = max(min(raw_cap, 2000), min(raw_cap, cap))
         if len(output) <= cap:
             return output
         if tool_name == "read_file":

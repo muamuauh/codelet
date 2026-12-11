@@ -90,7 +90,9 @@ def _make_agent(client: ScriptedClient, *tools: Tool) -> AgentLoop:
     reg = ToolRegistry()
     for t in tools:
         reg.register(t)
-    return AgentLoop(config=cfg, registry=reg, client=client)
+    agent = AgentLoop(config=cfg, registry=reg, client=client)
+    agent.decision_client = None  # isolate timing tests from user's live System-1 config
+    return agent
 
 
 def _final_user_blocks(agent: AgentLoop) -> list[dict[str, Any]]:
