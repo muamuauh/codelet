@@ -266,10 +266,18 @@ class SubAgentSession:
                     ),
                 }]
                 synth_model = str(getattr(self._parent_config, "aux_model", "") or "").strip() or child_config.model
+                # Keep the child's exact sorted tool schemas when reusing the same model
+                # so the synthesis call hits ~98% of the warm subagent prefix cache.
+                same_model = synth_model == child_config.model
+                synth_tools = (
+                    sorted(child.registry.api_schemas(), key=lambda s: str(s.get("name") or ""))
+                    if same_model
+                    else []
+                )
                 synth_kwargs: dict[str, Any] = {
                     "messages": synth_msgs,
                     "system": child.context.system_prompt,
-                    "tools": [],
+                    "tools": synth_tools,
                     "model": synth_model,
                     "max_tokens": min(child_config.max_tokens, 2048),
                 }
@@ -278,6 +286,10 @@ class SubAgentSession:
                     has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
                     if "reasoning_effort" in sig.parameters or has_varkw:
                         synth_kwargs["reasoning_effort"] = "off"
+                    if same_model and ("prompt_cache_key" in sig.parameters or has_varkw):
+                        ck = getattr(child, "_prompt_cache_key", None)
+                        if ck:
+                            synth_kwargs["prompt_cache_key"] = ck
                 except (TypeError, ValueError):
                     pass
                 resp = await asyncio.to_thread(self._client.chat, **synth_kwargs)

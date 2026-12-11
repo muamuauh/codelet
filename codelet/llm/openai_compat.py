@@ -123,9 +123,10 @@ class OpenAICompatClient(LLMClient):
             oa_messages.append({"role": "system", "content": system})
         oa_messages.extend(self._to_openai_messages(messages))
 
+        ml = (model or "").lower()
         use_cc = (
             not self._cache_control_unsupported
-            and "claude" in (model or "").lower()
+            and ("claude" in ml or "gemini" in ml)
             and bool(oa_messages)
         )
         raw_oa_messages = oa_messages
@@ -137,8 +138,15 @@ class OpenAICompatClient(LLMClient):
             "messages": oa_messages,
             "max_tokens": max_tokens,
         }
+        raw_oa_tools: list[dict[str, Any]] | None = None
         if tools:
-            kwargs["tools"] = self._to_openai_tools(tools)
+            raw_oa_tools = self._to_openai_tools(tools)
+            if use_cc:
+                cc_tools = [dict(t) for t in raw_oa_tools]
+                cc_tools[-1] = {**cc_tools[-1], "cache_control": {"type": "ephemeral"}}
+                kwargs["tools"] = cc_tools
+            else:
+                kwargs["tools"] = raw_oa_tools
 
         eff = (reasoning_effort or "").strip().lower()
         mapped_eff: str | None = None
@@ -169,6 +177,8 @@ class OpenAICompatClient(LLMClient):
                 cleaned.pop("prompt_cache_key", None)
             if drop_cache_control and use_cc:
                 cleaned["messages"] = raw_oa_messages
+                if raw_oa_tools is not None:
+                    cleaned["tools"] = raw_oa_tools
             if drop_effort:
                 cleaned.pop("reasoning_effort", None)
             return cleaned
@@ -198,7 +208,18 @@ class OpenAICompatClient(LLMClient):
                 if emitted_any or not self._is_bad_request(first_exc):
                     raise
                 cur_kw = dict(kwargs)
-                # 1) Independently strip prompt_cache_key first (never poison Claude cache_control).
+                # 1) Retry without `reasoning_effort` first while KEEPING cache hints intact.
+                if "reasoning_effort" in cur_kw:
+                    rejected_eff = str(cur_kw["reasoning_effort"])
+                    no_eff_kw = _strip_optional(cur_kw, drop_cache_key=False, drop_cache_control=False, drop_effort=True)
+                    try:
+                        res = self._chat_streaming(no_eff_kw, _tracked_text, on_reasoning=r_cb, include_usage=use_stream_opts)
+                        self._unsupported_efforts.add((model, rejected_eff))
+                        return res
+                    except Exception as exc_eff:
+                        if emitted_any or not self._is_bad_request(exc_eff):
+                            raise
+                # 2) Independently strip prompt_cache_key (never poison Claude/Gemini cache_control).
                 if "prompt_cache_key" in cur_kw:
                     cur_kw = _strip_optional(cur_kw, drop_cache_key=True, drop_cache_control=False, drop_effort=False)
                     try:
@@ -208,7 +229,7 @@ class OpenAICompatClient(LLMClient):
                     except Exception as exc2:
                         if emitted_any or not self._is_bad_request(exc2):
                             raise
-                # 2) Independently strip cache_control if still rejected.
+                # 3) Independently strip cache_control if still rejected.
                 if use_cc:
                     cur_kw = _strip_optional(cur_kw, drop_cache_key=True, drop_cache_control=True, drop_effort=False)
                     try:
@@ -218,7 +239,7 @@ class OpenAICompatClient(LLMClient):
                     except Exception as exc3:
                         if emitted_any or not self._is_bad_request(exc3):
                             raise
-                # 3) Retry streaming without `reasoning_effort` if rejected.
+                # 4) Strip both cache hints and reasoning_effort together.
                 if "reasoning_effort" in cur_kw:
                     rejected_eff = str(cur_kw["reasoning_effort"])
                     cur_kw = _strip_optional(cur_kw, drop_cache_key=True, drop_cache_control=True, drop_effort=True)
@@ -249,7 +270,16 @@ class OpenAICompatClient(LLMClient):
                 raise
             cur_kw = dict(kwargs)
             response = None
-            if "prompt_cache_key" in cur_kw:
+            if "reasoning_effort" in cur_kw:
+                rejected_eff = str(cur_kw["reasoning_effort"])
+                no_eff_kw = _strip_optional(cur_kw, drop_cache_key=False, drop_cache_control=False, drop_effort=True)
+                try:
+                    response = self._client.chat.completions.create(**no_eff_kw)
+                    self._unsupported_efforts.add((model, rejected_eff))
+                except Exception as exc_eff:
+                    if not self._is_bad_request(exc_eff):
+                        raise
+            if response is None and "prompt_cache_key" in cur_kw:
                 cur_kw = _strip_optional(cur_kw, drop_cache_key=True, drop_cache_control=False, drop_effort=False)
                 try:
                     response = self._client.chat.completions.create(**cur_kw)
@@ -524,17 +554,21 @@ class OpenAICompatClient(LLMClient):
 
         if out[0].get("role") == "system":
             _mark(0)
-        # Walk backwards to find the nearest non-empty user/assistant message
-        # (never skip onto a content=None tool_calls assistant or mutate role="tool" to list).
+        # Walk backwards to place up to 2 rolling breakpoints across user/assistant/tool
+        # messages so multi-step tool loops cache accumulated tool outputs (falls back
+        # cleanly via 400 handler if a relay rejects cache_control on tool messages).
+        marked = 0
         for idx in range(len(out) - 1, 0, -1):
             role = out[idx].get("role")
             content = out[idx].get("content")
-            if role in ("user", "assistant") and (
+            if role in ("user", "assistant", "tool") and (
                 (isinstance(content, str) and content)
                 or (isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "text" for b in content))
             ):
                 _mark(idx)
-                break
+                marked += 1
+                if marked >= 2:
+                    break
         return out
 
     @classmethod
@@ -551,10 +585,10 @@ class OpenAICompatClient(LLMClient):
             if isinstance(c, str):
                 last_real_user_idx = i
             elif isinstance(c, list):
-                is_only_tool_results = bool(c) and all(
+                has_tool_result = any(
                     isinstance(b, dict) and b.get("type") == "tool_result" for b in c
                 )
-                if not is_only_tool_results:
+                if not has_tool_result:
                     last_real_user_idx = i
 
         has_current_turn_reasoning = any(

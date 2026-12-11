@@ -322,6 +322,6 @@ async def test_subagent_respects_config_limits_and_synthesizes_on_max_turns():
     res = await sess.run(SubAgentSpec(description="probe", prompt="gather markers"))
     assert "Synthesized partial findings" in res.summary
     assert "max_turns=2" in res.summary
-    # Final synthesis call must be tool-less
-    assert client.history[-1]["tools"] == []
+    # Final synthesis call reuses child tool schemas on same-model pass to hit warm KV cache
+    assert [t["name"] for t in client.history[-1]["tools"]] == sorted(t["name"] for t in client.history[-2]["tools"])
 

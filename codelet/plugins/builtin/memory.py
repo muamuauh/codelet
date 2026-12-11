@@ -150,7 +150,7 @@ class MemoryStore:
                     if m is not None:
                         found.append(m)
         # Newest first: when the index is capped, recent facts are the ones kept.
-        return sorted(found, key=lambda m: m.updated, reverse=True)
+        return sorted(found, key=lambda m: (m.updated, m.key), reverse=True)
 
     def find(self, key: str, scope: str | None = None) -> Memory | None:
         for m in self.all():

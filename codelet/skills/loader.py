@@ -70,7 +70,10 @@ class SkillIndex:
         """One line per skill -- this is what the system prompt sees.
         `exclude` hides skills the user toggled off in the GUI."""
         exclude = exclude or set()
-        visible = [s for s in self.skills.values() if s.name not in exclude]
+        visible = sorted(
+            (s for s in self.skills.values() if s.name not in exclude),
+            key=lambda s: s.name,
+        )
         if not visible:
             return ""
         lines: list[str] = []

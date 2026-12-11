@@ -69,13 +69,57 @@ SPILL_DIR = Path(tempfile.gettempdir()) / "codelet-tool-outputs"
 _CJK_RE = re.compile(r"[　-鿿가-힯＀-￯]")
 
 
+_LAST_SPILL_CLEANUP: float = 0.0
+
+
+def cleanup_old_spills(*, max_age_hours: float = 24.0, max_files: int = 200) -> int:
+    """Remove expired or excess temp files from SPILL_DIR."""
+    if not SPILL_DIR.is_dir():
+        return 0
+    cutoff = time.time() - max(1.0, max_age_hours) * 3600.0
+    removed = 0
+    try:
+        files: list[tuple[float, Path]] = []
+        for p in SPILL_DIR.iterdir():
+            if not p.is_file():
+                continue
+            try:
+                mt = p.stat().st_mtime
+            except OSError:
+                continue
+            if mt < cutoff:
+                try:
+                    p.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+            else:
+                files.append((mt, p))
+        if len(files) > max_files:
+            files.sort(key=lambda x: x[0])
+            for _, old_p in files[: len(files) - max_files]:
+                try:
+                    old_p.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return removed
+
+
 def spill(tool_use_id: str, text: str) -> Path | None:
     """Save a tool output the context is dropping, so the agent can read it back
     with read_file instead of re-running the tool. None if it could not be saved."""
+    global _LAST_SPILL_CLEANUP
     path = SPILL_DIR / (re.sub(r"[^A-Za-z0-9_-]", "_", tool_use_id) + ".txt")
     try:
         SPILL_DIR.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
+        now_ts = time.time()
+        if now_ts - _LAST_SPILL_CLEANUP > 1800.0:
+            _LAST_SPILL_CLEANUP = now_ts
+            cleanup_old_spills()
     except OSError:
         return None
     return path
@@ -348,6 +392,23 @@ class ConversationContext:
         """
         import json as _json
 
+        last_len = len(str(self.messages[-1].get("content", ""))) if self.messages else 0
+        bkey = (
+            len(self.messages),
+            last_len,
+            self._anchor,
+            self.cleared_results,
+            self.compactions,
+            len(self._system_prompt),
+            len(tool_schemas or ()),
+            self.config.context_window,
+        )
+        cached = getattr(self, "_breakdown_cache", None)
+        if cached is not None and cached[0] == bkey:
+            out_copy = dict(cached[1])
+            out_copy["segments"] = dict(cached[1].get("segments") or {})
+            return out_copy
+
         raw_sys = approx_tokens(self._system_prompt) if self._system_prompt else 0
         raw_tools = approx_tokens(_json.dumps(tool_schemas)) if tool_schemas else 0
         raw_asst = 0
@@ -414,7 +475,7 @@ class ConversationContext:
         limit = max(1, int(self.config.context_window or 200_000))
         free = max(0, limit - used)
         pct = round(min(100.0, (used / limit) * 100.0), 1)
-        return {
+        res = {
             "used": used,
             "limit": limit,
             "free": free,
@@ -431,6 +492,10 @@ class ConversationContext:
                 "free": free,
             },
         }
+        self._breakdown_cache = (bkey, res)
+        out_copy = dict(res)
+        out_copy["segments"] = dict(res["segments"])
+        return out_copy
 
     async def force_compact(
         self,
@@ -549,9 +614,12 @@ class ConversationContext:
             # cap 1M-window hot deferral at 180K to avoid crossing the 200K 2x surcharge tier.
             if not self._has_explicit_cache and max_cap > 0:
                 hot_clear_at = min(hot_clear_at, max_cap)
+                effective_clear_at = max(clear_at, hot_clear_at)
             elif self._has_explicit_cache and self.config.context_window > 250_000:
-                hot_clear_at = min(hot_clear_at, 180_000)
-            effective_clear_at = max(clear_at, hot_clear_at)
+                # Never let hot-cache deferral push a 1M-window model past the 200K 2x tier.
+                effective_clear_at = min(max(clear_at, hot_clear_at), 180_000)
+            else:
+                effective_clear_at = max(clear_at, hot_clear_at)
         else:
             effective_clear_at = clear_at
 
@@ -560,13 +628,17 @@ class ConversationContext:
         # before the newest `keep` tokens of tool output (so a clear never wipes what
         # the model is actively working with).
         #
-        # When to clear: only once those clearable outputs add up to a worthwhile
-        # batch (`clear_at // 4`), avoiding frequent small prefix-breaking clears.
+        # When to clear: require a larger worthwhile batch during hot cache (`// 3`)
+        # than when cache is cold (`// 4`) so we never pay a huge cache_write penalty
+        # just to trim a tiny slice of context.
         if not count_hit and self.estimate_tokens() > effective_clear_at:
             keep = self.config.compact_clear_keep_tokens
             keep = (clear_at * 3) // 10 if keep is None else max(0, int(keep))
             stop = self._recent_budget_start(self._tail_start(use_token_budget=False), keep)
-            if self._clearable_tokens(stop) >= max(1, clear_at // 8):
+            # Require a larger batch during active explicit hot cache (`// 4`) so we
+            # don't pay a big cache_write penalty for a tiny trim; otherwise `// 8`.
+            min_batch = max(1, clear_at // (4 if (cache_hot and self._has_explicit_cache) else 8))
+            if self._clearable_tokens(stop) >= min_batch:
                 n = self._clear_old_tool_results(stop)
                 self.cleared_results += n
                 did = n > 0

@@ -19,6 +19,8 @@ class AnthropicClient(LLMClient):
         if base_url:
             kwargs["base_url"] = base_url
         self._client = anthropic.Anthropic(**kwargs)
+        self._thinking_unsupported: set[str] = set()
+        self._cache_control_unsupported: bool = False
 
     def chat(
         self,
@@ -44,13 +46,13 @@ class AnthropicClient(LLMClient):
 
         eff = (reasoning_effort or "").strip().lower()
         budget_map = {"low": 2048, "medium": 6144, "high": 12288, "xhigh": 24576}
-        if eff in budget_map:
+        if eff in budget_map and model not in self._thinking_unsupported:
             budget = budget_map[eff]
             kwargs["thinking"] = {"type": "enabled", "budget_tokens": budget}
             if kwargs["max_tokens"] <= budget:
                 kwargs["max_tokens"] = budget + 2048
 
-        cached_kwargs = self._with_cache_control(kwargs)
+        cached_kwargs = kwargs if self._cache_control_unsupported else self._with_cache_control(kwargs)
 
         started = time.perf_counter()
         if on_text is None:
@@ -140,11 +142,16 @@ class AnthropicClient(LLMClient):
                 if isinstance(content, str) and content:
                     m["content"] = [{"type": "text", "text": content, "cache_control": ephemeral}]
                     msgs_copy[idx] = m
-                elif isinstance(content, list) and content and isinstance(content[-1], dict):
+                elif isinstance(content, list) and content:
                     blocks = list(content)
-                    blocks[-1] = {**blocks[-1], "cache_control": ephemeral}
-                    m["content"] = blocks
-                    msgs_copy[idx] = m
+                    # Anthropic forbids cache_control on thinking/redacted_thinking blocks.
+                    for bi in range(len(blocks) - 1, -1, -1):
+                        blk = blocks[bi]
+                        if isinstance(blk, dict) and blk.get("type") not in ("thinking", "redacted_thinking"):
+                            blocks[bi] = {**blk, "cache_control": ephemeral}
+                            m["content"] = blocks
+                            msgs_copy[idx] = m
+                            break
 
             # Use up to 4 Anthropic breakpoints: system + tools[-1] + stable history boundary + tail.
             if len(msgs_copy) >= 2:
@@ -176,21 +183,37 @@ class AnthropicClient(LLMClient):
         except Exception as exc:
             if not self._is_bad_request(exc):
                 raise
+            # 1) If thinking failed, drop thinking first while KEEPING cache_control intact.
+            if "thinking" in cached_kwargs:
+                fb_cached = {k: v for k, v in cached_kwargs.items() if k != "thinking"}
+                fb_cached["max_tokens"] = max_tokens
+                try:
+                    res = self._client.messages.create(**fb_cached)
+                    self._thinking_unsupported.add(str(cached_kwargs.get("model") or ""))
+                    return res
+                except Exception as exc_t:
+                    if not self._is_bad_request(exc_t):
+                        raise
+            # 2) Drop cache_control (keep thinking if present).
             if cached_kwargs is not plain_kwargs:
                 try:
-                    return self._client.messages.create(**plain_kwargs)
+                    res = self._client.messages.create(**plain_kwargs)
+                    self._cache_control_unsupported = True
+                    return res
                 except Exception as exc2:
                     if not self._is_bad_request(exc2) or "thinking" not in plain_kwargs:
                         raise
             elif "thinking" not in plain_kwargs:
                 raise
+            # 3) Drop both thinking and cache_control.
             fb = {k: v for k, v in plain_kwargs.items() if k != "thinking"}
             fb["max_tokens"] = max_tokens
-            return self._client.messages.create(**fb)
+            res = self._client.messages.create(**fb)
+            self._thinking_unsupported.add(str(plain_kwargs.get("model") or ""))
+            return res
 
-    @classmethod
     def _stream_with_fallback(
-        cls,
+        self,
         run_stream: "Callable[[dict[str, Any]], LLMResponse]",
         cached_kwargs: dict[str, Any],
         plain_kwargs: dict[str, Any],
@@ -201,19 +224,33 @@ class AnthropicClient(LLMClient):
         try:
             return run_stream(cached_kwargs)
         except Exception as exc:
-            if (was_emitted and was_emitted()) or not cls._is_bad_request(exc):
+            if (was_emitted and was_emitted()) or not self._is_bad_request(exc):
                 raise
+            if "thinking" in cached_kwargs:
+                fb_cached = {k: v for k, v in cached_kwargs.items() if k != "thinking"}
+                fb_cached["max_tokens"] = max_tokens
+                try:
+                    res = run_stream(fb_cached)
+                    self._thinking_unsupported.add(str(cached_kwargs.get("model") or ""))
+                    return res
+                except Exception as exc_t:
+                    if (was_emitted and was_emitted()) or not self._is_bad_request(exc_t):
+                        raise
             if cached_kwargs is not plain_kwargs:
                 try:
-                    return run_stream(plain_kwargs)
+                    res = run_stream(plain_kwargs)
+                    self._cache_control_unsupported = True
+                    return res
                 except Exception as exc2:
-                    if (was_emitted and was_emitted()) or not cls._is_bad_request(exc2) or "thinking" not in plain_kwargs:
+                    if (was_emitted and was_emitted()) or not self._is_bad_request(exc2) or "thinking" not in plain_kwargs:
                         raise
             elif "thinking" not in plain_kwargs:
                 raise
             fb = {k: v for k, v in plain_kwargs.items() if k != "thinking"}
             fb["max_tokens"] = max_tokens
-            return run_stream(fb)
+            res = run_stream(fb)
+            self._thinking_unsupported.add(str(plain_kwargs.get("model") or ""))
+            return res
 
     @staticmethod
     def _assemble(response: Any) -> LLMResponse:
