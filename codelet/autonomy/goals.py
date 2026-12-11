@@ -24,6 +24,7 @@ class GoalRunManager:
     """Persistent registry + launcher for background autonomous goal runs."""
 
     MAX_HISTORY = 40
+    MAX_CONCURRENT_RUNNING = 3
 
     def __init__(self, managed: Any) -> None:
         self.managed = managed
@@ -39,11 +40,19 @@ class GoalRunManager:
             return []
 
     def _write_all(self, rows: list[dict[str, Any]]) -> None:
+        import os as _os
+        import tempfile as _tempfile
         path = _goals_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(rows[-self.MAX_HISTORY :], ensure_ascii=False, indent=2), encoding="utf-8")
-        _replace_with_retry(str(tmp), path)
+        fd, tmp_name = _tempfile.mkstemp(prefix=".goals.", suffix=".tmp", dir=str(path.parent))
+        try:
+            with _os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(rows[-self.MAX_HISTORY :], ensure_ascii=False, indent=2))
+            _replace_with_retry(tmp_name, path)
+        except Exception:
+            with contextlib.suppress(OSError):
+                _os.unlink(tmp_name)
+            raise
 
     def list_goals(self) -> list[dict[str, Any]]:
         rows = self._read_all()
@@ -57,15 +66,26 @@ class GoalRunManager:
                 item["busy"] = bool(ms.busy)
                 item["attention"] = bool(ms.attention)
                 item["unread"] = bool(ms.unread)
+                tele = getattr(ms.agent, "telemetry", None)
+                if tele is not None:
+                    item["cost_usd"] = round(float(getattr(tele, "total_cost_usd", 0.0) or 0.0), 4)
+                    item["turns_used"] = len(getattr(tele, "turns", None) or [])
                 if item.get("status") == "running" and not ms.busy and ms._queue.empty():
-                    item["status"] = "completed"
+                    final_status = "cancelled" if getattr(ms, "cancelled_last_turn", False) else "completed"
+                    item["status"] = final_status
                     item["finished_at"] = item.get("finished_at") or time.time()
-                    r["status"] = "completed"
+                    r["status"] = final_status
                     r["finished_at"] = item["finished_at"]
                     dirty = True
             else:
                 item["busy"] = False
                 item["attention"] = False
+                if item.get("status") == "running":
+                    item["status"] = "interrupted"
+                    item["finished_at"] = item.get("finished_at") or time.time()
+                    r["status"] = "interrupted"
+                    r["finished_at"] = item["finished_at"]
+                    dirty = True
             out.append(item)
         if dirty:
             with contextlib.suppress(Exception):
@@ -87,6 +107,9 @@ class GoalRunManager:
         clean_prompt = str(prompt or "").strip()
         if not clean_prompt:
             raise ValueError("Goal prompt cannot be empty")
+        active_cnt = sum(1 for g in self.list_goals() if g.get("status") == "running" and g.get("busy"))
+        if active_cnt >= self.MAX_CONCURRENT_RUNNING:
+            raise RuntimeError(f"同时运行的后台目标已达上限 ({self.MAX_CONCURRENT_RUNNING})，请等待现有目标完成或取消后再启动")
         gid = f"goal-{uuid.uuid4().hex[:8]}"
         clean_title = (str(title or "").strip() or clean_prompt.splitlines()[0][:48])
         ws_path = Path(workspace).expanduser().resolve()

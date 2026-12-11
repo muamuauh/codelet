@@ -22,13 +22,24 @@ class VerifyResult:
         return asdict(self)
 
 
-def detect_verify_command(workspace: str | Path, configured_cmd: str = "") -> str:
+def detect_verify_command(workspace: str | Path, configured_cmd: str = "", *, python_path: str = "") -> str:
     """Resolve the verification command: explicit config wins, else lightweight repo probe."""
     explicit = (configured_cmd or "").strip()
     if explicit:
         return explicit
     ws = Path(workspace).expanduser().resolve()
     if (ws / "pytest.ini").is_file() or (ws / "pyproject.toml").is_file() or (ws / "tests").is_dir():
+        py_override = (python_path or "").strip()
+        if py_override and Path(py_override).is_file():
+            return f'"{py_override}" -m pytest -q'
+        for cand in (
+            ws / ".venv" / "Scripts" / "python.exe",
+            ws / "venv" / "Scripts" / "python.exe",
+            ws / ".venv" / "bin" / "python",
+            ws / "venv" / "bin" / "python",
+        ):
+            if cand.is_file():
+                return f'"{cand}" -m pytest -q'
         py = sys.executable or "python"
         if "python" in Path(py).name.lower():
             return f'"{py}" -m pytest -q'

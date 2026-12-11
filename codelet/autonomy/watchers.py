@@ -78,13 +78,22 @@ class WatcherManager:
         get_config: Callable[[], Any],
         get_workspace: Callable[[], str],
         get_client: Callable[[], Any] | None = None,
+        on_usage: Callable[[str, dict[str, Any]], None] | None = None,
+        cooldown_seconds: float = 120.0,
+        max_triage_per_hour: int = 20,
     ) -> None:
         self._broadcast = broadcast
         self._get_config = get_config
         self._get_workspace = get_workspace
         self._get_client = get_client
+        self._on_usage = on_usage
+        self._cooldown_seconds = max(0.0, float(cooldown_seconds))
+        self._max_triage_per_hour = max(1, int(max_triage_per_hour))
         self._file_offsets: dict[str, int] = {}
         self._last_branch: dict[str, str] = {}
+        self._last_fired_ts: dict[str, float] = {}
+        self._last_event_fp: dict[str, str] = {}
+        self._triage_timestamps: list[float] = []
         self.alerts: list[dict[str, Any]] = []
         self._task: asyncio.Task[Any] | None = None
 
@@ -133,6 +142,14 @@ class WatcherManager:
             event = await asyncio.to_thread(self._check_rule, rule, ws)
             if event is None:
                 continue
+            now_ts = time.time()
+            wid = rule["id"]
+            fp = f"{event.get('summary', '')}|{event.get('excerpt', '')[:200]}"
+            last_ts = self._last_fired_ts.get(wid, 0.0)
+            if self._cooldown_seconds > 0 and (now_ts - last_ts) < self._cooldown_seconds and self._last_event_fp.get(wid) == fp:
+                continue
+            self._last_fired_ts[wid] = now_ts
+            self._last_event_fp[wid] = fp
             triage = await self._silent_triage(cfg, rule, event)
             alert = {
                 "id": f"alt-{uuid.uuid4().hex[:8]}",
@@ -225,6 +242,11 @@ class WatcherManager:
         if getattr(client, "provider_name", "abstract") == "abstract" and not getattr(client, "supports_triage", False):
             return fallback
 
+        now_ts = time.time()
+        self._triage_timestamps = [t for t in self._triage_timestamps if now_ts - t < 3600.0]
+        if len(self._triage_timestamps) >= self._max_triage_per_hour:
+            return fallback
+
         model = cfg.aux_model or cfg.model
         kwargs: dict[str, Any] = {
             "messages": [{"role": "user", "content": f"Event: {event['summary']}\nExcerpt:\n{event.get('excerpt', '')[:1200]}"}],
@@ -240,7 +262,11 @@ class WatcherManager:
         except (TypeError, ValueError):
             pass
         try:
+            self._triage_timestamps.append(now_ts)
             resp = await asyncio.wait_for(asyncio.to_thread(client.chat, **kwargs), timeout=12.0)
+            if self._on_usage is not None and getattr(resp, "usage", None):
+                with contextlib.suppress(Exception):
+                    self._on_usage(model, resp.usage)
             raw = " ".join(getattr(resp, "text_blocks", None) or []).strip()
             i, j = raw.find("{"), raw.rfind("}")
             if i != -1 and j > i:

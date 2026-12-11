@@ -77,6 +77,9 @@ async def generate_next_steps(
         return []
     if getattr(client, "provider_name", "abstract") == "abstract" and not getattr(client, "supports_suggestions", False):
         return []
+    # Skip trivial 1-line acknowledgements when no files were changed and no tests ran.
+    if not edited_files and not ran_tests and (len(user_text.strip()) + len(assistant_text.strip())) < 60:
+        return []
 
     auto = config.autonomy.normalized()
     model = auto.proactive_suggestions_model or config.aux_model or config.model
