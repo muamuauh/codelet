@@ -17,6 +17,7 @@ from ... import workspace as _ws
 import copy
 import json
 import os
+import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -58,20 +59,27 @@ class CockpitStore:
 
     def __init__(self, path: str | Path | None = None) -> None:
         self.path = Path(path) if path is not None else default_usage_path()
+        self._lock = threading.Lock()
+        self._last_prune_ts: float = 0.0
 
     def record(self, entry: dict[str, Any]) -> None:
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            row = {"ts": time.time(), **entry}
-            with self.path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-            self._summary_cache = None
-            if self.path.stat().st_size > 1024 * 1024:
-                self._prune()
+            with self._lock:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                row = {"ts": time.time(), **entry}
+                with self.path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+                self._summary_cache = None
+                now_ts = time.time()
+                if (now_ts - self._last_prune_ts) >= 600.0 and self.path.stat().st_size > 1024 * 1024:
+                    self._last_prune_ts = now_ts
+                    self._prune()
         except OSError:
             pass
 
     def _prune(self) -> None:
+        import os as _os
+        import tempfile as _tempfile
         cutoff = time.time() - RETENTION_DAYS * 86400
         kept: list[str] = []
         try:
@@ -84,7 +92,16 @@ class CockpitStore:
                         kept.append(line)
                 except (json.JSONDecodeError, TypeError, ValueError):
                     continue
-            self.path.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+            fd, tmp_name = _tempfile.mkstemp(prefix=".cockpit_usage.", suffix=".tmp", dir=str(self.path.parent))
+            try:
+                with _os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write("\n".join(kept) + ("\n" if kept else ""))
+                _os.replace(tmp_name, self.path)
+            except OSError:
+                try:
+                    _os.unlink(tmp_name)
+                except OSError:
+                    pass
         except OSError:
             pass
 

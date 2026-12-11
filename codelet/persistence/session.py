@@ -537,6 +537,11 @@ def delete_session(session_id: str, *, base_dir: Path | None = None,
     except OSError:
         pass
     _NOTES_CACHE.pop(str(n_path), None)
+    try:
+        from .plans import delete_plan_file
+        delete_plan_file(session_id)
+    except Exception:
+        pass
     for pdir in _candidate_project_dirs(project_dir, snap_ws):
         reg = _read_registry(pdir)
         if session_id in reg:
@@ -744,10 +749,18 @@ def restore_into(agent: "AgentLoop", snapshot: dict[str, Any]) -> None:
     snap_id = snapshot.get("id")
     if snap_id and hasattr(agent, "set_cache_key"):
         agent.set_cache_key(str(snap_id))
-    if hasattr(agent, "rebuild_system_prompt"):
+    snap_prompt = snapshot.get("system_prompt") or ""
+    snap_model = str(snapshot.get("model") or "")
+    cur_model = str(getattr(getattr(agent, "config", None), "model", "") or "")
+    # Preserve the snapshot's exact system_prompt on hot same-model resume so
+    # provider prefix caches stay warm across tab switches; rebuild if model
+    # changed or the snapshot has no stored prompt.
+    if snap_prompt and snap_model and cur_model and snap_model == cur_model:
+        agent.context.set_system_prompt(snap_prompt)
+    elif hasattr(agent, "rebuild_system_prompt"):
         agent.rebuild_system_prompt()
     elif not agent.context.system_prompt:
-        agent.context.set_system_prompt(snapshot.get("system_prompt") or "")
+        agent.context.set_system_prompt(snap_prompt)
     agent.context.compactions = int(snapshot.get("compactions") or 0)
     agent.context.depth = int(snapshot.get("depth") or 0)
     agent.context._anchor = None

@@ -105,9 +105,16 @@ class PermissionGate:
             # that already passed Layer 1 hard-deny rules.
             dc = self.decision_client
             if dc is not None and dc.feature_enabled("safe_readonly_bash"):
+                cache: dict[str, bool] = getattr(self, "_readonly_bash_cache", None)
+                if cache is None:
+                    cache = {}
+                    self._readonly_bash_cache = cache
+                ckey = cmd.strip()[:600]
+                if ckey in cache:
+                    return cache[ckey]
                 try:
                     res = dc.choose(
-                        state=f"Shell command: {cmd[:600]}",
+                        state=f"Shell command: {ckey}",
                         instructions=(
                             "Is this shell command strictly read-only with zero side effects "
                             "(no file writes/deletes, no installs, no git push/commit, no network mutations)?"
@@ -118,8 +125,11 @@ class PermissionGate:
                         },
                     )
                     min_conf = max(0.92, float(getattr(dc, "confidence_threshold", 0.80)))
-                    if res is not None and res.value == "safe_readonly" and res.confidence >= min_conf:
-                        return False
+                    needs_confirm = not (res is not None and res.value == "safe_readonly" and res.confidence >= min_conf)
+                    if len(cache) >= 128:
+                        cache.clear()
+                    cache[ckey] = needs_confirm
+                    return needs_confirm
                 except Exception:
                     pass
             return True

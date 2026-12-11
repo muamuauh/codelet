@@ -326,6 +326,7 @@ class AgentLoop:
         self._turn_user_goal: str = ""
         self._turn_checkpoint_created: bool = False
         self._turn_supervisor_denies: int = 0
+        self._turn_supervisor_calls: int = 0
         self.last_checkpoint: dict[str, Any] | None = None
         self._stuck_detector = StuckDetector(threshold=self.config.autonomy.stuck_repeat_threshold)
         self.last_edited_files: list[str] = []
@@ -475,6 +476,7 @@ class AgentLoop:
         self._turn_user_goal = user_message or ""
         self._turn_checkpoint_created = False
         self._turn_supervisor_denies = 0
+        self._turn_supervisor_calls = 0
         self.last_checkpoint = None
         self._stuck_detector.reset(threshold=self.config.autonomy.stuck_repeat_threshold)
         self.last_edited_files = []
@@ -550,7 +552,11 @@ class AgentLoop:
                         and getattr(self.context, "depth", 0) == 0
                         and not (self._turn is not None and self._turn.read_only)
                     ):
-                        vcmd = detect_verify_command(self.workspace, auto_cfg.verify_command)
+                        vcmd = detect_verify_command(
+                            self.workspace,
+                            auto_cfg.verify_command,
+                            python_path=str(getattr(self, "_workspace_python_path", "") or ""),
+                        )
                         if vcmd:
                             self._sink.notice(f"🔎 正在运行完成前验收：{vcmd}", level="dim")
                             vres = await asyncio.to_thread(run_verification, self.workspace, vcmd)
@@ -1000,9 +1006,11 @@ class AgentLoop:
                 return True, {"allow": True, "source": "approval_memory", "rule": matched}
 
         effective_preview = preview
-        # Layer B: AI Supervisor (fail-closed)
+        # Layer B: AI Supervisor (fail-closed, capped per turn to prevent runaway aux spend)
         if allow_supervisor and auto_cfg is not None and auto_cfg.supervisor_enabled:
-            if self._turn_supervisor_denies < auto_cfg.max_supervisor_denies_per_turn:
+            sv_calls = int(getattr(self, "_turn_supervisor_calls", 0) or 0)
+            if self._turn_supervisor_denies < auto_cfg.max_supervisor_denies_per_turn and sv_calls < 12:
+                self._turn_supervisor_calls = sv_calls + 1
                 sv = await self.ai_supervisor.evaluate(
                     client=self.client,
                     config=self.config,
@@ -1036,6 +1044,17 @@ class AgentLoop:
                         f"🤖 AI 审批官已拦截（{tool_name} · {sv.risk}）：{sv.reason}",
                         level="warn",
                     )
+                    emit_ev = getattr(self, "plugin_event_sink", None)
+                    if callable(emit_ev):
+                        with contextlib.suppress(Exception):
+                            emit_ev({
+                                "type": "supervisor_denied",
+                                "tool": tool_name,
+                                "risk": sv.risk,
+                                "reason": sv.reason,
+                                "confidence": sv.confidence,
+                                "preview": str(preview or "")[:600],
+                            })
                     return False, {"allow": False, "source": "supervisor_deny", "reason": sv.reason}
                 # ask_human -> enrich preview with supervisor note for faster human decision
                 effective_preview = f"[AI 审批官建议人工确认 · risk={sv.risk}] {sv.reason}\n{preview}"
@@ -1404,11 +1423,18 @@ class AgentLoop:
                 )
 
         msgs: list[dict[str, Any]] = []
+        hist_chars = 0
         for h in (history or [])[-12:]:
             r = h.get("role")
             c = h.get("text") or h.get("content")
             if r in ("user", "assistant") and c:
-                msgs.append({"role": r, "content": str(c)})
+                cs = str(c)
+                if len(cs) > 2000:
+                    cs = cs[:2000] + "…"
+                if hist_chars + len(cs) > 12000:
+                    break
+                hist_chars += len(cs)
+                msgs.append({"role": r, "content": cs})
         if images:
             blocks: list[dict[str, Any]] = []
             if question:
@@ -1424,16 +1450,26 @@ class AgentLoop:
         def _delta(d: str) -> None:
             loop.call_soon_threadsafe(queue.put_nowait, d)
 
+        btw_model = (str(getattr(self.config, "aux_model", "") or "").strip() if not images else "") or self.config.model
+
         def _call() -> LLMResponse:
             started = time.perf_counter()
-            resp = self.client.chat(
-                messages=msgs,
-                system="\n\n".join(sys_parts),
-                tools=[],
-                model=self.config.model,
-                max_tokens=min(self.config.max_tokens, 4096),
-                on_text=_delta if on_text is not None else None,
-            )
+            call_kw: dict[str, Any] = {
+                "messages": msgs,
+                "system": "\n\n".join(sys_parts),
+                "tools": [],
+                "model": btw_model,
+                "max_tokens": min(self.config.max_tokens, 4096),
+                "on_text": _delta if on_text is not None else None,
+            }
+            try:
+                sig = inspect.signature(self.client.chat)
+                has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                if "reasoning_effort" in sig.parameters or has_varkw:
+                    call_kw["reasoning_effort"] = "off"
+            except (TypeError, ValueError):
+                pass
+            resp = self.client.chat(**call_kw)
             if resp.usage is not None and not resp.usage.get("latency_ms"):
                 resp.usage["latency_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
             return resp
@@ -1441,7 +1477,7 @@ class AgentLoop:
         if on_text is None:
             response = await asyncio.to_thread(_call)
             if response.usage:
-                self.telemetry.record_aux(self.config.model, response.usage, "btw")
+                self.telemetry.record_aux(btw_model, response.usage, "btw")
             return "\n".join(response.text_blocks).strip()
 
         def _call_wrapped() -> LLMResponse:
@@ -1463,7 +1499,7 @@ class AgentLoop:
         if not got_any and text:
             on_text(text)
         if response.usage:
-            self.telemetry.record_aux(self.config.model, response.usage, "btw")
+            self.telemetry.record_aux(btw_model, response.usage, "btw")
         return text
 
     def export_markdown(self) -> str:
@@ -1685,10 +1721,28 @@ class AgentLoop:
         self._record_usage(response)
         return response, printed_text
 
+    def _append_directive_once(self, tag: str, directive: str) -> None:
+        """Persist a lightweight directive onto the trailing user message in
+        `self.context.messages` once so history remains strictly append-only and
+        never causes step-to-step tail prefix cache mismatches."""
+        if not self.context.messages:
+            return
+        last = self.context.messages[-1]
+        if last.get("role") != "user":
+            return
+        content = last.get("content")
+        if isinstance(content, str):
+            if tag in content:
+                return
+            last["content"] = f"{content}\n\n{directive}"
+        elif isinstance(content, list):
+            if any(isinstance(b, dict) and b.get("type") == "text" and tag in str(b.get("text") or "") for b in content):
+                return
+            last["content"] = [*content, {"type": "text", "text": directive}]
+
     def _with_todo_reminder(self, api_messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Attach a transient, cache-friendly reminder of open tasks to the last
-        user message when the checklist hasn't been touched recently. Never mutates
-        `self.context.messages` or the static system prompt prefix."""
+        """Persist a cache-friendly reminder of open tasks onto the trailing user
+        message (with cooldown) so consecutive turns keep an immutable prefix."""
         if (
             self.context.depth != 0
             or not self.todo_store.todos
@@ -1700,12 +1754,21 @@ class AgentLoop:
         open_items = [t for t in self.todo_store.todos if t.status != "completed"]
         if not open_items:
             return api_messages
-        # Skip nagging if the model already called todo_write in the last 6 messages.
+        # Skip nagging if the model already called todo_write OR was reminded in the last 6 messages.
         for msg in api_messages[-6:]:
-            if msg.get("role") == "assistant" and isinstance(msg.get("content"), list):
-                for block in msg["content"]:
+            c = msg.get("content")
+            if msg.get("role") == "assistant" and isinstance(c, list):
+                for block in c:
                     if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") == "todo_write":
                         return api_messages
+            elif msg.get("role") == "user":
+                if isinstance(c, str) and "<todo_reminder>" in c:
+                    return api_messages
+                if isinstance(c, list) and any(
+                    isinstance(b, dict) and b.get("type") == "text" and "<todo_reminder>" in str(b.get("text") or "")
+                    for b in c
+                ):
+                    return api_messages
         last = api_messages[-1]
         if last.get("role") != "user":
             return api_messages
@@ -1715,7 +1778,7 @@ class AgentLoop:
         done = len(self.todo_store.todos) - len(open_items)
         total = len(self.todo_store.todos)
         lines = [
-            f"<todo_reminder>",
+            "<todo_reminder>",
             f"Your active `todo_write` checklist still has {len(open_items)} open item(s) ({done}/{total} completed):",
         ]
         for t in open_items[:8]:
@@ -1728,18 +1791,14 @@ class AgentLoop:
         lines.append("</todo_reminder>")
         reminder = "\n".join(lines)
 
-        out = list(api_messages)
-        content = last.get("content")
-        if isinstance(content, str):
-            out[-1] = {**last, "content": f"{content}\n\n{reminder}"}
-        elif isinstance(content, list):
-            out[-1] = {**last, "content": [*content, {"type": "text", "text": reminder}]}
-        return out
+        self._append_directive_once("<todo_reminder>", reminder)
+        return self.context.get_api_messages()
 
     def _with_mode_notice(self, api_messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """When permission_mode changed mid-session without rebuilding the static
-        system prompt, attach a lightweight `<mode_change>` directive to the
-        trailing user message so the cached prefix stays valid."""
+        system prompt, persist a single `<mode_change>` directive onto the
+        trailing user message and sync `_prompt_mode` so subsequent steps stay
+        strictly append-only and preserve KV Cache."""
         current = self.config.permission_mode.value
         if current == self._prompt_mode or not api_messages:
             return api_messages
@@ -1748,30 +1807,23 @@ class AgentLoop:
             return api_messages
         from .system_prompt import format_mode_notice
         notice = format_mode_notice(current)
-        out = list(api_messages)
-        content = last.get("content")
-        if isinstance(content, str):
-            out[-1] = {**last, "content": f"{content}\n\n{notice}"}
-        elif isinstance(content, list):
-            out[-1] = {**last, "content": [*content, {"type": "text", "text": notice}]}
-        return out
+        self._append_directive_once("<mode_change", notice)
+        self._prompt_mode = current
+        return self.context.get_api_messages()
 
     def _with_turn_note(self, api_messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Attach this turn's transient `<turn_note>` / `<turn_policy_reset>` to
-        the trailing user message without persisting it into conversation history."""
+        """Attach this turn's `<turn_note>` / `<turn_policy_reset>` once onto
+        the trailing user message and clear it so multi-step loops keep an
+        immutable cached prefix."""
         note = self._turn_transient_note
         if not note or not api_messages:
             return api_messages
         last = api_messages[-1]
         if last.get("role") != "user":
             return api_messages
-        out = list(api_messages)
-        content = last.get("content")
-        if isinstance(content, str):
-            out[-1] = {**last, "content": f"{content}\n\n{note}"}
-        elif isinstance(content, list):
-            out[-1] = {**last, "content": [*content, {"type": "text", "text": note}]}
-        return out
+        self._append_directive_once(note[:32], note)
+        self._turn_transient_note = ""
+        return self.context.get_api_messages()
 
     def _chat_blocking(
         self,
@@ -1847,14 +1899,24 @@ class AgentLoop:
         return "\n\n".join(parts)
 
     def _cap_output(self, tool_use_id: str, output: str, *, tool_name: str = "") -> str:
-        """L0: cap one tool output at `max_output_chars`, keeping head and tail
-        (errors tend to be at the end). The full text goes to a temp file the
-        model can page through with read_file(offset, limit)."""
-        cap = self.config.max_output_chars
+        """L0: cap one tool output by CJK-aware budget (`max_output_chars`), keeping
+        head and tail. For `read_file`, avoid duplicating workspace files into temp spill;
+        instead instruct paging with offset/limit."""
+        raw_cap = self.config.max_output_chars
+        # CJK characters average ~1 token/char vs ~0.25 token/char for ASCII code.
+        # Compute an effective cap so Chinese-heavy outputs do not inflate 4x in tokens.
+        sample = output[:2000]
+        cjk = sum(1 for ch in sample if "\u4e00" <= ch <= "\u9fff" or "\u3000" <= ch <= "\u303f")
+        cjk_ratio = cjk / max(1, len(sample))
+        cap = int(raw_cap / (1.0 + 1.5 * cjk_ratio))
+        cap = max(2000, min(raw_cap, cap))
         if len(output) <= cap:
             return output
-        path = spill(tool_use_id, output)
-        where = f"full output saved to {path}" if path else "full output could not be saved"
+        if tool_name == "read_file":
+            where = "use read_file(path, offset=..., limit=...) to inspect specific line ranges"
+        else:
+            path = spill(tool_use_id, output)
+            where = f"full output saved to {path}" if path else "full output could not be saved"
         # Shell commands almost always place failures/tracebacks/summaries at the end,
         # so keep 25% head + 75% tail for bash; keep balanced 50/50 for other tools.
         if tool_name == "bash":
@@ -1916,12 +1978,14 @@ class AgentLoop:
             groups.setdefault(self._write_target(call) or f"#{call.id}", []).append(call)
 
         batch = len(tool_calls)
+        sem = asyncio.Semaphore(6)
 
         async def _run_group(calls: list[ToolCall]) -> list[tuple[ToolCall, Any]]:
             out: list[tuple[ToolCall, Any]] = []
             for c in calls:
                 try:
-                    out.append((c, await self._dispatch_one(c, batch=batch)))
+                    async with sem:
+                        out.append((c, await self._dispatch_one(c, batch=batch)))
                 except Exception as exc:          # isolate like gather(return_exceptions=True)
                     out.append((c, exc))
             return out
@@ -2163,8 +2227,14 @@ class AgentLoop:
                         for dom in allow_domains:
                             if dom not in self.config.sandbox.allowed_domains:
                                 self.config.sandbox.allowed_domains.append(dom)
+                        if meta.get("persist_domain"):
+                            persist_cb = getattr(self, "_on_persist_sandbox_domains", None)
+                            if callable(persist_cb):
+                                with contextlib.suppress(Exception):
+                                    persist_cb(allow_domains)
+                        persisted_tag = "（已永久加入白名单）" if meta.get("persist_domain") else "（仅本次会话生效）"
                         self._sink.notice(
-                            f"Sandbox allowed domain(s) {', '.join(allow_domains)} — retrying: {short_cmd}",
+                            f"Sandbox allowed domain(s) {', '.join(allow_domains)}{persisted_tag} — retrying: {short_cmd}",
                             level="dim",
                         )
                     else:
@@ -2202,9 +2272,9 @@ class AgentLoop:
                     emit_todos(self.todos_state())
             elif call.name == "install_skill" or (
                 call.name in ("write_file", "edit_file")
-                and any(
-                    marker in str(tool_input.get("path", "")).replace("\\", "/").lower()
-                    for marker in (".codelet/skills", ".codelet/plugins")
+                and (
+                    ".codelet/skills" in str(tool_input.get("path", "")).replace("\\", "/").lower()
+                    or str(tool_input.get("path", "")).replace("\\", "/").lower().endswith("/skill.md")
                 )
             ):
                 self.reload_skills()
