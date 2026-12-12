@@ -6,6 +6,7 @@ from typing import Any, Callable
 
 import anthropic
 
+from .cancellation import stream_items
 from .base import LLMClient, LLMResponse, ToolCall
 
 
@@ -72,7 +73,7 @@ class AnthropicClient(LLMClient):
             nonlocal emitted_any
             ttft_ms: float | None = None
             with self._client.messages.stream(**req_kwargs) as stream:
-                for event in stream:
+                for event in stream_items(stream):
                     if getattr(event, "type", "") == "content_block_delta":
                         dtype = getattr(event.delta, "type", "")
                         if dtype == "text_delta":

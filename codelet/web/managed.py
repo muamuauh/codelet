@@ -118,11 +118,14 @@ class FanoutSink:
     def stream_end(self) -> None:
         self.emit({"type": "stream_end"})
 
-    def tool_start(self, name: str, tool_input: dict[str, Any]) -> None:
-        self.emit({"type": "tool_start", "name": name, "input": tool_input, "ts": time.time()})
+    def phase(self, name: str) -> None:
+        self.emit({"type": "phase", "name": name})
 
-    def tool_result(self, name: str, output: str, is_error: bool) -> None:
-        self.emit({"type": "tool_result", "name": name, "output": output, "is_error": is_error, "ts": time.time()})
+    def tool_start(self, name: str, tool_input: dict[str, Any], *, tool_use_id: str = "") -> None:
+        self.emit({"type": "tool_start", "tool_use_id": tool_use_id, "name": name, "input": tool_input, "ts": time.time()})
+
+    def tool_result(self, name: str, output: str, is_error: bool, *, tool_use_id: str = "") -> None:
+        self.emit({"type": "tool_result", "tool_use_id": tool_use_id, "name": name, "output": output, "is_error": is_error, "ts": time.time()})
 
     def notice(self, message: str, *, level: str = "info") -> None:
         self.emit({"type": "notice", "message": message, "level": level, "ts": time.time()})
@@ -145,6 +148,17 @@ class FanoutSink:
 class _NullStatus:
     def update(self, text: str) -> None:
         pass
+
+
+RunStatus = Callable[[str, str], None]
+
+
+def _report(callback: RunStatus | None, state: str, error: str = "") -> None:
+    if callback:
+        try:
+            callback(state, error)
+        except Exception as exc:
+            print(f"[session] could not report {state}: {exc}", file=sys.stderr)
 
 
 class ManagedSession:
@@ -173,7 +187,8 @@ class ManagedSession:
         self.unread = False
         self.cancelled_last_turn = False
         self._cancel_requested = False
-        self._queue: "asyncio.Queue[tuple[str, str, list[dict[str, Any]]]]" = asyncio.Queue(maxsize=32)
+        self._queue: asyncio.Queue[tuple[str, str, list[dict[str, Any]], RunStatus | None]] = asyncio.Queue(maxsize=32)
+        self._status: RunStatus | None = None
         self._runner: asyncio.Task[Any] | None = None
         self._current: asyncio.Task[Any] | None = None
         self.pending: dict[str, tuple[asyncio.Future[Any], dict[str, Any]]] = {}
@@ -227,15 +242,25 @@ class ManagedSession:
             self.unread = True
         self.manager.changed()
 
-    def submit(self, text: str, *, source: str, attachments: list[dict[str, Any]] | None = None) -> None:
-        self.manager.call_soon(lambda: self._enqueue(text, source, attachments or []))
+    @property
+    def queue_full(self) -> bool:
+        return self._queue.full()
 
-    def _enqueue(self, text: str, source: str, attachments: list[dict[str, Any]]) -> None:
-        self._cancel_requested = False
+    def submit(self, text: str, *, source: str, attachments: list[dict[str, Any]] | None = None,
+               on_status: RunStatus | None = None) -> None:
+        self.manager.call_soon(lambda: self._enqueue(text, source, attachments or [], on_status))
+
+    def _enqueue(self, text: str, source: str, attachments: list[dict[str, Any]],
+                 on_status: RunStatus | None = None) -> None:
         try:
-            self._queue.put_nowait((text, source, attachments))
+            self._queue.put_nowait((text, source, attachments, on_status))
         except asyncio.QueueFull:
-            return
+            _report(on_status, "error", "Session queue full")
+            if on_status is None:
+                self.sink.emit({"type": "error", "message": "Session queue full"}, record=False)
+            raise
+        self._cancel_requested = False
+        _report(on_status, "queued")
         if self._runner is None or self._runner.done():
             self._runner = asyncio.get_running_loop().create_task(self._run_queue())
         self.manager.changed()
@@ -246,7 +271,9 @@ class ManagedSession:
         # Drain pending queued prompts so cancel stops the whole queue, not just the current turn.
         while not self._queue.empty():
             try:
-                self._queue.get_nowait()
+                *_, status = self._queue.get_nowait()
+                self._queue.task_done()
+                _report(status, "cancelled")
             except asyncio.QueueEmpty:
                 break
         for fut, _frame in list(self.pending.values()):
@@ -257,13 +284,27 @@ class ManagedSession:
 
     async def _run_queue(self) -> None:
         while not self._queue.empty() and not self._cancel_requested:
-            text, source, attachments = await self._queue.get()
+            text, source, attachments, self._status = await self._queue.get()
             self._current = asyncio.current_task()
-            await self._run_turn(text, source, attachments)
+            _report(self._status, "running")
+            try:
+                outcome, error = await self._run_turn(text, source, attachments)
+                _report(self._status, outcome, error)
+            except asyncio.CancelledError:
+                _report(self._status, "cancelled")
+                raise
+            except Exception as exc:
+                _report(self._status, "error", str(exc))
+                self.sink.emit({"type": "error", "message": str(exc)}, record=False)
+            finally:
+                self.busy = False
+                self._current = None
+                self._status = None
+                self._queue.task_done()
             if self._cancel_requested:
                 break
 
-    async def _run_turn(self, text: str, source: str, attachments: list[dict[str, Any]]) -> None:
+    async def _run_turn(self, text: str, source: str, attachments: list[dict[str, Any]]) -> tuple[str, str]:
         prompt = text if source == "user" else f"[auto · plugin {source}]\n{text}"
         self.busy = True
         self.cancelled_last_turn = False
@@ -318,6 +359,8 @@ class ManagedSession:
             self.sink.emit({"type": "telemetry", **self.agent.telemetry.snapshot()}, record=False)
             self.sink.emit({
                 "type": "turn_done",
+                "cancelled": cancelled,
+                "failed": bool(error),
                 "mode": self.agent.config.permission_mode.value,
                 "max_turns_hit": bool(getattr(self.agent, "last_max_turns_hit", False)),
                 "max_turns": int(self.agent.config.max_turns),
@@ -329,6 +372,13 @@ class ManagedSession:
             if not self.sink.subscribers:
                 self.unread = True
             self.manager.changed()
+
+        if cancelled:
+            return "cancelled", ""
+        reason = getattr(self.agent, "last_stop_reason", "done")
+        if error or reason in ("cost_limit", "max_turns", "verify_failed"):
+            return "error", error or reason
+        return "ok", ""
 
     # ---- approvals / questions (agent callbacks) ---------------------------------
     async def confirm(self, tool_name: str, diff: str) -> Any:
@@ -344,12 +394,15 @@ class ManagedSession:
         fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         full = {**frame, "id": req_id, "session_id": self.id}
         self.pending[req_id] = (fut, full)
+        _report(self._status, "waiting")
         self.sink.emit(full, record=False)
         self.manager.changed(attention_for=self)
         try:
             return await fut
         finally:
             self.pending.pop(req_id, None)
+            if not self.pending and not self._cancel_requested:
+                _report(self._status, "running")
             if frame["type"] == "user_question":
                 self.sink.emit({"type": "user_question_resolved", "id": req_id}, record=False)
             self.manager.changed()

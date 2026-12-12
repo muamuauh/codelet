@@ -16,6 +16,7 @@ new_conversation, set_workspace, resume, slash.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import asyncio
 import base64
 import contextlib
@@ -282,6 +283,9 @@ class WebSocketSink:
 
     def __init__(self, outbound: "asyncio.Queue[dict[str, Any]]") -> None:
         self._out = outbound
+        self.pending: dict[str, asyncio.Future[bool]] = {}
+        self.pending_meta: dict[str, dict[str, Any]] = {}
+        self.pending_questions: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self.attached: bool = True
         self.recording: bool = False
         self.turn_events: list[dict[str, Any]] = []
@@ -332,13 +336,16 @@ class WebSocketSink:
     def stream_end(self) -> None:
         self._emit({"type": "stream_end"})
 
-    def tool_start(self, name: str, tool_input: dict[str, Any]) -> None:
-        import time as _time
-        self._emit({"type": "tool_start", "name": name, "input": tool_input, "ts": _time.time()})
+    def phase(self, name: str) -> None:
+        self._emit({"type": "phase", "name": name})
 
-    def tool_result(self, name: str, output: str, is_error: bool) -> None:
+    def tool_start(self, name: str, tool_input: dict[str, Any], *, tool_use_id: str = "") -> None:
         import time as _time
-        self._emit({"type": "tool_result", "name": name, "output": output, "is_error": is_error, "ts": _time.time()})
+        self._emit({"type": "tool_start", "tool_use_id": tool_use_id, "name": name, "input": tool_input, "ts": _time.time()})
+
+    def tool_result(self, name: str, output: str, is_error: bool, *, tool_use_id: str = "") -> None:
+        import time as _time
+        self._emit({"type": "tool_result", "tool_use_id": tool_use_id, "name": name, "output": output, "is_error": is_error, "ts": _time.time()})
 
     def notice(self, message: str, *, level: str = "info") -> None:
         import time as _time
@@ -540,9 +547,6 @@ class Connection:
         self.catalog = catalog or ModelCatalog(ttl_seconds=resolve_ttl_seconds(settings))
         self.outbound: "asyncio.Queue[dict[str, Any]]" = asyncio.Queue()
         self.sink = WebSocketSink(self.outbound)
-        self.pending: dict[str, asyncio.Future[bool]] = {}
-        self.pending_meta: dict[str, dict[str, Any]] = {}
-        self.pending_questions: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self.busy = False
         self._active_turn_task: asyncio.Task[Any] | None = None
         # Share background running sessions across reconnects when bg_registry is supplied.
@@ -557,6 +561,8 @@ class Connection:
         self.mode: str | None = None       # None -> restore workspace/default pref or "ask"
         self.effort: str | None = None     # None -> restore workspace/default pref or "auto"
         self.workspace = os.getcwd()
+        self.connection_id = uuid.uuid4().hex
+        self.receipts: OrderedDict[tuple[str, str], None] = OrderedDict()
         self.store: SessionStore | None = None
         self.agent: AgentLoop = None  # type: ignore[assignment]
         # Idle foreground (workspace, agent, sink) stashed while viewing a
@@ -844,16 +850,13 @@ class Connection:
         """Async diff approval: ask the browser, await the click (tracks source session/workspace)."""
         req_id = uuid.uuid4().hex[:8]
         fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
-        self.pending[req_id] = fut
-        is_bg = sink is not None and sink is not self.sink
-        src_sid = self.store.id if self.store is not None else ""
-        src_ws = self.workspace
-        if is_bg:
-            for bg_sid, bg in list(self._bg_sessions.items()):
-                if bg.sink is sink:
-                    src_sid = bg_sid
-                    src_ws = bg.workspace
-                    break
+        target = sink or self.sink
+        target.pending[req_id] = fut
+        viewer = self._viewer(target)
+        is_bg = viewer is None
+        bg = next((b for b in self._bg_sessions.values() if b.sink is target), None)
+        src_sid = viewer.store.id if viewer and viewer.store else (bg.store.id if bg else "")
+        src_ws = viewer.workspace if viewer else (bg.workspace if bg else self.workspace)
         ws_name = Path(src_ws).name if src_ws else ""
         frame = {
             "type": "permission_request",
@@ -866,10 +869,10 @@ class Connection:
             "background": is_bg,
             "ts": time.time(),
         }
-        self.pending_meta[req_id] = frame
+        target.pending_meta[req_id] = frame
         # Push to current outbound (or active connections if original WS disconnected).
         if not is_bg:
-            self.outbound.put_nowait(frame)
+            target._out.put_nowait(frame)
         elif self._all_connections:
             for c in list(self._all_connections):
                 with contextlib.suppress(Exception):
@@ -879,8 +882,8 @@ class Connection:
         try:
             return await fut
         finally:
-            self.pending.pop(req_id, None)
-            self.pending_meta.pop(req_id, None)
+            target.pending.pop(req_id, None)
+            target.pending_meta.pop(req_id, None)
 
     async def _ask_user(
         self,
@@ -891,8 +894,8 @@ class Connection:
         and await the user's selections."""
         req_id = uuid.uuid4().hex[:8]
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
-        self.pending_questions[req_id] = fut
         target_sink = sink or self.sink
+        target_sink.pending_questions[req_id] = fut
         target_sink._emit({
             "type": "user_question",
             "id": req_id,
@@ -901,7 +904,7 @@ class Connection:
         try:
             return await fut
         finally:
-            self.pending_questions.pop(req_id, None)
+            target_sink.pending_questions.pop(req_id, None)
             target_sink._emit({
                 "type": "user_question_resolved",
                 "id": req_id,
@@ -913,6 +916,8 @@ class Connection:
         if not req_id:
             return False
         fut = self.pending_questions.get(req_id)
+        if fut is None:
+            fut = next((b.sink.pending_questions[req_id] for b in self._bg_sessions.values() if req_id in b.sink.pending_questions), None)
         if fut is not None and not fut.done():
             fut.set_result(answer)
             return True
@@ -975,7 +980,52 @@ class Connection:
     # ---- inbound handlers ----
 
     async def handle(self, frame: dict[str, Any]) -> None:
+        with _ws.use(Path(self.workspace)):
+            await self._handle_frame(frame)
+
+    async def _handle_frame(self, frame: dict[str, Any]) -> None:
         kind = frame.get("type")
+        message_id = str(frame.get("client_message_id") or "")
+        if kind == "message_status":
+            sid = str(frame.get("session_id") or "")
+            accepted = (sid, message_id) in self.receipts
+            self.send({"type": "message_ack" if accepted else "message_rejected",
+                       "session_id": sid, "id": message_id, "reason": "unconfirmed"})
+            return
+        if kind in ("prompt", "slash", "cancel", "btw_ask") and (message_id or "session_id" in frame):
+            sid = str(frame.get("session_id") or "")
+            key = (sid, message_id)
+            rejection = ""
+            if (not self.store or sid != self.store.id
+                    or frame.get("workspace", self.workspace) != self.workspace):
+                rejection = "session_changed"
+            elif message_id and key in self.receipts:
+                self.send({"type": "message_ack", "id": message_id, "session_id": sid, "duplicate": True})
+                return
+            elif kind == "prompt":
+                if self.busy and not self.managed:
+                    rejection = "busy"
+                elif self.managed and self.managed.queue_full:
+                    rejection = "queue_full"
+                elif not isinstance(frame.get("attachments", []), list) or not all(
+                    isinstance(a, dict) and isinstance(a.get("path"), str)
+                    for a in frame.get("attachments", [])
+                ):
+                    rejection = "invalid_attachments"
+                elif not str(frame.get("text") or "").strip() and not any(
+                    isinstance(a, dict) and a.get("path") for a in frame.get("attachments") or []
+                ):
+                    rejection = "empty"
+            if rejection:
+                self.send({"type": "message_rejected", "id": message_id, "session_id": sid,
+                           "reason": rejection})
+                return
+            if message_id:
+                self.receipts[key] = None
+                if len(self.receipts) > 2048:
+                    self.receipts.popitem(last=False)
+                self.send({"type": "message_ack", "id": message_id, "session_id": sid})
+
         if kind == "prompt":
             await self._on_prompt(str(frame.get("text", "")), frame.get("attachments") or [])
         elif kind in ("approve", "reject"):
@@ -997,6 +1047,8 @@ class Connection:
                         decision["remember"] = True
             req_key = str(frame.get("id"))
             fut = self.pending.get(req_key)
+            if fut is None:
+                fut = next((b.sink.pending[req_key] for b in self._bg_sessions.values() if req_key in b.sink.pending), None)
             if fut is not None and not fut.done():
                 fut.set_result(decision)
             else:
@@ -1039,7 +1091,9 @@ class Connection:
         elif kind == "set_workspace":
             self._set_workspace(str(frame.get("path", "")))
         elif kind == "resume":
-            self._resume(str(frame.get("id", "")))
+            sid = str(frame.get("id", ""))
+            self._resume(sid)
+            self.send({"type": "resume_finished", "session_id": self.store.id if self.store else "", "target": sid})
         elif kind == "set_tool_enabled":
             self.agent.set_tool_enabled(str(frame.get("name", "")), bool(frame.get("enabled")))
             tools_st = self.agent.tools_state()
@@ -1233,7 +1287,7 @@ class Connection:
                 self.store.title = clean
                 self._title_finalized = True
             with contextlib.suppress(Exception):
-                rename_session(sid, clean, project_dir=Path.cwd() / ".codelet")
+                rename_session(sid, clean, project_dir=Path(self.workspace) / ".codelet")
             self.send({"type": "sessions_changed", "active_session_id": self.store.id if self.store is not None else None})
 
     def _delete_session(self, sid: str) -> None:
@@ -1245,7 +1299,7 @@ class Connection:
             return
         if sid:
             with contextlib.suppress(Exception):
-                delete_session(sid, project_dir=Path.cwd() / ".codelet")
+                delete_session(sid, project_dir=Path(self.workspace) / ".codelet")
             if _load_last_session_id()[0] == sid:
                 _save_last_session_id(None)
             self.send({"type": "sessions_changed"})
@@ -1359,6 +1413,23 @@ class Connection:
         if proposal and self.agent is run_agent and (self.store is None or self.store.id == session_id):
             self.send({"type": "reflect_proposal", "session_id": session_id, "proposal": proposal})
 
+    @property
+    def pending(self):
+        return self.sink.pending
+
+    @property
+    def pending_meta(self):
+        return self.sink.pending_meta
+
+    @property
+    def pending_questions(self):
+        return self.sink.pending_questions
+
+    def _viewer(self, sink: WebSocketSink) -> Connection | None:
+        if self.sink is sink:
+            return self
+        return next((peer for peer in self._all_connections or () if peer.sink is sink), None)
+
     async def _on_prompt(self, text: str, attachments: list[dict[str, Any]] | None = None) -> None:
         attachments = attachments or []
         # Image attachments -> vision content blocks; other files -> a path note the
@@ -1369,6 +1440,8 @@ class Connection:
             path = a.get("path")
             if not path:
                 continue
+            if self.managed and a.get("is_image"):
+                continue  # the managed runner reads the image once, when dequeued
             block = _image_block(path) if a.get("is_image") else None
             if block is not None:
                 images.append(block)
@@ -1380,11 +1453,14 @@ class Connection:
                 "[Attached files — read them if relevant:\n" + \
                 "\n".join("- " + p for p in file_notes) + "\n]"
 
-        if not prompt.strip() and not images:
+        if not prompt.strip() and not images and not (self.managed and attachments):
             return
         if self.managed is not None:
-            self.managed.submit(prompt, source="user",
-                                attachments=[a for a in attachments if a.get("is_image") and a.get("path")])
+            try:
+                self.managed.submit(prompt, source="user",
+                                    attachments=[a for a in attachments if a.get("is_image") and a.get("path")])
+            except asyncio.QueueFull:
+                self.send({"type": "error", "message": "Session queue full"})
             return
         if self.busy:
             self.send({"type": "notice", "message": "still working on the previous turn",
@@ -1403,26 +1479,6 @@ class Connection:
         self._turn_user_text = text or prompt
         run_sink.start_turn()
 
-        # Immediately persist & announce a brand-new conversation so it appears in the
-        # left sidebar right away, then asynchronously generate a concise LLM title.
-        is_first_turn = len(run_agent.context.messages) == 0 and not self._title_finalized
-        if run_store is not None:
-            if is_first_turn:
-                with contextlib.suppress(Exception):
-                    await asyncio.to_thread(run_store.record, run_agent, initial_prompt=text or prompt)
-                _save_last_session_id(run_store.id)
-                self.send({
-                    "type": "sessions_changed",
-                    "active_session_id": run_store.id,
-                    "running_sessions": self._running_session_ids(),
-                })
-                if (text or "").strip():
-                    task_title = asyncio.create_task(
-                        self._generate_session_title(run_store.id, text.strip(), self.workspace)
-                    )
-                    self._aux_tasks.add(task_title)
-                    task_title.add_done_callback(self._aux_tasks.discard)
-
         # Snapshot tool, skill & panel sets (O(1) plugin-name check avoids 2x full discover_plugins per turn).
         tools_before = set(run_agent.registry.names())
         skills_before = {(s["name"], s["source"], s.get("category", "")) for s in run_agent.skills_state()}
@@ -1431,6 +1487,26 @@ class Connection:
         bg_error: str | None = None
         bg_cancelled = False
         try:
+            # Immediately persist & announce a brand-new conversation so it appears in the
+            # left sidebar right away, then asynchronously generate a concise LLM title.
+            is_first_turn = len(run_agent.context.messages) == 0 and not self._title_finalized
+            if run_store is not None and is_first_turn:
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(run_store.record, run_agent, initial_prompt=text or prompt)
+                if (viewer := self._viewer(run_sink)) is not None:
+                    _save_last_session_id(run_store.id)
+                    viewer.send({
+                        "type": "sessions_changed",
+                        "active_session_id": run_store.id,
+                        "running_sessions": viewer._running_session_ids(),
+                    })
+                if (text or "").strip():
+                    task_title = asyncio.create_task(
+                        self._generate_session_title(run_store.id, text.strip(), str(run_agent.workspace))
+                    )
+                    self._aux_tasks.add(task_title)
+                    task_title.add_done_callback(self._aux_tasks.discard)
+
             final_text = await run_agent.run_async(prompt, images=images or None)
             plan_updated = False
             is_plan_turn = (
@@ -1450,65 +1526,67 @@ class Connection:
             if run_store is not None:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(run_store.record, run_agent)
-            if self.agent is run_agent:
+            if (viewer := self._viewer(run_sink)) is not None:
                 if plan_updated:
-                    self.send({"type": "plan", "plan": run_agent.plan_state})
+                    viewer.send({"type": "plan", "plan": run_agent.plan_state})
                 if just_completed_todos > 0:
-                    self.send(self._todos_frame(run_agent, just_completed=just_completed_todos))
-                self.send({"type": "telemetry", **run_agent.telemetry.snapshot()})
+                    viewer.send(viewer._todos_frame(run_agent, just_completed=just_completed_todos))
+                viewer.send({"type": "telemetry", **run_agent.telemetry.snapshot()})
                 if run_store is not None:
-                    self.send({
+                    viewer.send({
                         "type": "sessions_changed",
                         "active_session_id": run_store.id,
-                        "running_sessions": [s for s in self._running_session_ids() if s != run_sid],
+                        "running_sessions": [s for s in viewer._running_session_ids() if s != run_sid],
                     })
         except asyncio.CancelledError:
             bg_cancelled = True
             if run_store is not None and run_agent.context.messages:
                 with contextlib.suppress(Exception):
-                    run_store.record(run_agent)
-            if self.agent is run_agent:
+                    await asyncio.to_thread(run_store.record, run_agent)
+            if (viewer := self._viewer(run_sink)) is not None:
                 if run_store is not None and run_agent.context.messages:
-                    self.send({
+                    viewer.send({
                         "type": "sessions_changed",
                         "active_session_id": run_store.id,
-                        "running_sessions": [s for s in self._running_session_ids() if s != run_sid],
+                        "running_sessions": [s for s in viewer._running_session_ids() if s != run_sid],
                     })
-                self.send({"type": "turn_cancelled"})
-                self.send({"type": "notice", "message": "Stopped by user.", "level": "warn"})
+                viewer.send({"type": "turn_cancelled"})
+                viewer.send({"type": "notice", "message": "Stopped by user.", "level": "warn"})
         except Exception as exc:  # never kill the socket on a turn error
             bg_error = f"{type(exc).__name__}: {exc}"
             if run_store is not None and run_agent.context.messages:
                 with contextlib.suppress(Exception):
-                    run_store.record(run_agent)
-            if self.agent is run_agent:
-                self.send({"type": "error", "message": bg_error})
+                    await asyncio.to_thread(run_store.record, run_agent)
+            if (viewer := self._viewer(run_sink)) is not None:
+                viewer.send({"type": "error", "message": bg_error})
         finally:
             run_sink.end_turn()
             self._bg_sessions.pop(run_sid, None)
-            is_foreground = self.agent is run_agent
-            if is_foreground:
-                self.busy = False
-                self._active_turn_task = None
-                self._turn_base_msg_count = 0
-                self._turn_user_text = ""
+            viewer = self._viewer(run_sink)
+            if viewer is not None:
+                viewer.busy = False
+                viewer._active_turn_task = None
+                viewer._turn_base_msg_count = 0
+                viewer._turn_user_text = ""
                 # Push updated capability frames only when the sets actually changed.
                 if set(run_agent.registry.names()) != tools_before:
-                    self.send({"type": "tools", "tools": run_agent.tools_state()})
+                    viewer.send({"type": "tools", "tools": run_agent.tools_state()})
                 skills_after = run_agent.skills_state()
                 if {(s["name"], s["source"], s.get("category", "")) for s in skills_after} != skills_before:
-                    self.send({"type": "skills", "skills": skills_after})
+                    viewer.send({"type": "skills", "skills": skills_after})
                 plugins_changed = list(run_agent._applied_plugins.names) != plugins_before
                 if plugins_changed:
                     plugins_after = run_agent.plugins_state()
-                    self.send(self._plugins_frame(run_agent, plugins_after))
-                    self.send({"type": "commands", "commands": self._commands_data()})
+                    viewer.send(viewer._plugins_frame(run_agent, plugins_after))
+                    viewer.send({"type": "commands", "commands": viewer._commands_data()})
                 panels_after = run_agent.panels_state()
                 if panels_after != panels_before:
-                    self.send({"type": "panels", "panels": panels_after})
-                self.send({"type": "cockpit", **self._cockpit_snapshot()})
-                self.send({
+                    viewer.send({"type": "panels", "panels": panels_after})
+                viewer.send({"type": "cockpit", **viewer._cockpit_snapshot()})
+                viewer.send({
                     "type": "turn_done",
+                    "cancelled": bg_cancelled,
+                    "failed": bool(bg_error),
                     "mode": run_agent.config.permission_mode.value,
                     "max_turns_hit": bool(getattr(run_agent, "last_max_turns_hit", False)),
                     "max_turns": int(run_agent.config.max_turns),
@@ -1553,9 +1631,9 @@ class Connection:
                             dirty_files_count=dirty_cnt,
                         )
                         if nudges:
-                            self.send({"type": "inline_nudges", "session_id": run_sid, "items": nudges})
+                            viewer.send({"type": "inline_nudges", "session_id": run_sid, "items": nudges})
                     if auto_cfg.proactive_suggestions_enabled:
-                        sug_task = asyncio.create_task(self._generate_proactive_suggestions(
+                        sug_task = asyncio.create_task(viewer._generate_proactive_suggestions(
                             run_agent=run_agent,
                             session_id=run_sid,
                             user_text=text,
@@ -1563,10 +1641,10 @@ class Connection:
                             edited_files=edited,
                             ran_tests=ran_tests,
                         ))
-                        self._aux_tasks.add(sug_task)
-                        sug_task.add_done_callback(self._aux_tasks.discard)
+                        viewer._aux_tasks.add(sug_task)
+                        sug_task.add_done_callback(viewer._aux_tasks.discard)
                     if auto_cfg.auto_reflect_enabled:
-                        ref_task = asyncio.create_task(self._run_auto_reflect(
+                        ref_task = asyncio.create_task(viewer._run_auto_reflect(
                             run_agent=run_agent,
                             session_id=run_sid,
                             user_text=text,
@@ -1574,10 +1652,10 @@ class Connection:
                             edited_files=edited,
                             tool_calls_count=int(getattr(run_agent, "last_turn_tool_calls", 0) or 0),
                         ))
-                        self._aux_tasks.add(ref_task)
-                        ref_task.add_done_callback(self._aux_tasks.discard)
+                        viewer._aux_tasks.add(ref_task)
+                        ref_task.add_done_callback(viewer._aux_tasks.discard)
                 # Plugin-requested turns that arrived while this one ran.
-                asyncio.get_running_loop().call_soon(self._drain_plugin_prompts)
+                asyncio.get_running_loop().call_soon(viewer._drain_plugin_prompts)
             else:
                 with contextlib.suppress(Exception):
                     run_agent._applied_plugins.dispose_all(run_agent.registry)
@@ -1653,8 +1731,7 @@ class Connection:
             self._saved_fg = (self.workspace, self.agent, self.sink)
         if os.path.normcase(str(ms.workspace)) != os.path.normcase(self.workspace) and ms.workspace.is_dir():
             with contextlib.suppress(OSError):
-                os.chdir(str(ms.workspace))
-                self.workspace = os.getcwd()
+                self.workspace = str(ms.workspace.resolve())
         self.agent = ms.agent
         self.store = ms.store
         self.sink = WebSocketSink(self.outbound)      # placeholder; managed frames come via the fan-out
@@ -1667,6 +1744,7 @@ class Connection:
         page = _paginate_messages(all_ui)
         self.send({
             "type": "resumed",
+            "workspace": self.workspace,
             "id": ms.id,
             **page,
             "multi_day": _transcript_is_multi_day(all_ui),
@@ -2176,7 +2254,7 @@ class Connection:
             self.send({"type": "notice", "message": plugin_result, "level": "info", "format": "markdown"})
             self.send({"type": "turn_done"})
             return
-        user_cmd = load_commands().get(name)
+        user_cmd = load_commands(self.workspace).get(name)
         if user_cmd is None:
             self.send({"type": "notice", "message": f"unknown command: /{name}", "level": "warn"})
             self.send({"type": "turn_done"})
@@ -2237,7 +2315,7 @@ class Connection:
             if row["name"] not in seen:
                 seen.add(row["name"])
                 out.append(row)
-        idx = load_commands()
+        idx = load_commands(self.workspace)
         for name in idx.names():
             if name in seen:
                 continue
@@ -2488,12 +2566,12 @@ class Connection:
         self._send_panels()
 
     def _set_workspace(self, path: str) -> None:
-        """Point the agent at another project directory: chdir, then rebuild so its
+        """Point this connection at another project directory and rebuild so its
         file tools, .codelet skills/CLAUDE.md, and sessions all come from there."""
         if not path.strip():   # e.g. "Open" clicked while at the drive list
             self.send({"type": "error", "message": "no workspace selected"})
             return
-        p = Path(path).expanduser()
+        p = Path(self.workspace) / Path(path).expanduser()
         if not p.is_dir():
             self.send({"type": "error", "message": f"not a directory: {path}"})
             return
@@ -2501,12 +2579,7 @@ class Connection:
         if not detached:
             with contextlib.suppress(Exception):
                 self.agent._applied_plugins.dispose_all(self.agent.registry)
-        try:
-            os.chdir(str(p))
-        except OSError as exc:
-            self.send({"type": "error", "message": f"cannot enter {path}: {exc}"})
-            return
-        self.workspace = os.getcwd()
+        self.workspace = str(p.resolve())
         self._build()
         self.send({"type": "cleared", "running_sessions": self._running_session_ids(), "plan": None})
         self.send({"type": "workspace", **self._workspace_data()})
@@ -2567,12 +2640,11 @@ class Connection:
                 wp = Path(bg.workspace)
                 if wp.is_dir():
                     with contextlib.suppress(OSError):
-                        os.chdir(str(wp))
-                        self.workspace = os.getcwd()
+                        self.workspace = str(wp.resolve())
             self.agent = bg.agent
             self.store = bg.store
             self.sink = bg.sink
-            self.sink.queue = self.outbound
+            self.sink._out = self.outbound
             self._wire_plugin_host(self.agent)
             self._sync_plugins_setting_for_workspace()
             self._active_turn_task = bg.task
@@ -2598,12 +2670,15 @@ class Connection:
                 base_msgs.append({"role": "user", "text": bg.pending_user_text, "tools": [], "steps": [], "ts": u_ts})
             bg.sink._flush_pending()
             live_events = list(bg.sink.turn_events)
+            self.send({"type": "workspace", **self._workspace_data()})
             bg.sink.attached = True
+            live_events.extend({**f, "background": False} for f in bg.sink.pending_meta.values())
             _save_last_session_id(session_id)
 
             page = _paginate_messages(base_msgs)
             self.send({
                 "type": "resumed",
+                "workspace": self.workspace,
                 "id": session_id,
                 **page,
                 "multi_day": _transcript_is_multi_day(base_msgs),
@@ -2640,11 +2715,17 @@ class Connection:
             wp = Path(snap_ws)
             if wp.is_dir():
                 with contextlib.suppress(OSError):
-                    os.chdir(str(wp))
-                    self.workspace = os.getcwd()
+                    self.workspace = str(wp.resolve())
                     ws_changed = True
         if ws_changed or detached:
             self._build()
+        restore_into(self.agent, snapshot)
+        self.store = SessionStore(
+            session_id=session_id,
+            project_dir=Path(self.workspace) / ".codelet",
+            title=snapshot.get("summary") or None,
+            created_at=snapshot.get("created_at") or None,
+        )
         if ws_changed:
             self.send({"type": "workspace", **self._workspace_data()})
             self.send({"type": "profile", **self._profile_data()})
@@ -2654,19 +2735,13 @@ class Connection:
             self.send({"type": "commands", "commands": self._commands_data()})
             self.send({"type": "sessions_changed", "running_sessions": self._running_session_ids()})
 
-        restore_into(self.agent, snapshot)
-        self.store = SessionStore(
-            session_id=session_id,
-            project_dir=Path.cwd() / ".codelet",
-            title=snapshot.get("summary") or None,
-            created_at=snapshot.get("created_at") or None,
-        )
         self._title_finalized = True
         _save_last_session_id(session_id)
         all_ui = self._history_transcript(notes=snapshot.get("plugin_notes"))
         page = _paginate_messages(all_ui)
         self.send({
             "type": "resumed",
+            "workspace": self.workspace,
             "id": session_id,
             **page,
             "multi_day": _transcript_is_multi_day(all_ui),
@@ -2845,6 +2920,9 @@ class Connection:
     def _workspace_data(self) -> dict[str, Any]:
         return {
             "cwd": self.workspace,
+            "connection_id": self.connection_id,
+            "fresh": not self.busy and not self.managed and not self.agent.context.messages,
+            "session_id": self.store.id if self.store else "",
             "name": os.path.basename(self.workspace) or self.workspace,
             "ui_state": dict(self._ws_ui_state),
         }
@@ -3375,6 +3453,7 @@ def _transcript(
                     tinfo = tts.get(tid) if isinstance(tts.get(tid), dict) else {}
                     tool_calls.append({
                         "type": "tool",
+                        "tool_use_id": tid,
                         "name": name,
                         "input": block.get("input") if isinstance(block.get("input"), dict) else {},
                         "output": res.get("output", ""),
@@ -3438,6 +3517,7 @@ def create_app(
         auto_refresh_enabled = auto_refresh
 
     connections: set[Connection] = set()
+    receipts: OrderedDict[tuple[str, str], None] = OrderedDict()
 
     def _broadcast(frame: dict[str, Any]) -> None:
         for c in list(connections):
@@ -3629,7 +3709,9 @@ def create_app(
                 conn.send(frame)
 
     def _fire_user_schedule(job: Any) -> None:
-        ws_dir = Path(job.workspace) if (job.workspace and Path(job.workspace).is_dir()) else Path.cwd()
+        ws_dir = Path(job.workspace).expanduser() if job.workspace else Path.cwd()
+        if not ws_dir.is_dir():
+            raise ValueError(f"Scheduled workspace unavailable: {ws_dir}")
         ms = managed.ensure(
             "scheduler",
             job.id,
@@ -3637,10 +3719,19 @@ def create_app(
             title=f"⏰ {job.name}",
             mode=job.mode or "auto",
         )
-        ms._note(f"定时任务触发：{job.name} ({job.kind}: {job.expr})", "info", "scheduler")
-        ms.submit(job.prompt, source=f"schedule:{job.id}")
-        user_scheduler.mark_result(job.id, ok=True)
-        _broadcast_all({"type": "schedules_changed"})
+        if ms.workspace.resolve() != ws_dir.resolve():
+            raise ValueError("Schedule workspace changed; create a new schedule for this workspace")
+        run_number = job.run_count
+
+        def report(state: str, error: str) -> None:
+            user_scheduler.mark_status(job.id, state, run_count=run_number, error=error)
+            _broadcast_all({"type": "schedules_changed"})
+
+        ms._note(f"定时任务触发：{job.name} (#{run_number})", "info", "scheduler")
+        try:
+            ms.submit(job.prompt, source=f"schedule:{job.id}", on_status=report)
+        except asyncio.QueueFull:
+            return  # _enqueue already reported the failed admission
 
     user_scheduler.set_on_fire(_fire_user_schedule)
 
@@ -3720,7 +3811,18 @@ def create_app(
     async def _no_cache_ui_assets(request: Request, call_next: Any) -> Any:
         # Localhost serves UI assets in <1ms; disabling HTTP disk caching ensures
         # Electron/browser upgrades on the same fixed port never render stale HTML/JS.
-        resp = await call_next(request)
+        connection_id = request.headers.get("x-codelet-connection")
+        sid = request.headers.get("x-codelet-session")
+        viewer = next((c for c in connections if c.connection_id == connection_id), None)
+        if connection_id and (not viewer or (sid and (not viewer.store or viewer.store.id != sid))):
+            return JSONResponse({"detail": "Conversation changed, retry in the original tab"}, status_code=409)
+        if not viewer and len(connections) == 1:
+            viewer = next(iter(connections))
+        if not viewer and (connections or sid) and request.url.path == "/api/upload":
+            return JSONResponse({"detail": "Upload needs a target workspace"}, status_code=409)
+        with _ws.use(Path(viewer.workspace) if viewer else Path.cwd()):
+            request.state.viewer = viewer
+            resp = await call_next(request)
         path = request.url.path
         if path == "/" or path.startswith("/static/"):
             resp.headers["Cache-Control"] = "no-store"
@@ -3758,8 +3860,9 @@ def create_app(
         return FileResponse(str(STATIC_DIR / "index.html"))
 
     @app.get("/api/profile")
-    def api_profile() -> dict[str, Any]:
-        c = _default_config()
+    def api_profile(request: Request) -> dict[str, Any]:
+        viewer = request.state.viewer
+        c = viewer.agent.config if viewer else _default_config()
         snap = model_catalog.get_cached(c.base_url, provider=c.provider.value)
         model_ids, model_entries, models_meta = _compose_models(
             snap,
@@ -3786,7 +3889,7 @@ def create_app(
         from ..tools.base import ToolRegistry
         reg = ToolRegistry.default()
         eff_plugins = dict(settings.get("plugins") or {})
-        ws_enabled = _load_workspace_state(os.getcwd()).get("plugins_enabled")
+        ws_enabled = _load_workspace_state(str(_ws.current())).get("plugins_enabled")
         if isinstance(ws_enabled, list):
             eff_plugins["enabled"] = [str(x) for x in ws_enabled if x]
         applied = None
@@ -4000,10 +4103,7 @@ def create_app(
         return {"ok": True, **_settings_view()}
 
     def _active_workspace_for_api() -> str:
-        for conn in list(connections):
-            if getattr(conn, "workspace", None):
-                return conn.workspace
-        return os.getcwd()
+        return str(_ws.current())
 
     @app.post("/api/settings/autonomy")
     async def api_save_autonomy_settings(request: Request) -> Any:
@@ -4089,8 +4189,9 @@ def create_app(
     def api_autonomy_inbox() -> dict[str, Any]:
         pending_approvals: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
-        for c in list(connections):
-            for req_id, meta in list(getattr(c, "pending_meta", {}).items()):
+        sinks = [c.sink for c in list(connections)] + [b.sink for b in list(shared_bg_registry.values())]
+        for sink in sinks:
+            for req_id, meta in list(sink.pending_meta.items()):
                 if req_id not in seen_ids:
                     seen_ids.add(req_id)
                     pending_approvals.append(dict(meta))
@@ -4156,8 +4257,8 @@ def create_app(
         return {"ok": True, "workspace": ws, "profile": prof}
 
     @app.get("/api/autonomy/audit")
-    def api_get_autonomy_audit() -> dict[str, Any]:
-        for conn in list(connections):
+    def api_get_autonomy_audit(request: Request) -> dict[str, Any]:
+        for conn in _viewers(request):
             audit = getattr(conn.agent, "autonomy_audit", None)
             if audit is not None:
                 return {"ok": True, "audit": audit.summary()}
@@ -4683,14 +4784,14 @@ def create_app(
         app.state.settings = settings
 
         if model:
-            _save_workspace_state(os.getcwd(), {"model": model})
+            _save_workspace_state(str(_ws.current()), {"model": model})
             _save_workspace_state("__defaults__", {"model": model})
 
         seen_agents: set[int] = set()
         for conn in list(connections):
             if conn.agent is not None:
                 seen_agents.add(id(conn.agent))
-            conn.reload_settings(settings, force_model=model)
+            conn.reload_settings(settings, force_model=model if Path(conn.workspace) == _ws.current() else None)
             c = conn.agent.config
             if _can_fetch_models(c.base_url, c.api_key, c.provider.value):
                 with contextlib.suppress(Exception):
@@ -5037,7 +5138,7 @@ def create_app(
     async def api_upload(files: list[UploadFile] = File(...)) -> dict[str, Any]:
         """Save attachments into the current workspace's .codelet/uploads/<id>/ so the
         agent can read them by path. Returns absolute paths for prompt injection."""
-        dest = Path.cwd() / ".codelet" / "uploads" / uuid.uuid4().hex[:8]
+        dest = _ws.current() / ".codelet" / "uploads" / uuid.uuid4().hex[:8]
         dest.mkdir(parents=True, exist_ok=True)
         max_upload_bytes = 25 * 1024 * 1024
         saved = []
@@ -5113,11 +5214,11 @@ def create_app(
 
     @app.get("/api/sessions")
     def api_sessions() -> dict[str, Any]:
-        cur = os.getcwd()
+        cur = str(_ws.current())
         last_sid, last_explicit = _load_last_session_id()
         all_rows = list_sessions()
         return {
-            "project": list_project_sessions()[:20],
+            "project": list_project_sessions(_ws.current() / ".codelet")[:20],
             "global": all_rows[:20],
             "current_workspace": cur,
             "groups": list_sessions_by_workspace(current_workspace=cur, all_rows=all_rows),
@@ -5150,7 +5251,7 @@ def create_app(
                 kind=str(body.get("kind") or "cron"),
                 expr=str(body.get("expr") or ""),
                 prompt=str(body.get("prompt") or ""),
-                workspace=str(body.get("workspace") or os.getcwd()),
+                workspace=str(body.get("workspace") or _ws.current()),
                 mode=str(body.get("mode") or "auto"),
                 enabled=bool(body.get("enabled", True)),
                 missed_grace_minutes=int(body.get("missed_grace_minutes", 60)),
@@ -5185,10 +5286,11 @@ def create_app(
         return {"ok": True, "jobs": user_scheduler.list_jobs()}
 
     @app.post("/api/schedules/{job_id}/run")
-    def api_run_schedule_now(job_id: str) -> Any:
+    async def api_run_schedule_now(job_id: str) -> Any:
         job = user_scheduler.run_now(job_id)
         if job is None:
             return JSONResponse({"ok": False, "error": f"Schedule not found: {job_id}"}, status_code=404)
+        _broadcast_all({"type": "schedules_changed"})
         return {"ok": True, "job": job.to_dict(), "jobs": user_scheduler.list_jobs()}
 
     from collections import OrderedDict as _OrderedDict
@@ -5461,9 +5563,13 @@ def create_app(
         out_path.write_text(json.dumps(fork_snap, ensure_ascii=False, indent=2), encoding="utf-8")
         return {"ok": True, "session_id": new_id, "title": fork_snap["title"]}
 
+    def _viewers(request: Request) -> list[Connection]:
+        viewer = getattr(request.state, "viewer", None)
+        return [viewer] if viewer else []
+
     @app.get("/api/tools")
-    def api_tools() -> list[dict[str, str]]:
-        for conn in list(connections):
+    def api_tools(request: Request) -> list[dict[str, str]]:
+        for conn in _viewers(request):
             if conn.agent is not None:
                 return [{"name": t.name, "description": t.description} for t in conn.agent.registry.all_tools()]
         from ..tools.base import ToolRegistry
@@ -5471,16 +5577,16 @@ def create_app(
         return [{"name": t.name, "description": t.description} for t in reg.all_tools()]
 
     @app.get("/api/plugins")
-    def api_plugins() -> list[dict[str, Any]]:
+    def api_plugins(request: Request) -> list[dict[str, Any]]:
         from ..plugins.loader import list_available_plugins
-        for conn in list(connections):
+        for conn in _viewers(request):
             if conn.agent is not None:
                 return list_available_plugins(conn.agent.config.plugins, applied=conn.agent._applied_plugins)
         return list_available_plugins(settings.get("plugins") or {}, applied=None)
 
     @app.get("/api/skills")
-    def api_skills() -> list[dict[str, Any]]:
-        for conn in list(connections):
+    def api_skills(request: Request) -> list[dict[str, Any]]:
+        for conn in _viewers(request):
             if conn.agent is not None:
                 idx = conn.agent.skill_index
                 return [
@@ -5523,7 +5629,7 @@ def create_app(
         return out
 
     @app.get("/api/cockpit")
-    def api_cockpit(session_id: str = "") -> dict[str, Any]:
+    def api_cockpit(request: Request, session_id: str = "") -> dict[str, Any]:
         sid = (session_id or "").strip()
         if sid and sid != "__live__":
             ms_live = managed.get(sid) if managed is not None else None
@@ -5587,7 +5693,7 @@ def create_app(
                 "perf": hist_tele.perf_summary(),
                 "usage": shared_cockpit_store.summary(),
             }
-        for conn in list(connections):
+        for conn in _viewers(request):
             return conn._cockpit_snapshot()
         from ..plugins.builtin.cockpit import ZenMuxBalanceClient
         return {
@@ -5597,12 +5703,12 @@ def create_app(
         }
 
     @app.post("/api/cockpit/balance/refresh")
-    async def api_cockpit_balance_refresh() -> dict[str, Any]:
+    async def api_cockpit_balance_refresh(request: Request) -> dict[str, Any]:
         c = _default_config()
         from ..plugins.builtin.cockpit import ZenMuxBalanceClient
-        if connections:
+        if _viewers(request):
             last: dict[str, Any] = {}
-            for conn in list(connections):
+            for conn in _viewers(request):
                 await conn._send_cockpit(force_balance=True)
                 last = conn._cockpit_snapshot()
             return last
@@ -5611,22 +5717,22 @@ def create_app(
 
     @app.get("/api/git/changes")
     def api_git_changes() -> dict[str, Any]:
-        return _git_changes()
+        return _git_changes(_ws.current())
 
     @app.get("/api/git/diff")
     def api_git_diff(path: str = "") -> dict[str, Any]:
-        return _git_file_diff(path)
+        return _git_file_diff(path, _ws.current())
 
     @app.get("/api/panels")
-    def api_panels() -> list[dict[str, Any]]:
-        for conn in list(connections):
+    def api_panels(request: Request) -> list[dict[str, Any]]:
+        for conn in _viewers(request):
             return conn.agent.panels_state()
         return []
 
     @app.get("/api/panels/{panel_id}")
     def api_panel_data(panel_id: str, request: Request) -> dict[str, Any]:
         params = dict(request.query_params) if request.query_params else None
-        for conn in list(connections):
+        for conn in _viewers(request):
             res = conn.agent.render_panel(panel_id, params=params)
             if res is not None:
                 return res
@@ -5674,6 +5780,7 @@ def create_app(
             bg_registry=shared_bg_registry,
             on_persist_domains=_persist_sandbox_domains,
         )
+        conn.receipts = receipts
         connections.add(conn)
         conn.send({"type": "profile", **conn._profile_data()})
         conn.send({"type": "workspace", **conn._workspace_data()})

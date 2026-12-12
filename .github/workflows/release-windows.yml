@@ -75,7 +75,10 @@ jobs:
         run: |
           npm --prefix desktop ci
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          $files = @("codelet/web/static/app.js") + (@("main", "preload", "backend", "secrets", "tray", "updater") | ForEach-Object { "desktop/$_.js" })
+          $nodeTests = (Get-ChildItem -Path tests -Filter "*.test.cjs").FullName
+          node --test $nodeTests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $files = @("codelet/web/static/app.js", "codelet/web/static/delivery.js") + (@("main", "preload", "backend", "secrets", "tray", "updater") | ForEach-Object { "desktop/$_.js" })
           foreach ($f in $files) {
             node --check $f
             if ($LASTEXITCODE -ne 0) { Write-Error "syntax error in $f"; exit 1 }

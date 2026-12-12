@@ -6,6 +6,7 @@ without any network, and we assert the browser-facing frames come back.
 """
 from __future__ import annotations
 
+from pathlib import Path
 import os
 from typing import Any
 
@@ -20,7 +21,7 @@ from codelet.web.server import create_app  # noqa: E402
 
 @pytest.fixture(autouse=True)
 def _restore_cwd():
-    # set_workspace chdir's the process; keep tests isolated from each other.
+    # Keep independent tests isolated if a fixture changes the working directory.
     cwd = os.getcwd()
     yield
     os.chdir(cwd)
@@ -206,13 +207,14 @@ def test_upload_saves_files(client, tmp_path):
 
 def test_ws_set_workspace(client, tmp_path):
     (tmp_path / "proj").mkdir()
+    original = os.getcwd()
     target = str((tmp_path / "proj").resolve())
     with client.websocket_connect("/ws") as ws:
         _recv_until(ws, "workspace")
         ws.send_json({"type": "set_workspace", "path": target})
         f = _recv_until(ws, "workspace")
         assert f["cwd"] == target
-        assert os.path.samefile(os.getcwd(), target)
+        assert os.path.samefile(os.getcwd(), original)
 
 
 def test_api_plugins_and_ws_plugin_toggle(client):
@@ -309,3 +311,38 @@ def test_first_prompt_persists_immediately_generates_title_and_notifies_sidebar(
         hit_after = next(r for r in rows_after if r["id"] == sid)
         assert hit_after["title"] == "项目背景与架构梳理"
 
+
+def test_workspace_is_per_tab_including_upload_and_live_cockpit(client, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "other"
+    target.mkdir()
+    with client, client.websocket_connect("/ws") as first, client.websocket_connect("/ws") as second:
+        a = _recv_until(first, "workspace")
+        _recv_until(second, "workspace")
+        second.send_json({"type": "set_workspace", "path": str(target)})
+        b = _recv_until(second, "workspace", 30)
+        for info, folder in [(a, tmp_path), (b, target)]:
+            headers = {"X-Codelet-Connection": info["connection_id"], "X-Codelet-Session": info["session_id"]}
+            assert client.get("/api/cockpit", headers=headers).json()["session_id"] == info["session_id"]
+            r = client.post("/api/upload", files={"files": ("x.txt", b"x")}, headers=headers)
+            assert Path(r.json()["files"][0]["path"]).parents[1] == folder / ".codelet" / "uploads"
+        headers["X-Codelet-Session"] = a["session_id"]
+        assert client.post("/api/upload", files={"files": ("x", b"x")}, headers=headers).status_code == 409
+        assert Path.cwd() == tmp_path
+
+
+def test_message_receipts_are_session_bound_and_deduplicated(client, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with client.websocket_connect("/ws") as ws:
+        info = _recv_until(ws, "workspace")
+        msg = {"type": "prompt", "text": "hello", "client_message_id": "m1",
+               "workspace": info["cwd"], "session_id": info["session_id"]}
+        ws.send_json({**msg, "session_id": "other"})
+        assert _recv_until(ws, "message_rejected", 20)["reason"] == "session_changed"
+        ws.send_json(msg)
+        assert _recv_until(ws, "message_ack")["id"] == "m1"
+        _recv_until(ws, "turn_done", 40)
+        ws.send_json(msg)
+        assert _recv_until(ws, "message_ack")["duplicate"]
+        ws.send_json({**msg, "type": "message_status"})
+        assert _recv_until(ws, "message_ack")["id"] == "m1"

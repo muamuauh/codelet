@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import inspect
 import os
 import random
@@ -49,6 +50,7 @@ from .autonomy import (
 from .config import Config, PermissionMode
 from .context import ConversationContext, spill
 from .events import AgentSink, NullSink, Status
+from .llm.cancellation import StreamControl
 from .hooks.runner import HookRunner
 from .llm.base import LLMClient, LLMResponse, ToolCall
 from .llm.factory import build_client
@@ -99,13 +101,13 @@ class RichSink:
     def stream_end(self) -> None:
         self.console.print()  # terminate the streamed line
 
-    def tool_start(self, name: str, tool_input: dict[str, Any]) -> None:
+    def tool_start(self, name: str, tool_input: dict[str, Any], *, tool_use_id: str = "") -> None:
         preview = str(tool_input)
         if len(preview) > 120:
             preview = preview[:120] + "..."
         self.console.print(f"\n[dim cyan][tool: {name}][/dim cyan] {preview}")
 
-    def tool_result(self, name: str, output: str, is_error: bool) -> None:
+    def tool_result(self, name: str, output: str, is_error: bool, *, tool_use_id: str = "") -> None:
         preview = output if len(output) <= 300 else output[:300] + "..."
         status = "ERR" if is_error else "OK"
         color = "red" if is_error else "green"
@@ -318,8 +320,8 @@ class AgentLoop:
         # Optional System-1 fast decision client (e.g. TypeSafe Jev).
         self.decision_client: Any = None
         self._turn_effort_override: str | None = None
-        # Duplicate read_file dedup cache: (resolved_path, offset, limit) -> (mtime_ns, size, snippet_len)
-        self._read_file_cache: dict[tuple[str, int, int], tuple[int, int, str]] = {}
+        # Duplicate read_file dedup cache: (resolved_path, offset, limit) -> (mtime_ns, size, call ID, digest)
+        self._read_file_cache: dict[tuple[str, int, int], tuple[int, int, str, bytes]] = {}
         # Autonomy & Proactivity runtimes (all gated by self.config.autonomy toggles)
         self.autonomy_audit = AutonomyAuditLog()
         self.approval_memory = ApprovalMemory()
@@ -562,6 +564,9 @@ class AgentLoop:
                             python_path=str(getattr(self, "_workspace_python_path", "") or ""),
                         )
                         if vcmd:
+                            notify_phase = getattr(self._sink, "phase", None)
+                            if notify_phase:
+                                notify_phase("verifying")
                             self._sink.notice(f"🔎 正在运行完成前验收：{vcmd}", level="dim")
                             vres = await asyncio.to_thread(run_verification, self.workspace, vcmd)
                             self.last_ran_tests = True
@@ -598,6 +603,7 @@ class AgentLoop:
                                 )
                                 tool_rounds_since_nudge = 0
                                 continue
+                            stop_reason = "verify_failed"
                             self._sink.notice(
                                 f"⚠ 验收仍未通过（已达最大自修次数 {auto_cfg.verify_max_retries}），交回人工查看",
                                 level="warn",
@@ -1579,18 +1585,16 @@ class AgentLoop:
         limit = int(tool_input.get("limit") or 0)
         return (str(p), offset, limit)
 
-    def _is_read_still_in_context(self, marker: str) -> bool:
-        """Return True iff the earlier read's content is still present (not cleared by L1)."""
-        if not marker:
-            return False
-        for m in reversed(self.context.messages):
-            if m.get("role") != "user" or not isinstance(m.get("content"), list):
+    def _is_read_still_in_context(self, call_id: str, digest: bytes) -> bool:
+        for message in reversed(self.context.messages):
+            blocks = message.get("content")
+            if message.get("role") != "user" or not isinstance(blocks, list):
                 continue
-            for blk in m["content"]:
-                if isinstance(blk, dict) and blk.get("type") == "tool_result":
-                    text = str(blk.get("content") or "")
-                    if marker in text and not text.startswith("[cleared"):
-                        return True
+            for block in blocks:
+                if (isinstance(block, dict) and block.get("type") == "tool_result"
+                        and block.get("tool_use_id") == call_id):
+                    content = block.get("content")
+                    return isinstance(content, str) and hashlib.sha256(content.encode()).digest() == digest
         return False
 
     def _invalidate_read_cache(self, path_str: str) -> None:
@@ -1604,19 +1608,19 @@ class AgentLoop:
         for k in [k for k in self._read_file_cache if k[0] == resolved]:
             self._read_file_cache.pop(k, None)
 
-    async def _exec_with_middleware(self, name: str, tool: Any, tool_input: dict[str, Any]) -> ToolResult:
+    async def _exec_with_middleware(self, name: str, tool: Any, tool_input: dict[str, Any], *, call_id: str = "") -> ToolResult:
         """Run tool.aexecute through the plugin `wrap_tool` middleware chain."""
         async def base() -> ToolResult:
             if name == "read_file":
                 key = self._read_cache_key(tool_input)
                 if key is not None and key in self._read_file_cache:
-                    cached_mtime, cached_size, marker = self._read_file_cache[key]
+                    cached_mtime, cached_size, previous_id, digest = self._read_file_cache[key]
                     try:
                         st = Path(key[0]).stat()
                         if (
                             st.st_mtime_ns == cached_mtime
                             and st.st_size == cached_size
-                            and self._is_read_still_in_context(marker)
+                            and self._is_read_still_in_context(previous_id, digest)
                         ):
                             return ToolResult(
                                 output=(
@@ -1632,12 +1636,11 @@ class AgentLoop:
 
             if name == "read_file" and not res.is_error:
                 key = self._read_cache_key(tool_input)
-                if key is not None and len(res.output or "") >= 200:
+                if call_id and key is not None and len(res.output or "") >= 200:
                     try:
                         st = Path(key[0]).stat()
-                        # Pick a distinctive snippet from the read output to detect L1 clearing.
-                        marker = (res.output or "")[:80]
-                        self._read_file_cache[key] = (st.st_mtime_ns, st.st_size, marker)
+                        digest = hashlib.sha256(res.output.encode()).digest()
+                        self._read_file_cache[key] = (st.st_mtime_ns, st.st_size, call_id, digest)
                         if len(self._read_file_cache) > 128:
                             oldest = next(iter(self._read_file_cache))
                             self._read_file_cache.pop(oldest, None)
@@ -1673,55 +1676,66 @@ class AgentLoop:
             return response, False
 
         loop = asyncio.get_running_loop()
+        control = StreamControl()
         # Tuple queue: ("text", delta) | ("reasoning", delta) | None (sentinel)
         queue: "asyncio.Queue[tuple[str, str] | None]" = asyncio.Queue()
 
         def on_text(delta: str) -> None:
+            control.check()
             loop.call_soon_threadsafe(queue.put_nowait, ("text", delta))
 
         def on_reasoning(delta: str) -> None:
+            control.check()
             loop.call_soon_threadsafe(queue.put_nowait, ("reasoning", delta))
 
         async def call() -> LLMResponse:
             try:
-                return await asyncio.to_thread(self._chat_blocking, on_text, on_reasoning)
+                return await asyncio.to_thread(control.run, self._chat_blocking, on_text, on_reasoning)
             finally:
                 loop.call_soon_threadsafe(queue.put_nowait, None)  # end sentinel
 
         task = asyncio.create_task(call())
 
-        first = await self._spin_until_first_token(queue)
-        printed_text = False
-        emit_reasoning = getattr(self._sink, "reasoning_delta", None)
+        try:
+            first = await self._spin_until_first_token(queue)
+            printed_text = False
+            emit_reasoning = getattr(self._sink, "reasoning_delta", None)
 
-        def _emit(item: tuple[str, str]) -> None:
-            nonlocal printed_text
-            kind, chunk = item
-            if kind == "reasoning":
-                if callable(emit_reasoning):
-                    emit_reasoning(chunk)
-            else:
-                self._sink.text_delta(chunk)
-                printed_text = True
+            def _emit(item: tuple[str, str]) -> None:
+                nonlocal printed_text
+                kind, chunk = item
+                if kind == "reasoning":
+                    if callable(emit_reasoning):
+                        emit_reasoning(chunk)
+                else:
+                    self._sink.text_delta(chunk)
+                    printed_text = True
 
-        if first is not None:
-            _emit(first)
-            burst = 0
-            while True:
-                item = await queue.get()
-                if item is None:
-                    break
-                _emit(item)
-                burst += 1
-                # Yield to the event loop when draining a burst so WebSocket
-                # sender tasks flush streamed deltas live instead of buffering.
-                if not queue.empty() and burst >= 4:
-                    burst = 0
-                    await asyncio.sleep(0)
-        if printed_text:
-            self._sink.stream_end()
+            if first is not None:
+                _emit(first)
+                burst = 0
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        break
+                    _emit(item)
+                    burst += 1
+                    # Yield to the event loop when draining a burst so WebSocket
+                    # sender tasks flush streamed deltas live instead of buffering.
+                    if not queue.empty() and burst >= 4:
+                        burst = 0
+                        await asyncio.sleep(0)
+            if printed_text:
+                self._sink.stream_end()
 
-        response = await task
+            response = await task
+        finally:
+            if not task.done():
+                control.stopped.set()
+                # Closing a synchronous SDK stream may block on transport cleanup.
+                closer = asyncio.create_task(asyncio.to_thread(control.stop))
+                task.cancel()
+                await asyncio.gather(task, closer, return_exceptions=True)
         if response.usage is not None and not response.usage.get("latency_ms"):
             response.usage["latency_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
         self._record_usage(response)
@@ -1978,6 +1992,14 @@ class AgentLoop:
                     elapsed = time.monotonic() - start
                     status.update(f"[dim]{word}… ({elapsed:.0f}s)[/dim]")
 
+    def _emit_tool(self, kind: str, tool_use_id: str, *args: Any) -> None:
+        callback = getattr(self._sink, kind)
+        # Preserve third-party sinks that predate correlated tool events.
+        if "tool_use_id" in inspect.signature(callback).parameters:
+            callback(*args, tool_use_id=tool_use_id)
+        else:
+            callback(*args)
+
     def _render_response(self, response: LLMResponse, streamed: bool = False) -> None:
         for block in response.raw_content:
             if block["type"] == "text":
@@ -1985,7 +2007,7 @@ class AgentLoop:
                     continue  # already emitted live during streaming
                 self._sink.text_block(block["text"])
             elif block["type"] == "tool_use":
-                self._sink.tool_start(block["name"], block.get("input") or {})
+                self._emit_tool("tool_start", block.get("id", ""), block["name"], block.get("input") or {})
 
     async def _dispatch_parallel(self, tool_calls: list[ToolCall]) -> list[dict[str, Any]]:
         """Run all tool_use blocks concurrently; emit results in tool_use order.
@@ -2032,6 +2054,7 @@ class AgentLoop:
             pairs = [(c, res) for c in group] if isinstance(res, BaseException) else res
             for call, item in pairs:
                 if isinstance(item, BaseException):
+                    self._emit_tool("tool_result", call.id, call.name, f"Dispatcher error: {item}", True)
                     by_id[call.id] = self._error_result(call.id, f"Dispatcher error: {item}")
                 else:
                     by_id[call.id] = item
@@ -2089,11 +2112,11 @@ class AgentLoop:
         tool = self.registry.get(call.name)
         if tool is None:
             msg = f"Unknown tool '{call.name}'"
-            self._sink.tool_result(call.name, msg, True)
+            self._emit_tool("tool_result", call.id, call.name, msg, True)
             return self._error_result(call.id, msg), "unknown_tool", msg
         if call.name in self._disabled_tools:
             msg = f"Tool '{call.name}' is disabled."
-            self._sink.tool_result(call.name, msg, True)
+            self._emit_tool("tool_result", call.id, call.name, msg, True)
             return self._error_result(call.id, msg), "disabled", msg
 
         # PreToolUse hooks: may rewrite tool input or block execution.
@@ -2108,7 +2131,7 @@ class AgentLoop:
                 msg = outcome.block_reason or "PreToolUse hook blocked execution"
                 self._sink.notice(f"[hook block] {msg}", level="error")
                 msg = f"PreToolUse blocked: {msg}"
-                self._sink.tool_result(call.name, msg, True)
+                self._emit_tool("tool_result", call.id, call.name, msg, True)
                 return self._error_result(call.id, msg), "hook_blocked", msg
             if "tool_input" in outcome.overrides and isinstance(outcome.overrides["tool_input"], dict):
                 tool_input = outcome.overrides["tool_input"]
@@ -2118,7 +2141,7 @@ class AgentLoop:
         )
         if denial is not None:
             self._sink.notice(denial.output, level="error")
-            self._sink.tool_result(call.name, denial.output, True)
+            self._emit_tool("tool_result", call.id, call.name, denial.output, True)
             return self._error_result(call.id, denial.output), "permission_denied", denial.output
 
         if self._turn is not None and self._turn.read_only and not tool.is_read_only(tool_input):
@@ -2129,7 +2152,7 @@ class AgentLoop:
                    "files are off. Tell the user what you would change and ask them to confirm; "
                    "their reply turns changes back on.")
             ui_msg = f"Blocked ({self._turn.label} turn is read-only): write tool '{call.name}' skipped."
-            self._sink.tool_result(call.name, ui_msg, True)
+            self._emit_tool("tool_result", call.id, call.name, ui_msg, True)
             return self._error_result(call.id, msg), "readonly_blocked", msg
 
         # Strip any untrusted internal bypass flag from model input.
@@ -2146,7 +2169,7 @@ class AgentLoop:
         if proactive_bypass:
             if self._confirm_callback is None:
                 msg = "Sandbox bypass denied: non-interactive sessions cannot bypass the sandbox."
-                self._sink.tool_result(call.name, msg, True)
+                self._emit_tool("tool_result", call.id, call.name, msg, True)
                 return self._error_result(call.id, msg), "sandbox_bypass_denied", msg
             cmd = str(exec_input.get("command", "")).strip()
             reason = str(exec_input.get("bypass_reason", "")).strip() or "Model requested unsandboxed host execution"
@@ -2158,7 +2181,7 @@ class AgentLoop:
             if not approved:
                 self._sink.notice("sandbox bypass rejected by user", level="warn")
                 msg = "User rejected sandbox bypass request."
-                self._sink.tool_result(call.name, msg, True)
+                self._emit_tool("tool_result", call.id, call.name, msg, True)
                 return self._error_result(call.id, msg), "user_rejected", msg
             exec_input["_sandbox_bypass_approved"] = True
 
@@ -2189,11 +2212,11 @@ class AgentLoop:
                     if meta.get("source") == "supervisor_deny":
                         reason = str(meta.get("reason") or "Blocked by AI Supervisor")
                         msg = f"AI Supervisor blocked the proposed change: {reason}"
-                        self._sink.tool_result(call.name, msg, True)
+                        self._emit_tool("tool_result", call.id, call.name, msg, True)
                         return self._error_result(call.id, msg), "supervisor_denied", msg
                     self._sink.notice("rejected by user", level="warn")
                     msg = "User rejected the proposed change."
-                    self._sink.tool_result(call.name, msg, True)
+                    self._emit_tool("tool_result", call.id, call.name, msg, True)
                     return self._error_result(call.id, msg), "user_rejected", msg
 
         if not tool.is_read_only(exec_input):
@@ -2204,7 +2227,7 @@ class AgentLoop:
         started_mono = _time.perf_counter()
         self.context.record_tool_timing(call.id, started_wall)
         try:
-            result: ToolResult = await self._exec_with_middleware(call.name, tool, exec_input)
+            result: ToolResult = await self._exec_with_middleware(call.name, tool, exec_input, call_id=call.id)
         except Exception as exc:
             result = ToolResult(output=f"Tool raised: {exc}", is_error=True)
 
@@ -2277,7 +2300,7 @@ class AgentLoop:
                             level="dim",
                         )
                     try:
-                        result = await self._exec_with_middleware(call.name, tool, retry_input)
+                        result = await self._exec_with_middleware(call.name, tool, retry_input, call_id=call.id)
                     except Exception as exc:
                         result = ToolResult(output=f"Tool raised: {exc}", is_error=True)
         # Mask plugin secrets (e.g. a bash `env` dump) before the output reaches the UI,
@@ -2297,7 +2320,7 @@ class AgentLoop:
                 + f"\n\n[... {omitted:,} chars omitted in UI preview ...]\n\n"
                 + ui_output[-24_576:]
             )
-        self._sink.tool_result(call.name, ui_output, result.is_error)
+        self._emit_tool("tool_result", call.id, call.name, ui_output, result.is_error)
         if not result.is_error:
             if call.name == "todo_write":
                 emit_todos = getattr(self._sink, "todos_updated", None)

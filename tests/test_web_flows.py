@@ -170,3 +170,29 @@ def test_auto_mode_switch_skips_approval(monkeypatch, tmp_path):
     assert not any(f["type"] == "permission_request" for f in frames)
     assert any(f["type"] == "tool_result" and not f["is_error"] for f in frames)
     assert (tmp_path / "auto.txt").read_text() == "auto"
+
+def test_reattached_session_routes_pending_approval_and_completion(monkeypatch, tmp_path):
+    client = _client(monkeypatch, tmp_path, [_tool_use(1, str(tmp_path / "ok.txt"), "ok"), _text("done")])
+
+    def until(ws, kind):
+        for _ in range(40):
+            frame = ws.receive_json()
+            if frame["type"] == kind:
+                return frame
+        raise AssertionError(kind)
+
+    with client, client.websocket_connect("/ws") as origin, client.websocket_connect("/ws") as viewer:
+        sid = until(origin, "workspace")["session_id"]
+        origin.send_json({"type": "set_mode", "mode": "ask"})
+        origin.send_json({"type": "prompt", "text": "write"})
+        assert until(origin, "tool_start")["tool_use_id"] == "w1"
+        request = until(origin, "permission_request")
+        origin.send_json({"type": "new_conversation"})
+        until(origin, "cleared")
+        viewer.send_json({"type": "resume", "id": sid})
+        live = until(viewer, "resumed")["live_events"]
+        assert any(e.get("id") == request["id"] for e in live)
+        viewer.send_json({"type": "approve", "id": request["id"]})
+        assert until(viewer, "tool_result")["tool_use_id"] == "w1"
+        assert not until(viewer, "turn_done")["failed"]
+        assert (tmp_path / "ok.txt").read_text() == "ok"

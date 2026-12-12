@@ -7,6 +7,15 @@ const scroller = $("scroller");
 
 let ws = null, current = null, busy = false, activeSession = null, attachments = [], btwAttachments = [];
 let autoResumeDone = false, wsHandshakeReady = false, lastSessionsPayload = null;
+let connectionId = "", activeWorkspace = "", resumingId = "";
+function workspaceFetch(url, init = {}) {
+  if (!connectionId || !String(url).startsWith("/api/")) return fetch(url, init);
+  const headers = new Headers(init.headers);
+  headers.set("X-Codelet-Connection", connectionId);
+  if (activeSession) headers.set("X-Codelet-Session", activeSession);
+  return fetch(url, { ...init, headers });
+}
+
 function rememberLastSession(id) {
   try {
     if (id) localStorage.setItem("codelet_last_session", String(id));
@@ -50,7 +59,6 @@ function tryAutoResumeLastSession() {
     targetId = s.managed[0].id;
   }
   if (targetId) {
-    activeSession = targetId;
     rememberLastSession(targetId);
     send({ type: "resume", id: targetId });
     highlight();
@@ -575,6 +583,12 @@ const fmtMs = (ms) => {
 const fmtUsd = (v) => (v == null ? "n/a" : "$" + Number(v).toFixed(v >= 1 ? 2 : 4));
 const atBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 24;
 let autoFollow = true;
+let unreadSteps = 0;
+function countUnreadStep() {
+  if (autoFollow) return;
+  unreadSteps++;
+  updateScrollBottomBtn(scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight);
+}
 let scrollRaf = 0;
 let _lastScrollTop = 0;
 let _userScrollLockUntil = 0;
@@ -595,6 +609,7 @@ function _pauseAutoFollow(lockMs = 450) {
 
 function scroll(force = false) {
   if (force) {
+    unreadSteps = 0;
     autoFollow = true;
     _userScrollLockUntil = 0;
   }
@@ -923,7 +938,7 @@ function addMessage(role, { ts = null, container = null } = {}) {
   msg.appendChild(avatar);
   const body = el("div", "body");
   const head = el("div", "msg-head");
-  head.appendChild(el("div", "who", role === "assistant" ? assistantName() : "You"));
+  head.appendChild(el("div", "who", role === "assistant" ? assistantName() : (currentLang === "en" ? "You" : "你")));
   const tsSec = ts === null ? Date.now() / 1000 : Number(ts || 0);
   const timeEl = el("span", "msg-time mono");
   if (tsSec > 0) {
@@ -964,6 +979,10 @@ function addMessage(role, { ts = null, container = null } = {}) {
     editBtn.type = "button";
     editBtn.title = currentLang === "en" ? "Load into composer to edit & resend" : "填回输入框编辑并重发";
     editBtn.onclick = () => {
+      if ($("input").value.trim() || attachments.length) {
+        showToast(currentLang === "en" ? "Save your current draft first" : "请先处理当前草稿", { level: "warn" });
+        return;
+      }
       const inp = $("input");
       if (!inp) return;
       const rawTxt = (entry.bubble && entry.bubble.childNodes[0] && entry.bubble.childNodes[0].nodeType === 3)
@@ -1058,7 +1077,7 @@ function _ensureLiveThinkTicker(a) {
       a._thinkTimer = 0;
       return;
     }
-    _refreshLiveThinkingStats(a);
+    if (!document.hidden) _refreshLiveThinkingStats(a);
   }, 500);
 }
 
@@ -1092,6 +1111,10 @@ function ensureTrace(a, { open = true, running = true } = {}) {
   // Always place the execution trace ABOVE the final answer bubble.
   a.body.insertBefore(d, a.bubble);
   a.traceEl = d;
+  sum.addEventListener("click", () => {
+    a.traceTouched = true;
+    a.keepTrace = !d.open;
+  });
   a.traceSteps = steps;
   a.traceLabel = lbl;
   a.traceMeta = meta;
@@ -1116,7 +1139,8 @@ function updateTraceSummary(a, { done = false, cancelled = false, showDuration =
   const parts = [];
   if (!done) {
     if (a.toolCount > 0) {
-      parts.push(`正在执行 · 已调用 ${a.toolCount} 个工具`);
+      const running = [...(a._openTools?.values() || [])].reduce((n, cards) => n + cards.length, 0);
+      parts.push((currentLang === "en" ? "Tools finished " : "工具已结束 ") + (a.toolCount - running) + "/" + a.toolCount);
       if (toolsSummary) parts.push(`(${toolsSummary})`);
     } else if (a.thinkCount > 0) {
       parts.push("正在思考…");
@@ -1234,7 +1258,7 @@ function appendTraceThinking(a, text, { streaming = false } = {}) {
   }
 }
 
-function appendToolCard(a, { name, input, output = "", is_error = false, status = "running", startedAt = 0, durationMs = null }) {
+function appendToolCard(a, { name, input, tool_use_id = "", output = "", is_error = false, status = "running", startedAt = 0, durationMs = null }) {
   ensureTrace(a, { open: !a.finalized, running: !a.finalized });
   const isRunning = status === "running";
   const card = el("div", "tool" + (isRunning ? " is-running" : ""));
@@ -1264,18 +1288,28 @@ function appendToolCard(a, { name, input, output = "", is_error = false, status 
   head.appendChild(ttime);
 
   const badgeCls = isRunning ? "run" : (is_error ? "err" : "ok");
-  const badgeTxt = isRunning ? "running" : (is_error ? "error" : "ok");
+  const badgeTxt = toolBadge(isRunning, is_error);
   head.appendChild(el("span", `badge ${badgeCls}`, badgeTxt));
-  head.onclick = () => card.classList.toggle("open");
+  head.setAttribute("role", "button");
+  head.tabIndex = 0;
+  head.setAttribute("aria-expanded", String(is_error));
+  head.onclick = () => {
+    const expanded = card.classList.toggle("open");
+    head.setAttribute("aria-expanded", String(expanded));
+    if (expanded) a.keepTrace = true;
+  };
+  head.onkeydown = e => {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); head.click(); }
+  };
   const tbody = el("div", "tbody");
   if (input && typeof input === "object" && Object.keys(input).length > 0) {
-    tbody.appendChild(el("div", "t-sec-lbl", "Input"));
+    tbody.appendChild(el("div", "t-sec-lbl", currentLang === "en" ? "Input" : "输入"));
     tbody.appendChild(el("div", "args", JSON.stringify(input, null, 2)));
   }
   if (output) {
     const outHead = el("div", "t-sec-head");
-    outHead.appendChild(el("div", "t-sec-lbl", "Output"));
-    const outCopy = el("button", "t-copy-btn", "Copy");
+    outHead.appendChild(el("div", "t-sec-lbl", currentLang === "en" ? "Output" : "输出"));
+    const outCopy = el("button", "t-copy-btn", currentLang === "en" ? "Copy" : "复制");
     outCopy.type = "button";
     outCopy.onclick = (e) => { e.stopPropagation(); copyText(output, outCopy, false); };
     outHead.appendChild(outCopy);
@@ -1285,6 +1319,7 @@ function appendToolCard(a, { name, input, output = "", is_error = false, status 
   card.appendChild(head);
   card.appendChild(tbody);
   card._name = name;
+  if (tool_use_id) card.dataset.toolUseId = tool_use_id;
   card._done = !isRunning;
   card._tbody = tbody;
   card._startedMs = startedMs;
@@ -1295,9 +1330,10 @@ function appendToolCard(a, { name, input, output = "", is_error = false, status 
   a.toolNames.push(name || "?");
   if (isRunning) {
     if (!a._openTools) a._openTools = new Map();
-    const q = a._openTools.get(name) || [];
+    const key = tool_use_id || name;
+    const q = a._openTools.get(key) || [];
     q.push(card);
-    a._openTools.set(name, q);
+    a._openTools.set(key, q);
   }
   if (is_error) a.errCount += 1;
   return card;
@@ -1322,6 +1358,15 @@ function appendMsgCostBadge(a, turnCost) {
 function finalizeAssistantTurn(a, { cancelled = false, mode = "", turnCost = 0 } = {}) {
   if (!a || a.finalized) return;
   a.finalized = true;
+  for (const group of a._openTools?.values() || []) {
+    for (const card of group) {
+      card.classList.remove("is-running");
+      const badge = card.querySelector(".badge");
+      badge.className = "badge";
+      badge.textContent = currentLang === "en" ? "Stopped" : "已停止";
+    }
+  }
+  a._openTools?.clear();
   a.activeThinkBody = null;
   clearThinking(a);
   const hasFinalText = Boolean((a.text || "").trim());
@@ -1329,7 +1374,10 @@ function finalizeAssistantTurn(a, { cancelled = false, mode = "", turnCost = 0 }
   if (a.traceEl) {
     updateTraceSummary(a, { done: true, cancelled, showDuration: true });
     // Collapse thinking & tool calls automatically once the final answer is ready.
-    a.traceEl.open = !hasFinalText || cancelled;
+    const selected = window.getSelection();
+    const reading = selected && !selected.isCollapsed && a.traceEl.contains(selected.anchorNode);
+    if (a.errCount > 0 || cancelled) a.traceEl.open = true;
+    else if (!a.traceTouched && !a.keepTrace && !reading) a.traceEl.open = !hasFinalText;
   }
   if (!cancelled && turnCost > 0) {
     appendMsgCostBadge(a, turnCost);
@@ -1348,7 +1396,11 @@ function render(ev) {
     case "workspace": return onWorkspace(ev);
     case "cleared":
       setCompactingState(false);
-      transcript.innerHTML = ""; current = null; activeSession = null;
+      transcript.innerHTML = ""; current = null;
+      saveDraft();
+      if (activeSession && attachments.length) stagedFiles.set(activeSession, attachments);
+      activeSession = null;
+      $("input").value = ""; attachments = [];
       if (typeof activeQuestionCards !== "undefined") activeQuestionCards.clear();
       historyViewMode = "flat";
       resetHistoryDays();
@@ -1366,9 +1418,31 @@ function render(ev) {
       toggleEmpty(); highlight(); renderCockpitToolbar();
       return;
     case "plan": return onPlanFrame(ev);
+    case "message_rejected":
+    case "message_ack": {
+      const item = delivery.settle(ev);
+      if (!item) {
+        if (ev.type === "message_rejected") showToast(currentLang === "en" ? "Session changed" : "会话已切换，请重试", { level: "warn" });
+        return;
+      }
+      if (ev.type === "message_ack" && activeSession === item.sessionId && !item.text.startsWith("/")) unsavedChat = false;
+      if (ev.type === "message_rejected") {
+        item.preview?.remove();
+        item.preview = null;
+        item.needsRetry = true;
+        showToast(currentLang === "en" ? "Message unconfirmed. Kept in its queue." : "消息未确认，已保留在原会话队列", { level: "warn" });
+        if (activeSession === item.sessionId && ev.reason !== "busy") setBusy(false);
+      } else if (item.draftKey) {
+        try {
+          if (localStorage.getItem(item.draftKey) === item.draftText) localStorage.removeItem(item.draftKey);
+        } catch (_) {}
+      }
+      renderQueueTray();
+      return;
+    }
     case "sessions_changed":
-      if (ev.active_session_id) {
-        activeSession = ev.active_session_id;
+      if (ev.active_session_id && !resumingId && (!activeSession || activeSession === ev.active_session_id)) {
+        selectConversation(ev.active_session_id, activeWorkspace);
         rememberLastSession(activeSession);
       }
       if (Array.isArray(ev.running_sessions)) syncRunningSessions(ev.running_sessions);
@@ -1423,17 +1497,20 @@ function render(ev) {
     }
     case "thinking": return onThinking(ev.on);
     case "reasoning_delta": {
+      setTurnPhase("thinking");
       const a = ensureAssistant(); clearThinking(a);
       _bumpLiveTokens(a, ev.text || "");
       appendTraceThinking(a, ev.text || "", { streaming: true });
       return;
     }
     case "text_delta": {
+      setTurnPhase("writing");
       const a = ensureAssistant(); clearThinking(a);
       flushTraceThinking(a);
       _bumpLiveTokens(a, ev.text || "");
       a.activeThinkBody = null;
       a.text += ev.text;
+      if (a.text === ev.text) countUnreadStep();
       a.bubble.classList.remove("empty-bubble");
       scheduleAssistantMarkdown(a);
       return;
@@ -1444,6 +1521,8 @@ function render(ev) {
       return;
     }
     case "tool_start": {
+      countUnreadStep();
+      setTurnPhase("tools");
       const a = ensureAssistant(); clearThinking(a);
       flushTraceThinking(a);
       flushAssistantMarkdown(a);
@@ -1455,8 +1534,8 @@ function render(ev) {
         a.bubble.innerHTML = "";
         a.bubble.classList.add("empty-bubble");
       }
-      appendToolCard(a, { name: ev.name, input: ev.input || {}, status: "running", startedAt: ev.ts || 0 });
-      if (a.traceEl) a.traceEl.open = true;
+      appendToolCard(a, { name: ev.name, tool_use_id: ev.tool_use_id, input: ev.input || {}, status: "running", startedAt: ev.ts || 0 });
+      if (a.traceEl && !a.traceTouched) a.traceEl.open = true;
       updateTraceSummary(a, { done: false });
       if (atBottom()) scroll();
       return;
@@ -1464,11 +1543,12 @@ function render(ev) {
     case "tool_result": {
       const a = ensureAssistant();
       let card = null;
-      const q = a._openTools?.get(ev.name);
+      const key = ev.tool_use_id || ev.name;
+      const q = a._openTools?.get(key);
       if (q && q.length) {
         card = q.pop();
-        if (!q.length) a._openTools.delete(ev.name);
-      } else {
+        if (!q.length) a._openTools.delete(key);
+      } else if (!ev.tool_use_id) {
         const scope = a.traceSteps || a.body;
         card = [...scope.querySelectorAll(".tool")].reverse().find((c) => c._name === ev.name && !c._done) || null;
       }
@@ -1483,11 +1563,12 @@ function render(ev) {
         }
         const badge = card.querySelector(".badge");
         badge.className = "badge " + (ev.is_error ? "err" : "ok");
-        badge.textContent = ev.is_error ? "error" : "ok";
+        badge.textContent = toolBadge(false, ev.is_error);
+        badge.classList.add("just-done");
         if (ev.output) {
           const outHead = el("div", "t-sec-head");
-          outHead.appendChild(el("div", "t-sec-lbl", "Output"));
-          const outCopy = el("button", "t-copy-btn", "Copy");
+          outHead.appendChild(el("div", "t-sec-lbl", currentLang === "en" ? "Output" : "输出"));
+          const outCopy = el("button", "t-copy-btn", currentLang === "en" ? "Copy" : "复制");
           outCopy.type = "button";
           outCopy.onclick = (e) => { e.stopPropagation(); copyText(ev.output, outCopy, false); };
           outHead.appendChild(outCopy);
@@ -1496,6 +1577,8 @@ function render(ev) {
         }
         if (ev.is_error) {
           card.classList.add("open");
+          card.querySelector('[role="button"]')?.setAttribute("aria-expanded", "true");
+          if (a.traceEl) a.traceEl.open = true;
           a.errCount += 1;
         }
       }
@@ -1509,6 +1592,7 @@ function render(ev) {
     case "compact_start":
       setCompactingState(true, ev);
       setBusy(true);
+      setTurnPhase("compacting");
       return;
     case "compact_done":
       onCompactDone(ev);
@@ -1537,7 +1621,7 @@ function render(ev) {
       if (atBottom()) scroll();
       return;
     }
-    case "permission_request": return showDiff(ev);
+    case "permission_request": setTurnPhase("waiting"); return showDiff(ev);
     case "bg_permission_request": {
       if (typeof _enqueueBgApproval === "function") _enqueueBgApproval(ev);
       return;
@@ -1558,8 +1642,8 @@ function render(ev) {
       if (typeof attachInlineCheckpoint === "function") attachInlineCheckpoint(ev.checkpoint || ev);
       return;
     }
-    case "user_question": return showUserQuestion(ev);
-    case "user_question_resolved": return onUserQuestionResolved(ev);
+    case "user_question": setTurnPhase("waiting"); return showUserQuestion(ev);
+    case "user_question_resolved": if (busy) setTurnPhase("tools"); return onUserQuestionResolved(ev);
     case "question_expired": return onQuestionExpired(ev);
     case "pong": return;
     case "telemetry": return onTelemetry(ev);
@@ -1582,13 +1666,18 @@ function render(ev) {
         appendPauseBanner(ev);
       }
       if (atBottom()) scroll();
-      if (typeof handleTurnFinishedQueue === "function") {
-        handleTurnFinishedQueue(ev.type === "turn_cancelled");
-      }
+      if (ev.type === "turn_done") handleTurnFinishedQueue(ev.cancelled || ev.failed);
       return;
     }
+    case "phase":
+      if (Object.hasOwn(phaseLabels, ev.name)) setTurnPhase(ev.name);
+      return;
+    case "resume_finished":
+      if (resumingId === ev.target) resumingId = "";
+      return;
     case "resumed": return onResumed(ev);
     case "error": {
+      resumingId = "";
       if (current) { flushAssistantMarkdown(current); finalizeAssistantTurn(current, { cancelled: true }); }
       if (isCompacting) setCompactingState(false);
       appendTransientNote(el("div", "note error", ev.message));
@@ -1681,13 +1770,14 @@ function appendCostLimitBanner(turnCost, limitUsd) {
 }
 
 function onThinking(on) {
+  if (on) setTurnPhase("pending");
   const a = ensureAssistant();
   if (on) {
     if (!a.startedAt) a.startedAt = Date.now();
     let row = a.body.querySelector(".thinking");
     if (!row) {
       row = el("div", "thinking");
-      row.appendChild(el("span", "thinking-lbl", "thinking"));
+      row.appendChild(el("span", "thinking-lbl", currentLang === "en" ? "thinking" : "思考中"));
       row.appendChild(el("span", "thinking-stats mono", ""));
       a.body.appendChild(row);
     }
@@ -2225,16 +2315,62 @@ function renderInspectorAddMenu() {
   menu.appendChild(foot);
 }
 
+// Width is computed from the saved pane sizes, including after a drag or zoom.
+let compactLeft = false;
+function syncPaneLayout() {
+  const app = $("app"), css = getComputedStyle(app);
+  const left = parseFloat(css.getPropertyValue("--side-w")) || 284;
+  const right = parseFloat(css.getPropertyValue("--insp-w")) || 428;
+  const narrow = app.clientWidth <= Math.max(860, left + 525);
+  if (compactLeft !== narrow) {
+    app.classList.toggle("side-collapsed", narrow || localStorage.getItem("codelet_side_collapsed") === "1");
+    compactLeft = narrow;
+  }
+  const used = app.classList.contains("side-collapsed") ? 0 : left + 5;
+  app.classList.toggle("overlay-left", narrow);
+  app.classList.toggle("overlay-right", narrow || app.clientWidth - used - right - 5 < 520);
+  $("sidebar").inert = app.classList.contains("side-collapsed");
+  $("inspector").inert = !app.classList.contains("insp-open");
+  $("toggle-sidebar").setAttribute("aria-expanded", String(!$("sidebar").inert));
+  $("toggle-inspector").setAttribute("aria-expanded", String(!$("inspector").inert));
+}
+function dismissDrawer() {
+  const app = $("app");
+  if (app.matches(".overlay-right.insp-open")) {
+    closeInspector();
+    $("toggle-inspector").focus();
+  } else if (app.matches(".overlay-left:not(.side-collapsed)")) {
+    app.classList.add("side-collapsed");
+    $("toggle-sidebar").focus();
+  } else return false;
+  syncPaneLayout();
+  return true;
+}
+$("drawer-shade").addEventListener("click", dismissDrawer);
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape" && !document.querySelector(".modal:not(.hidden), .popover:not(.hidden)") && dismissDrawer()) {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }
+}, true);
+window.addEventListener("resize", syncPaneLayout);
+document.addEventListener("visibilitychange", () => {
+  document.documentElement.classList.toggle("page-hidden", document.hidden);
+});
+
 function openInspector(tab) {
   const target = tab || (openInspectorTabs.includes(activeInspectorTab) ? activeInspectorTab : (openInspectorTabs[0] || "cockpit"));
   ensureInspectorTabOpen(target);
   $("app").classList.add("insp-open");
+  if (compactLeft) $("app").classList.add("side-collapsed");
+  syncPaneLayout();
   $("toggle-inspector").classList.add("active");
   try { localStorage.setItem("codelet_insp_open", "1"); } catch (_) {}
   switchInspectorTab(target);
 }
 function closeInspector() {
   $("app").classList.remove("insp-open");
+  syncPaneLayout();
   $("toggle-inspector").classList.remove("active");
   closeInspectorAddMenu();
   stopPluginPanelRefresh();
@@ -3118,7 +3254,8 @@ let cockpitPollTimer = null;
 function onCockpit(ev, { fromHistory = false, forceRender = false } = {}) {
   if (!fromHistory && !ev?.viewing_history && ev?.session_id) {
     const changed = activeSession !== ev.session_id;
-    activeSession = ev.session_id;
+    if (resumingId || (activeSession && changed)) return;
+    selectConversation(ev.session_id, activeWorkspace);
     if (cockpitViewSession === activeSession) cockpitViewSession = "__live__";
     if (changed) { highlight(); renderCockpitToolbar(); }
   }
@@ -3658,7 +3795,7 @@ async function uploadBtwFiles(fileList) {
   files.forEach((f) => fd.append("files", f));
   const locals = files.map((f) => ({ is_image: f.type.startsWith("image/"), url: trackBlobUrl(f) }));
   let res;
-  try { res = await (await fetch("/api/upload", { method: "POST", body: fd })).json(); }
+  try { res = await (await workspaceFetch("/api/upload", { method: "POST", body: fd })).json(); }
   catch (_) {
     const box = $("btw-messages");
     box?.appendChild(el("div", "note error", "upload failed"));
@@ -3689,7 +3826,7 @@ function renderBtwAttachments() {
 function sendBtwQuestion(q, atts = []) {
   atts.forEach((a) => { if (a.path && a.url) btwLocalUrls.set(a.path, a.url); });
   send({
-    type: "btw_ask",
+    type: "btw_ask", session_id: activeSession, workspace: activeWorkspace,
     text: q,
     include_context: $("btw-ctx").checked,
     attachments: atts.map((a) => ({ name: a.name, path: a.path, is_image: Boolean(a.is_image) })),
@@ -4279,6 +4416,10 @@ function applyWorkspaceUiState(st) {
   }
 }
 function onWorkspace(ev) {
+  connectionId = ev.connection_id || connectionId;
+  if (resumingId && resumingId !== "__switch__" && ev.session_id !== resumingId) return;
+  if (ev.session_id) selectConversation(ev.session_id, ev.cwd, Boolean(ev.fresh));
+  if (resumingId === "__switch__") resumingId = "";
   const name = ev.name || ev.cwd;
   $("ws-name").textContent = name;
   $("ws-chip").title = ev.cwd;
@@ -4325,7 +4466,7 @@ function hydrateTraceSteps(b, steps) {
     else if (st.type === "note" && st.text) appendTraceNote(b, st.text);
     else if (st.type === "tool") {
       appendToolCard(b, {
-        name: st.name,
+        name: st.name, tool_use_id: st.tool_use_id,
         input: st.input || {},
         output: st.output || "",
         is_error: Boolean(st.is_error),
@@ -4439,10 +4580,14 @@ function trackBlobUrl(file) {
   return url;
 }
 function revokeAllBlobUrls() {
+  const retained = new Set([...attachments, ..._uploadingChips, ...[...stagedFiles.values()].flat(),
+    ...[...delivery.queues.values()].flat().flatMap(item => item.attachments)].map(a => a.url));
   for (const url of activeBlobUrls) {
+    if (retained.has(url)) continue;
+    activeBlobUrls.delete(url);
     try { URL.revokeObjectURL(url); } catch (_) {}
   }
-  activeBlobUrls.clear();
+
 }
 function setBucketCache(key, val) {
   if (historyBucketCache.has(key)) historyBucketCache.delete(key);
@@ -4878,7 +5023,9 @@ function onResumed(ev) {
   historySessionMeta = { isManaged, multiDay, hasPastDay, totalMessages: totalMsgs };
   if (typeof resetPlanReviewState === "function") resetPlanReviewState();
   if (ev.id) {
-    activeSession = ev.id;
+    resumingId = "";
+    setTurnPhase("");
+    selectConversation(ev.id, ev.workspace || activeWorkspace);
     rememberLastSession(ev.id);
   }
   if (Array.isArray(ev.running_sessions)) syncRunningSessions(ev.running_sessions);
@@ -5036,6 +5183,7 @@ function _renderApprovalItem(ev) {
   $("modal").classList.remove("hidden");
   setTimeout(() => (isSbxRetry && blockedDomains.length > 0 ? approveDomBtn : approveBtn)?.focus(), 0);
   const decide = (ok, extra = {}) => {
+    if (busy && !_approvalQueue.length) setTurnPhase("tools");
     $("modal").classList.add("hidden");
     send({ type: ok ? "approve" : "reject", id: ev.id, ...extra });
     _approvalActive = null;
@@ -5103,6 +5251,9 @@ let wsEverConnected = false;
 function send(o) {
   if (ws && ws.readyState === 1) {
     ws.send(JSON.stringify(o));
+    if (["resume", "new_conversation", "set_workspace"].includes(o.type) && compactLeft) dismissDrawer();
+    if (o.type === "resume") resumingId = o.id;
+    if (o.type === "new_conversation" || o.type === "set_workspace") resumingId = "__switch__";
     return true;
   }
   return false;
@@ -5118,10 +5269,13 @@ function connect() {
     setConnState("on");
     const isReconnect = wsEverConnected;
     wsEverConnected = true;
+    for (const item of delivery.pending.values()) {
+      send({type: "message_status", session_id: item.sessionId, client_message_id: item.id});
+    }
     wsPingTimer = setInterval(() => {
       if (ws && ws.readyState === 1) send({ type: "ping", ts: Date.now() });
     }, 25000);
-    if (isReconnect && activeSession) {
+    if (isReconnect && activeSession && (!unsavedChat || busy)) {
       // Always re-attach activeSession after a disconnect (idle or busy) so the
       // new backend Connection never splits into an empty session; clear stale modals.
       if (typeof _dismissStaleApprovalModal === "function") _dismissStaleApprovalModal();
@@ -5129,6 +5283,7 @@ function connect() {
     }
   };
   ws.onclose = () => {
+    connectionId = "";
     stopPluginPanelRefresh();
     setConnState("wait");
     if (wsPingTimer) { clearInterval(wsPingTimer); wsPingTimer = null; }
@@ -5150,8 +5305,26 @@ function _dismissStaleApprovalModal() {
   if (m && !m.classList.contains("hidden")) m.classList.add("hidden");
   if (typeof _approvalActive !== "undefined") _approvalActive = false;
 }
+function toolBadge(running, failed) {
+  if (currentLang === "en") return running ? "Running" : failed ? "Error" : "Done";
+  return running ? "运行中" : failed ? "失败" : "完成";
+}
+const phaseLabels = {
+  pending: ["等待响应", "Waiting for response"], thinking: ["正在思考", "Thinking"],
+  writing: ["正在回复", "Writing"], tools: ["执行工具", "Running tools"],
+  waiting: ["等待确认", "Waiting for input"], stopping: ["正在停止", "Stopping"],
+  verifying: ["正在验证", "Verifying"], compacting: ["正在压缩上下文", "Compacting"],
+};
+function setTurnPhase(phase) {
+  const label = $("turn-phase");
+  if ((label.dataset.phase === "stopping" && phase) || label.dataset.phase === phase) return;
+  label.hidden = !phase;
+  label.dataset.phase = phase;
+  label.textContent = phase ? phaseLabels[phase][currentLang === "en" ? 1 : 0] : "";
+}
 function setBusy(b) {
   busy = b;
+  setTurnPhase(b ? "pending" : "");
   const btn = $("send");
   btn.classList.toggle("stop", b);
   btn.innerHTML = b ? SVG_STOP : SVG_SEND;
@@ -5218,7 +5391,10 @@ $("theme-toggle").addEventListener("click", () => {
 });
 $("toggle-sidebar").addEventListener("click", () => {
   const collapsed = $("app").classList.toggle("side-collapsed");
-  try { localStorage.setItem("codelet_side_collapsed", collapsed ? "1" : "0"); } catch (_) {}
+  if (!compactLeft) {
+    try { localStorage.setItem("codelet_side_collapsed", collapsed ? "1" : "0"); } catch (_) {}
+  }
+  syncPaneLayout();
 });
 
 // ---------- draggable pane resizers ----------
@@ -5239,6 +5415,7 @@ function syncInspectorExpandBtn() {
 function setPaneWidth(varName, px, storageKey) {
   const app = $("app");
   app.style.setProperty(varName, Math.round(px) + "px");
+  syncPaneLayout();
   if (storageKey) { try { localStorage.setItem(storageKey, String(Math.round(px))); } catch (_) {} }
   if (varName === "--insp-w") {
     syncInspectorExpandBtn();
@@ -5275,7 +5452,7 @@ function wireResizer(elId, { side, varName, storageKey, minW, maxW, defaultW }) 
         ? (app.classList.contains("insp-open") ? parseFloat(getComputedStyle(app).getPropertyValue("--insp-w")) || DEFAULT_INSP_W : 0)
         : (app.classList.contains("side-collapsed") ? 0 : parseFloat(getComputedStyle(app).getPropertyValue("--side-w")) || DEFAULT_SIDE_W);
       const viewportCap = side === "right" ? Math.floor(vw * 0.65) : maxW;
-      const availMax = Math.max(minW, Math.min(maxW, viewportCap, vw - otherW - 320));
+      const availMax = Math.max(minW, Math.min(maxW, viewportCap, vw - otherW - 530));
       const raw = side === "left" ? ev.clientX : (vw - ev.clientX);
       const clamped = Math.max(minW, Math.min(availMax, raw));
       app.style.setProperty(varName, Math.round(clamped) + "px");
@@ -5287,6 +5464,7 @@ function wireResizer(elId, { side, varName, storageKey, minW, maxW, defaultW }) 
     const onUp = () => {
       handle.classList.remove("active");
       app.classList.remove("resizing");
+      syncPaneLayout();
       const finalW = parseFloat(getComputedStyle(app).getPropertyValue(varName)) || defaultW;
       try { localStorage.setItem(storageKey, String(Math.round(finalW))); } catch (_) {}
       handle.removeEventListener("pointermove", onMove);
@@ -5336,7 +5514,11 @@ function updateScrollBottomBtn(dist) {
   if (!btn) return;
   const far = dist > 120;
   btn.classList.toggle("hidden", !far);
-  btn.classList.toggle("has-new", far && busy && !autoFollow);
+  if (autoFollow) unreadSteps = 0;
+  btn.classList.toggle("has-new", far && (busy || unreadSteps > 0) && !autoFollow);
+  btn.querySelector(".sb-new-label").textContent = unreadSteps
+    ? (currentLang === "en" ? unreadSteps + " updates" : unreadSteps + " 条新进展")
+    : (currentLang === "en" ? "New content" : "有新内容");
 }
 scroller.addEventListener("scroll", () => {
   const curTop = scroller.scrollTop;
@@ -5359,12 +5541,13 @@ scroller.addEventListener("scroll", () => {
   updateScrollBottomBtn(dist);
 }, { passive: true });
 $("scroll-bottom").addEventListener("click", () => {
+  unreadSteps = 0;
   autoFollow = true;
   _userScrollLockUntil = 0;
   _programmaticScroll = true;
   if (_smoothScrollTimer) clearTimeout(_smoothScrollTimer);
   _smoothScrollTimer = setTimeout(() => { _programmaticScroll = false; _smoothScrollTimer = 0; }, 500);
-  scroller.scrollTo({ top: scroller.scrollHeight, behavior: "smooth" });
+  scroller.scrollTo({ top: scroller.scrollHeight, behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
   const btn = $("scroll-bottom");
   btn.classList.add("hidden");
   btn.classList.remove("has-new");
@@ -5438,6 +5621,8 @@ document.addEventListener("click", (e) => {
 
 let _uploadingChips = [];
 async function uploadFiles(fileList) {
+  const sid = activeSession;
+  if (!sid || resumingId || !connectionId) return;
   const files = [...fileList];
   if (!files.length) return;
   const placeholders = files.map((f) => ({
@@ -5445,6 +5630,7 @@ async function uploadFiles(fileList) {
     is_image: f.type.startsWith("image/"),
     url: trackBlobUrl(f),
     uploading: true,
+    sid,
   }));
   _uploadingChips.push(...placeholders);
   renderAttachments();
@@ -5452,7 +5638,7 @@ async function uploadFiles(fileList) {
   files.forEach((f) => fd.append("files", f));
   let res;
   try {
-    const httpRes = await fetch("/api/upload", { method: "POST", body: fd });
+    const httpRes = await workspaceFetch("/api/upload", { method: "POST", body: fd });
     if (!httpRes.ok) throw new Error(`HTTP ${httpRes.status}`);
     res = await httpRes.json();
   } catch (err) {
@@ -5466,7 +5652,9 @@ async function uploadFiles(fileList) {
     return;
   }
   _uploadingChips = _uploadingChips.filter((p) => !placeholders.includes(p));
-  (res.files || []).forEach((sv, i) => attachments.push({ ...sv, url: placeholders[i] && placeholders[i].url }));
+  const target = sid === activeSession ? attachments : stagedFiles.get(sid) || [];
+  if (sid !== activeSession) stagedFiles.set(sid, target);
+  (res.files || []).forEach((sv, i) => target.push({ ...sv, url: placeholders[i] && placeholders[i].url }));
   renderAttachments();
 }
 function renderAttachments() {
@@ -5493,7 +5681,7 @@ function renderAttachments() {
     };
     chip.appendChild(x); box.appendChild(chip);
   });
-  _uploadingChips.forEach((p) => {
+  _uploadingChips.filter(p => p.sid === activeSession).forEach((p) => {
     const chip = el("div", "att-chip uploading");
     chip.appendChild(el("span", "att-spin"));
     chip.appendChild(el("span", null, p.name));
@@ -5580,18 +5768,47 @@ let queuedMessageBehavior = (() => {
     return "queue";
   }
 })();
-const sessionQueues = new Map();
-let pendingImmediate = null;
-let queueSeq = 0;
-
-function currentQueueKey() {
-  return activeSession || "__new__";
+const delivery = new SessionDelivery();
+let draftTimer = 0;
+const stagedFiles = new Map();
+let unsavedChat = false;
+function draftKey() {
+  return "codelet_draft_v2_" + JSON.stringify([activeWorkspace, unsavedChat ? "__new__" : activeSession]);
 }
-function getActiveQueue() {
-  const k = currentQueueKey();
-  let arr = sessionQueues.get(k);
-  if (!arr) { arr = []; sessionQueues.set(k, arr); }
-  return arr;
+function saveDraft() {
+  clearTimeout(draftTimer);
+  if (!activeSession) return;
+  const text = $("input").value, key = draftKey();
+  try {
+    if (text) localStorage.setItem(key, text);
+    else if (![...delivery.pending.values()].some(m => m.draftKey === key)) localStorage.removeItem(key);
+  } catch (_) {}
+}
+function selectConversation(id, workspace, fresh = false) {
+  if (activeSession === id && activeWorkspace === workspace) return;
+  saveDraft();
+  if (activeSession && attachments.length) stagedFiles.set(activeSession, attachments);
+  activeSession = id;
+  activeWorkspace = workspace;
+  unsavedChat = fresh;
+  attachments = stagedFiles.get(id) || [];
+  stagedFiles.delete(id);
+  const input = $("input");
+  input.value = "";
+  if (![...delivery.pending.values()].some(item => item.sessionId === id)) {
+    try { input.value = localStorage.getItem(draftKey()) || ""; } catch (_) {}
+  }
+  input.style.height = "auto";
+  if (input.value) input.style.height = Math.min(input.scrollHeight, 220) + "px";
+  renderAttachments();
+  renderQueueTray();
+}
+window.addEventListener("pagehide", saveDraft);
+function currentQueueKey() { return activeSession || "__new__"; }
+function getActiveQueue() { return delivery.queue(currentQueueKey()); }
+function newMessage(text, files) {
+  return { id: crypto.randomUUID?.() || crypto.getRandomValues(new Uint32Array(4)).join("-"), sessionId: activeSession, workspace: activeWorkspace,
+           text, attachments: files.slice() };
 }
 function applyQueueBehaviorUI(mode) {
   const norm = mode === "immediate" ? "immediate" : "queue";
@@ -5636,13 +5853,15 @@ function renderQueueTray() {
 
   const clrBtn = el("button", "queue-act-btn danger", currentLang === "en" ? "Clear" : "清空");
   clrBtn.type = "button";
-  clrBtn.onclick = () => { q.length = 0; renderQueueTray(); };
+  clrBtn.disabled = q.some(m => m.sending);
+  clrBtn.onclick = () => { q.length = 0; delivery.interrupts.delete(activeSession); renderQueueTray(); };
   head.appendChild(clrBtn);
   tray.appendChild(head);
 
   const list = el("div", "queue-list");
   q.forEach((item, idx) => {
     const row = el("div", "queue-item");
+    if (item.needsRetry) row.appendChild(el("span", "queue-att", currentLang === "en" ? "Retry" : "待重试"));
     row.appendChild(el("span", "queue-idx", `#${idx + 1}`));
     row.appendChild(el("span", "queue-text", item.text || (currentLang === "en" ? "(attachments)" : "(附件消息)")));
     if (item.attachments && item.attachments.length) {
@@ -5654,9 +5873,7 @@ function renderQueueTray() {
     nowBtn.type = "button";
     nowBtn.title = currentLang === "en" ? "Cancel current turn and send now" : "打断当前回复并立即发送";
     nowBtn.onclick = () => {
-      const i = q.findIndex((x) => x.id === item.id);
-      if (i >= 0) q.splice(i, 1);
-      renderQueueTray();
+      item.needsRetry = false;
       if (busy) triggerImmediateSend(item);
       else dispatchPayloadNow(item);
     };
@@ -5667,6 +5884,7 @@ function renderQueueTray() {
       const i = q.findIndex((x) => x.id === item.id);
       if (i >= 0) q.splice(i, 1);
       $("input").value = item.text || "";
+      saveDraft();
       $("input").style.height = "auto";
       $("input").style.height = Math.min($("input").scrollHeight, 200) + "px";
       attachments = Array.isArray(item.attachments) ? item.attachments.slice() : [];
@@ -5685,6 +5903,15 @@ function renderQueueTray() {
       renderQueueTray();
     };
 
+    if (idx > 0) {
+      const up = el("button", "queue-act-btn", "↑");
+      up.type = "button";
+      up.title = currentLang === "en" ? "Move up" : "上移";
+      up.disabled = item.sending || q[idx - 1].sending;
+      up.onclick = () => { [q[idx-1], q[idx]] = [q[idx], q[idx-1]]; renderQueueTray(); };
+      acts.appendChild(up);
+    }
+    nowBtn.disabled = editBtn.disabled = delBtn.disabled = Boolean(item.sending);
     acts.appendChild(nowBtn);
     acts.appendChild(editBtn);
     acts.appendChild(delBtn);
@@ -5693,13 +5920,21 @@ function renderQueueTray() {
   });
   tray.appendChild(list);
 }
-function dispatchPayloadNow({ text, attachments: atts = [] }) {
+function dispatchPayloadNow(item) {
+  const { text, attachments: atts = [] } = item;
+  if (resumingId || !delivery.transmit(item, activeSession, activeWorkspace, send)) {
+    if (!item.sending && !delivery.queue(item.sessionId).includes(item)) delivery.queue(item.sessionId).unshift(item);
+    renderQueueTray();
+    return;
+  }
+  renderQueueTray();
   const cleanText = String(text || "").trim();
   const list = Array.isArray(atts) ? atts : [];
   if (!cleanText && !list.length) return;
   const isSlash = cleanText.startsWith("/") && !list.length;
   if (!isSlash) {
     const b = addMessage("user");
+    item.preview = b.msg;
     b.text = cleanText || "(sent attachments)";
     b.bubble.textContent = b.text;
     if (list.length) {
@@ -5712,70 +5947,49 @@ function dispatchPayloadNow({ text, attachments: atts = [] }) {
     }
   }
   current = null;
-  if (isSlash) {
-    send({ type: "slash", line: cleanText });
-  } else {
-    setBusy(true);
-    send({ type: "prompt", text: cleanText, attachments: list.map((a) => ({ name: a.name, path: a.path, is_image: a.is_image })) });
-  }
+  if (!isSlash) setBusy(true);
   scroll(true);
 }
+function requestStop() {
+  if (resumingId || !send({ type: "cancel", session_id: activeSession, workspace: activeWorkspace })) return false;
+  setTurnPhase("stopping");
+  return true;
+}
 function triggerImmediateSend(item) {
-  pendingImmediate = {
-    sessionKey: currentQueueKey(),
-    text: item.text || "",
-    attachments: Array.isArray(item.attachments) ? item.attachments.slice() : [],
-  };
-  send({ type: "cancel" });
+  const queue = getActiveQueue();
+  if (!queue.includes(item)) queue.unshift(item);
+  if (requestStop()) delivery.interrupts.set(activeSession, item);
+  renderQueueTray();
 }
 function handleTurnFinishedQueue(wasCancelled) {
-  if (pendingImmediate && pendingImmediate.sessionKey === currentQueueKey()) {
-    const next = pendingImmediate;
-    pendingImmediate = null;
-    setTimeout(() => {
-      if (!busy && currentQueueKey() === next.sessionKey) dispatchPayloadNow(next);
-    }, 30);
-    return;
-  }
-  pendingImmediate = null;
-  if (wasCancelled) {
-    renderQueueTray();
-    return;
-  }
+  const sid = activeSession;
+  const immediate = delivery.interrupts.get(sid);
+  delivery.interrupts.delete(sid);
   const q = getActiveQueue();
-  if (q.length) {
-    const next = q.shift();
-    renderQueueTray();
-    setTimeout(() => {
-      if (!busy) dispatchPayloadNow(next);
-    }, 40);
-  }
+  const next = immediate || (!wasCancelled && q[0]);
+  if (!next || next.sending || next.needsRetry) return;
+  setTimeout(() => {
+    if (!busy && !resumingId && sid === activeSession && q.includes(next) &&
+        (immediate || q[0] === next)) dispatchPayloadNow(next);
+  }, 40);
 }
 
 function submit({ modeOverride = null, fromStopButton = false } = {}) {
   if (busy && fromStopButton) {
-    pendingImmediate = null;
-    send({ type: "cancel" });
+    delivery.interrupts.delete(activeSession);
+    requestStop();
+    return;
+  }
+  if (resumingId || !activeSession || _uploadingChips.some(p => p.sid === activeSession)) {
+    showToast(currentLang === "en" ? "Wait for the session or uploads to finish" : "请等待会话切换或附件上传完成", { level: "warn" });
     return;
   }
   const text = $("input").value.trim();
   if (!text && !attachments.length) {
-    if (busy) { pendingImmediate = null; send({ type: "cancel" }); }
+    if (busy) { delivery.interrupts.delete(activeSession); requestStop(); }
     return;
   }
   hideSlashMenu();
-
-  // `/btw` runs in the isolated Side panel without polluting main transcript or busy lock.
-  if (/^\/btw(?:\s|$)/i.test(text)) {
-    const q = text.replace(/^\/btw\s*/i, "").trim();
-    const atts = attachments.slice();
-    $("input").value = ""; $("input").style.height = "auto";
-    attachments = []; renderAttachments();
-    updateQueueSendBtn();
-    openInspector("btw");
-    if (q || atts.length) sendBtwQuestion(q, atts);
-    return;
-  }
 
   if (!ws || ws.readyState !== 1) {
     showToast(
@@ -5784,21 +5998,41 @@ function submit({ modeOverride = null, fromStopButton = false } = {}) {
     );
     return;
   }
+  // `/btw` runs in the isolated Side panel without polluting main transcript or busy lock.
+  if (/^\/btw(?:\s|$)/i.test(text)) {
+    const q = text.replace(/^\/btw\s*/i, "").trim();
+    const atts = attachments.slice();
+    $("input").value = ""; $("input").style.height = "auto";
+    attachments = []; renderAttachments();
+    saveDraft();
+    updateQueueSendBtn();
+    openInspector("btw");
+    if (q || atts.length) sendBtwQuestion(q, atts);
+    return;
+  }
+
   const atts = attachments.slice();
+  const item = newMessage(text, atts);
+  if (!busy) {
+    saveDraft();
+    item.draftKey = draftKey();
+    item.draftText = $("input").value;
+  } else clearTimeout(draftTimer);
   $("input").value = ""; $("input").style.height = "auto"; attachments = []; renderAttachments();
+  if (busy) saveDraft();
   updateQueueSendBtn();
 
   if (busy) {
     const effMode = modeOverride || queuedMessageBehavior;
     if (effMode === "immediate") {
-      triggerImmediateSend({ text, attachments: atts });
+      triggerImmediateSend(item);
     } else {
-      getActiveQueue().push({ id: ++queueSeq, text, attachments: atts });
+      getActiveQueue().push(item);
       renderQueueTray();
     }
     return;
   }
-  dispatchPayloadNow({ text, attachments: atts });
+  dispatchPayloadNow(item);
 }
 $("composer").addEventListener("submit", (e) => {
   e.preventDefault();
@@ -5836,7 +6070,8 @@ $("input").addEventListener("input", (e) => {
   e.target.style.height = Math.min(e.target.scrollHeight, 220) + "px";
   slashIdx = 0; renderSlashMenu();
   updateQueueSendBtn();
-  try { localStorage.setItem("codelet_draft_" + (activeSession || "__new__"), e.target.value); } catch (_) {}
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(saveDraft, 250);
 });
 $("btw-input")?.addEventListener("input", (e) => {
   e.target.style.height = "auto";
@@ -5889,7 +6124,7 @@ document.addEventListener("keydown", (e) => {
   }
   if ((e.ctrlKey || e.metaKey) && e.key === "." && busy) {
     e.preventDefault();
-    send({ type: "cancel" });
+    requestStop();
     return;
   }
   if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && $("modal") && !$("modal").classList.contains("hidden")) {
@@ -6003,7 +6238,7 @@ $("new-chat").addEventListener("click", () => send({ type: "new_conversation" })
 // ---------- workspace picker ----------
 let wsCurrent = "";
 async function browseTo(path) {
-  let r; try { r = await (await fetch("/api/browse?path=" + encodeURIComponent(path || ""))).json(); } catch (_) { return; }
+  let r; try { r = await (await workspaceFetch("/api/browse?path=" + encodeURIComponent(path || ""))).json(); } catch (_) { return; }
   wsCurrent = r.is_root ? "" : r.path;
   $("ws-cur").textContent = r.path; $("ws-input").value = r.is_root ? "" : r.path;
   const ul = $("ws-dirs"); ul.innerHTML = "";
@@ -6043,7 +6278,7 @@ $("ws-open").addEventListener("click", () => {
 });
 
 // ---------- left sidebar lists ----------
-async function safe(url) { try { return await (await fetch(url)).json(); } catch (_) { return null; } }
+async function safe(url) { try { return await (await workspaceFetch(url)).json(); } catch (_) { return null; } }
 function startInlineRename(li, r) {
   const titleEl = li.querySelector(".title");
   if (!titleEl || li.querySelector(".s-rename-input")) return;
@@ -6102,7 +6337,7 @@ function onManagedSessions(ev) {
     const msg = currentLang === "en"
       ? `⚠ ${a.title} (${a.owner}) needs your approval — click to open`
       : `⚠「${a.title}」（${a.owner}）需要你审批 —— 点击打开`;
-    showToast(msg, { level: "warn", onClick: () => { activeSession = a.id; send({ type: "resume", id: a.id }); highlight(); } });
+    showToast(msg, { level: "warn", onClick: () => { send({ type: "resume", id: a.id }); highlight(); } });
     try {
       if (window.Notification && Notification.permission === "granted") new Notification("codelet", { body: msg });
     } catch (_) {}
@@ -6145,7 +6380,7 @@ function buildSessionRow(r) {
     metaEl.prepend(badge);
   }
   main.appendChild(metaEl);
-  main.onclick = () => { activeSession = r.id; send({ type: "resume", id: r.id }); highlight(); };
+  main.onclick = () => { send({ type: "resume", id: r.id }); highlight(); };
   const acts = el("div", "s-acts");
   const rename = el("button", "s-btn"); rename.type = "button"; rename.innerHTML = SVG_PENCIL; rename.setAttribute("aria-label", "Rename conversation");
   rename.onclick = (e) => { e.stopPropagation(); startInlineRename(li, r); };
@@ -6173,7 +6408,7 @@ async function loadSessions() {
     groups.forEach((g) => { total += (g.sessions || []).length; });
     $("cnt-sessions").textContent = String(total);
     if (total === 0 && groups.length === 1 && !groups[0].sessions.length) {
-      ul.appendChild(el("li", "meta", "(no conversations yet)"));
+      ul.appendChild(el("li", "meta", currentLang === "en" ? "(no conversations yet)" : "暂无对话"));
       return;
     }
     const SVG_FOLDER = '<svg class="ic ws-g-ic" viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>';
@@ -6215,7 +6450,7 @@ async function loadSessions() {
 
       const subUl = el("ul", "ws-grp-list");
       if (!items.length) {
-        subUl.appendChild(el("li", "ws-grp-empty", "(no conversations in this folder)"));
+        subUl.appendChild(el("li", "ws-grp-empty", currentLang === "en" ? "(no conversations in this folder)" : "此目录暂无对话"));
       } else {
         items.forEach((r) => subUl.appendChild(buildSessionRow(r)));
       }
@@ -6229,7 +6464,7 @@ async function loadSessions() {
   }
   const rows = (s && s.project) || [];
   $("cnt-sessions").textContent = String(rows.length);
-  if (!rows.length) { ul.appendChild(el("li", "meta", "(no conversations here yet)")); tryAutoResumeLastSession(); return; }
+  if (!rows.length) { ul.appendChild(el("li", "meta", currentLang === "en" ? "(no conversations here yet)" : "暂无对话")); tryAutoResumeLastSession(); return; }
   rows.forEach((r) => ul.appendChild(buildSessionRow(r)));
   highlight();
   tryAutoResumeLastSession();
@@ -6414,7 +6649,7 @@ async function triggerQuitApp() {
   }
   const ok = await askConfirm({ title: brandText("停止 codelet 服务？"), message: "将关闭本地后端服务并断开当前页面连接。", okText: "停止服务", danger: true });
   if (!ok) return;
-  try { await fetch("/api/shutdown", { method: "POST" }); } catch (_) {}
+  try { await workspaceFetch("/api/shutdown", { method: "POST" }); } catch (_) {}
   stopPluginPanelRefresh();
   if (ws) { ws.onclose = null; ws.close(); }
   setConnState("err");
@@ -7129,7 +7364,7 @@ $("sandbox-pill")?.addEventListener("click", async () => {
   const sec = document.querySelector('[data-st-sec="sandbox"]');
   if (sec) {
     sec.open = true;
-    sec.scrollIntoView({ behavior: "smooth", block: "start" });
+    sec.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth", block: "start" });
   }
 });
 
@@ -7139,7 +7374,7 @@ $("st-sbx-save")?.addEventListener("click", async () => {
   if (btn) btn.disabled = true;
   if (fb) fb.textContent = currentLang === "en" ? "Saving…" : "正在保存…";
   try {
-    const res = await fetch("/api/settings/sandbox", {
+    const res = await workspaceFetch("/api/settings/sandbox", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(_readSandboxFormPayload()),
@@ -7168,7 +7403,7 @@ $("st-sbx-test")?.addEventListener("click", async () => {
     out.textContent = currentLang === "en" ? "Running live sandbox self-test…" : "正在运行沙盒实测（工作区写入 / 越界拦截 / 代理拦截）…";
   }
   try {
-    const res = await fetch("/api/settings/sandbox/test", {
+    const res = await workspaceFetch("/api/settings/sandbox/test", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(_readSandboxFormPayload()),
@@ -7492,7 +7727,7 @@ function openProviderEditor(profileName) {
   editor?.classList.remove("hidden");
   $("st-prov-add")?.classList.toggle("hidden", editingProfileName === "");
   renderSettingsProfiles();
-  if (editor) editor.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  if (editor) editor.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth", block: "nearest" });
 }
 
 function closeProviderEditor() {
@@ -7512,7 +7747,7 @@ async function activateProviderProfile(name) {
   const p = settingsState?.profiles?.[name];
   if (!p) return;
   try {
-    const r = await (await fetch("/api/settings/apply", {
+    const r = await (await workspaceFetch("/api/settings/apply", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -7798,7 +8033,7 @@ $("st-jev-test")?.addEventListener("click", async () => {
   if (btn) btn.disabled = true;
   setJevFeedback("正在测试快速决策模型连接…");
   try {
-    const res = await fetch("/api/settings/decision-model/test", {
+    const res = await workspaceFetch("/api/settings/decision-model/test", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(collectJevForm()),
@@ -7821,7 +8056,7 @@ $("st-jev-save")?.addEventListener("click", async () => {
   if (btn) btn.disabled = true;
   setJevFeedback("正在保存…");
   try {
-    const res = await fetch("/api/settings/decision-model", {
+    const res = await workspaceFetch("/api/settings/decision-model", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(collectJevForm()),
@@ -7859,7 +8094,7 @@ async function selectColorPalette(raw) {
   try { localStorage.setItem("codelet_palette", val); } catch (_) {}
   applyPalette(val);
   try {
-    const r = await (await fetch("/api/settings/general", {
+    const r = await (await workspaceFetch("/api/settings/general", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ color_palette: val }),
@@ -7901,7 +8136,7 @@ $("st-gen-lang")?.addEventListener("change", async () => {
   try { localStorage.setItem("codelet_lang", val); } catch (_) {}
   applyLanguage(val);
   try {
-    const r = await (await fetch("/api/settings/general", {
+    const r = await (await workspaceFetch("/api/settings/general", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ language: val }),
@@ -7919,7 +8154,7 @@ $("st-gen-queue-seg")?.addEventListener("click", async (e) => {
   const val = btn.dataset.queueMode === "immediate" ? "immediate" : "queue";
   applyQueueBehaviorUI(val);
   try {
-    const r = await (await fetch("/api/settings/general", {
+    const r = await (await workspaceFetch("/api/settings/general", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ queued_message_behavior: val }),
@@ -7942,7 +8177,7 @@ $("st-gen-close")?.addEventListener("change", async () => {
     if (api && typeof api.setDesktopPrefs === "function") {
       await api.setDesktopPrefs({ closeBehavior: val });
     }
-    const r = await (await fetch("/api/settings/general", {
+    const r = await (await workspaceFetch("/api/settings/general", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ close_behavior: val }),
@@ -8030,7 +8265,7 @@ $("st-gen-save")?.addEventListener("click", async () => {
       auto_continue: Boolean($("st-gen-auto-continue")?.checked),
       auto_continue_max: Number($("st-gen-auto-continue-max")?.value ?? 5),
     };
-    const r = await (await fetch("/api/settings/general", {
+    const r = await (await workspaceFetch("/api/settings/general", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -8051,7 +8286,7 @@ $("st-gen-save")?.addEventListener("click", async () => {
           allowed_domains: ($("st-sbx-domains")?.value || "").split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean),
           extra_write_dirs: ($("st-sbx-extra-dirs")?.value || "").split(/\n+/).map((s) => s.trim()).filter(Boolean),
         };
-        await fetch("/api/settings/sandbox", {
+        await workspaceFetch("/api/settings/sandbox", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(sbxPayload),
@@ -8083,7 +8318,7 @@ async function submitPluginConfig(name, config, okMessage, secrets = null) {
   if (resetBtn) resetBtn.disabled = true;
   setPluginFeedback("正在保存插件配置…");
   try {
-    const r = await (await fetch("/api/settings/plugin", {
+    const r = await (await workspaceFetch("/api/settings/plugin", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(secrets && Object.keys(secrets).length ? { name, config, secrets } : { name, config }),
@@ -8155,7 +8390,7 @@ $("st-prof-del")?.addEventListener("click", async () => {
   const ok = await askConfirm({ title: "删除模型提供商？", message: `确定删除配置 "${formatProfileDisplayName(target)}" 吗？（不会自动删除其他方案共享的密钥）`, okText: "删除", danger: true });
   if (!ok) return;
   try {
-    const r = await (await fetch("/api/settings/apply", {
+    const r = await (await workspaceFetch("/api/settings/apply", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ delete_profile: target }),
@@ -8184,7 +8419,7 @@ $("st-fetch-models").addEventListener("click", async () => {
   btn.disabled = true;
   setSettingsFeedback("正在从接口拉取模型列表…");
   try {
-    const r = await (await fetch("/api/settings/discover-models", {
+    const r = await (await workspaceFetch("/api/settings/discover-models", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -8259,7 +8494,7 @@ $("disc-run").addEventListener("click", async () => {
   btn.disabled = true;
   setDiscoverStatus(`正在探测文档并调用 ${discoverContext.model} 提取可用模型（可能需要数秒）…`);
   try {
-    const r = await (await fetch("/api/settings/discover-models", {
+    const r = await (await workspaceFetch("/api/settings/discover-models", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -8289,7 +8524,7 @@ $("disc-run").addEventListener("click", async () => {
 
     // If triggered right after saving a relay, immediately persist the discovered directory too
     if (discoverContext.autoSave) {
-      const saveRes = await (await fetch("/api/settings/apply", {
+      const saveRes = await (await workspaceFetch("/api/settings/apply", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -8318,7 +8553,7 @@ $("disc-run").addEventListener("click", async () => {
       "✓ " + (r.message || `已发现 ${r.models.length} 个模型`) + (discoverContext.autoSave ? "，已自动写入模型目录（可继续微调显示名称后再次保存）。" : "，请核对显示名称后点击「保存」。"),
       "ok"
     );
-    $("st-models-list").scrollIntoView({ behavior: "smooth", block: "nearest" });
+    $("st-models-list").scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth", block: "nearest" });
   } catch (err) {
     setDiscoverStatus("✕ 自动发现失败: " + err.message, "err");
   } finally {
@@ -8354,7 +8589,7 @@ $("st-test").addEventListener("click", async () => {
       api_key_env: $("st-key-env").value.trim(),
       api_key: $("st-api-key").value.trim(),
     };
-    const r = await (await fetch("/api/settings/test", {
+    const r = await (await workspaceFetch("/api/settings/test", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -8405,7 +8640,7 @@ $("st-save").addEventListener("click", async () => {
       Boolean(model) &&
       customModels.length === 0;
 
-    const r = await (await fetch("/api/settings/apply", {
+    const r = await (await workspaceFetch("/api/settings/apply", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -8548,7 +8783,7 @@ function unwrapCommentMarks(bubbleEl, cid) {
 
 function pulseEl(node) {
   if (!node) return;
-  node.scrollIntoView({ behavior: "smooth", block: "center" });
+  node.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth", block: "center" });
   node.classList.remove("flash");
   void node.offsetWidth;
   node.classList.add("flash");
@@ -9103,7 +9338,7 @@ function showUserQuestion(ev) {
     const sent = send(payload);
     if (!sent) {
       // Fallback over HTTP POST when WebSocket is transiently reconnecting.
-      fetch(`/api/questions/${encodeURIComponent(reqId)}/answer`, {
+      workspaceFetch(`/api/questions/${encodeURIComponent(reqId)}/answer`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ skipped: Boolean(skipped), answers }),
@@ -9599,13 +9834,15 @@ try {
   if (savedInspW >= 300 && savedInspW <= MAX_INSP_W) setPaneWidth("--insp-w", savedInspW);
   else syncInspectorExpandBtn();
   if (localStorage.getItem("codelet_side_collapsed") === "1") $("app").classList.add("side-collapsed");
+  syncPaneLayout();
   const savedTab = localStorage.getItem("codelet_insp_tab");
   if (savedTab) activeInspectorTab = savedTab;
-  if (localStorage.getItem("codelet_insp_open") === "1") openInspector(activeInspectorTab);
+  if (!$("app").classList.contains("overlay-right") && localStorage.getItem("codelet_insp_open") === "1") openInspector(activeInspectorTab);
 } catch (_) {
   applyTheme(null);
   applyLanguage("zh");
 }
+syncPaneLayout();
 // Sync language & color palette preference from backend settings.json on initial load
 safe("/api/settings").then((d) => {
   if (d && d.general) {
@@ -9714,7 +9951,7 @@ async function runChatSearch() {
       if (hitBucket) {
         hitBucket.open = true;
         hitBucket.dispatchEvent(new Event("toggle"));
-        hitBucket.scrollIntoView({ behavior: "smooth", block: "start" });
+        hitBucket.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth", block: "start" });
         hitBucket.classList.add("chat-search-flash");
         setTimeout(() => hitBucket.classList.remove("chat-search-flash"), 1000);
         closeChatSearch();
@@ -9723,7 +9960,7 @@ async function runChatSearch() {
       const msgs = [...transcript.querySelectorAll(".msg, .plugin-note")];
       const hitEl = msgs.find((elNode) => (elNode.textContent || "").toLowerCase().includes(needle || q.toLowerCase()));
       if (hitEl) {
-        hitEl.scrollIntoView({ behavior: "smooth", block: "center" });
+        hitEl.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth", block: "center" });
         hitEl.classList.add("chat-search-flash");
         setTimeout(() => hitEl.classList.remove("chat-search-flash"), 1000);
       }
@@ -9737,14 +9974,13 @@ async function runChatSearch() {
 async function forkActiveSession() {
   if (!activeSession) return;
   try {
-    const res = await fetch(`/api/sessions/${encodeURIComponent(activeSession)}/fork`, {
+    const res = await workspaceFetch(`/api/sessions/${encodeURIComponent(activeSession)}/fork`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({}),
     });
     const out = await res.json();
     if (out && out.ok && out.session_id) {
-      activeSession = out.session_id;
       rememberLastSession(out.session_id);
       send({ type: "resume", id: out.session_id });
       if (typeof loadSessions === "function") loadSessions();
@@ -9886,9 +10122,13 @@ function renderSchedulesList(jobs, pluginJobs = []) {
     const nextTxt = job.enabled ? _fmtSchedTime(job.next_run_at) : "已暂停";
     const status = job.last_status || (pluginOwned ? "" : "ok");
     const hasLast = pluginOwned ? job.last_run_at != null || Boolean(status) : Boolean(job.last_run_at);
-    const lastTxt = hasLast ? `${_fmtSchedTime(job.last_run_at)}${status ? ` (${status})` : ""}` : "尚未运行";
+    const stateName = currentLang === "en" ? status : ({
+      running: "运行中", queued: "已排队", waiting: "等待确认", error: "失败", ok: "完成", cancelled: "已取消"
+    })[status] || status;
+    const lastTxt = hasLast ? `${_fmtSchedTime(job.last_run_at)}${status ? ` (${stateName})` : ""}` : "尚未运行";
     meta.textContent = `下次: ${nextTxt} · 上次: ${lastTxt}`;
     card.appendChild(meta);
+    if (job.last_error) card.appendChild(el("div", "note error", job.last_error));
 
     if (pluginOwned) {
       list.appendChild(card);
@@ -9905,7 +10145,7 @@ function renderSchedulesList(jobs, pluginJobs = []) {
     runBtn.addEventListener("click", async () => {
       runBtn.disabled = true;
       try {
-        await fetch(`/api/schedules/${encodeURIComponent(job.id)}/run`, { method: "POST" });
+        await workspaceFetch(`/api/schedules/${encodeURIComponent(job.id)}/run`, { method: "POST" });
         await loadSchedules();
         if (typeof loadSessions === "function") loadSessions();
       } finally {
@@ -9920,7 +10160,7 @@ function renderSchedulesList(jobs, pluginJobs = []) {
     toggleBtn.addEventListener("click", async () => {
       toggleBtn.disabled = true;
       try {
-        await fetch(`/api/schedules/${encodeURIComponent(job.id)}`, {
+        await workspaceFetch(`/api/schedules/${encodeURIComponent(job.id)}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ enabled: !job.enabled }),
@@ -9946,7 +10186,7 @@ function renderSchedulesList(jobs, pluginJobs = []) {
       if (!ok) return;
       delBtn.disabled = true;
       try {
-        await fetch(`/api/schedules/${encodeURIComponent(job.id)}`, { method: "DELETE" });
+        await workspaceFetch(`/api/schedules/${encodeURIComponent(job.id)}`, { method: "DELETE" });
         await loadSchedules();
       } finally {
         delBtn.disabled = false;
@@ -10016,7 +10256,7 @@ $("sched-save-btn")?.addEventListener("click", async () => {
   const btn = $("sched-save-btn");
   btn.disabled = true;
   try {
-    const res = await fetch("/api/schedules", {
+    const res = await workspaceFetch("/api/schedules", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -10116,7 +10356,7 @@ async function loadAutonomyRules() {
   const box = $("st-auto-rules-list");
   if (!box) return;
   try {
-    const r = await (await fetch("/api/autonomy/rules")).json();
+    const r = await (await workspaceFetch("/api/autonomy/rules")).json();
     const rules = Array.isArray(r.rules) ? r.rules : [];
     box.innerHTML = "";
     if (!rules.length) {
@@ -10131,7 +10371,7 @@ async function loadAutonomyRules() {
       const del = el("button", "btn ghost sm", "撤销");
       del.type = "button";
       del.addEventListener("click", async () => {
-        await fetch(`/api/autonomy/rules/${encodeURIComponent(rule.id)}`, { method: "DELETE" });
+        await workspaceFetch(`/api/autonomy/rules/${encodeURIComponent(rule.id)}`, { method: "DELETE" });
         await loadAutonomyRules();
       });
       row.appendChild(info);
@@ -10148,7 +10388,7 @@ async function loadAutonomyCheckpoints() {
   const box = $("st-auto-cp-list");
   if (!box) return;
   try {
-    const r = await (await fetch("/api/autonomy/checkpoints")).json();
+    const r = await (await workspaceFetch("/api/autonomy/checkpoints")).json();
     const cps = Array.isArray(r.checkpoints) ? r.checkpoints : [];
     box.innerHTML = "";
     if (!cps.length) {
@@ -10171,7 +10411,7 @@ async function loadAutonomyCheckpoints() {
           danger: true,
         });
         if (!ok) return;
-        const res = await (await fetch("/api/autonomy/checkpoints/rollback", {
+        const res = await (await workspaceFetch("/api/autonomy/checkpoints/rollback", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ id: cp.id }),
@@ -10196,7 +10436,7 @@ $("st-auto-save")?.addEventListener("click", async () => {
   setAutonomyFeedback("正在保存自主与主动设置…");
   try {
     const payload = collectAutonomySettings();
-    const r = await (await fetch("/api/settings/autonomy", {
+    const r = await (await workspaceFetch("/api/settings/autonomy", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -10292,7 +10532,7 @@ async function loadWorkspacePulse() {
   const box = $("workspace-pulse");
   if (!box) return;
   try {
-    const r = await (await fetch("/api/autonomy/pulse")).json();
+    const r = await (await workspaceFetch("/api/autonomy/pulse")).json();
     if (!r.ok || !r.enabled || !r.pulse) {
       box.classList.add("hidden");
       box.innerHTML = "";
@@ -10378,7 +10618,7 @@ function renderReflectProposal(proposal) {
   okBtn.addEventListener("click", async () => {
     okBtn.disabled = true;
     try {
-      const r = await (await fetch("/api/autonomy/reflect/accept", {
+      const r = await (await workspaceFetch("/api/autonomy/reflect/accept", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ proposal }),
@@ -10454,7 +10694,7 @@ function renderAutonomyWatchers(watchers) {
     const del = el("button", "btn ghost sm", "删除");
     del.type = "button";
     del.addEventListener("click", async () => {
-      const r = await (await fetch(`/api/autonomy/watchers/${encodeURIComponent(w.id)}`, { method: "DELETE" })).json();
+      const r = await (await workspaceFetch(`/api/autonomy/watchers/${encodeURIComponent(w.id)}`, { method: "DELETE" })).json();
       if (r.ok) renderAutonomyWatchers(r.watchers || []);
     });
     row.appendChild(info);
@@ -10493,7 +10733,7 @@ $("st-w-save")?.addEventListener("click", async () => {
     return;
   }
   try {
-    const r = await (await fetch("/api/autonomy/watchers", {
+    const r = await (await workspaceFetch("/api/autonomy/watchers", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name, kind, path, pattern, enabled: true }),
@@ -10552,7 +10792,7 @@ function attachInlineCheckpoint(cp) {
     if (!ok) return;
     btn.disabled = true;
     try {
-      const r = await (await fetch("/api/autonomy/checkpoints/rollback", {
+      const r = await (await workspaceFetch("/api/autonomy/checkpoints/rollback", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id: cp.id }),
@@ -10609,7 +10849,7 @@ $("git-cp-btn")?.addEventListener("click", async (e) => {
   menu.innerHTML = '<div class="muted" style="padding:6px 8px;font-size:12px;">加载检查点…</div>';
   menu.classList.remove("hidden");
   try {
-    const r = await (await fetch("/api/autonomy/checkpoints")).json();
+    const r = await (await workspaceFetch("/api/autonomy/checkpoints")).json();
     const cps = (r && r.ok && Array.isArray(r.checkpoints)) ? r.checkpoints.slice(0, 6) : [];
     menu.innerHTML = "";
     if (!cps.length) {
@@ -10630,7 +10870,7 @@ $("git-cp-btn")?.addEventListener("click", async (e) => {
           danger: true,
         });
         if (!ok) return;
-        const rr = await (await fetch("/api/autonomy/checkpoints/rollback", {
+        const rr = await (await workspaceFetch("/api/autonomy/checkpoints/rollback", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ id: cp.id }),
@@ -10679,7 +10919,7 @@ $("goal-start-btn")?.addEventListener("click", async () => {
   }
   errEl?.classList.add("hidden");
   try {
-    const r = await (await fetch("/api/autonomy/goals", {
+    const r = await (await workspaceFetch("/api/autonomy/goals", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ title, prompt, budget_usd, max_turns }),
@@ -10703,7 +10943,7 @@ async function loadGoalsBoard() {
   const box = $("goals-list");
   if (!box) return;
   try {
-    const r = await (await fetch("/api/autonomy/goals")).json();
+    const r = await (await workspaceFetch("/api/autonomy/goals")).json();
     const goals = (r && r.ok && Array.isArray(r.goals)) ? r.goals : [];
     const activeCnt = goals.filter((g) => g.status === "running").length;
     const cntEl = $("tasks-goals-cnt");
@@ -10742,7 +10982,7 @@ async function loadGoalsBoard() {
         const cancelBtn = el("button", "ck-mini-btn", "取消");
         cancelBtn.type = "button";
         cancelBtn.onclick = async () => {
-          await fetch(`/api/autonomy/goals/${encodeURIComponent(g.id)}/cancel`, { method: "POST" });
+          await workspaceFetch(`/api/autonomy/goals/${encodeURIComponent(g.id)}/cancel`, { method: "POST" });
           loadGoalsBoard();
           refreshAutonomyInbox({ silent: true });
         };
@@ -10757,7 +10997,7 @@ async function loadGoalsBoard() {
 // Topbar Autonomy Inbox
 async function refreshAutonomyInbox({ silent = false } = {}) {
   try {
-    const r = await (await fetch("/api/autonomy/inbox")).json();
+    const r = await (await workspaceFetch("/api/autonomy/inbox")).json();
     if (!r || !r.ok) return;
     const serverApprovals = Array.isArray(r.pending_approvals) ? r.pending_approvals : [];
     const mergedApprovals = new Map();
@@ -10828,7 +11068,7 @@ async function refreshAutonomyInbox({ silent = false } = {}) {
         const cb = el("button", "btn ghost sm", "取消");
         cb.type = "button";
         cb.onclick = async () => {
-          await fetch(`/api/autonomy/goals/${encodeURIComponent(g.id)}/cancel`, { method: "POST" });
+          await workspaceFetch(`/api/autonomy/goals/${encodeURIComponent(g.id)}/cancel`, { method: "POST" });
           refreshAutonomyInbox();
         };
         acts.appendChild(cb);
@@ -10891,7 +11131,7 @@ document.addEventListener("click", (e) => {
 // Per-workspace Safety & Runtime Profile in General Settings
 async function loadWorkspaceProfileSettings() {
   try {
-    const r = await (await fetch("/api/workspace/profile")).json();
+    const r = await (await workspaceFetch("/api/workspace/profile")).json();
     if (!r || !r.ok) return;
     if ($("st-wsp-name")) $("st-wsp-name").textContent = r.workspace_name || "";
     const p = r.profile || {};
@@ -10906,7 +11146,7 @@ $("st-wsp-save")?.addEventListener("click", async () => {
   const fb = $("st-wsp-feedback");
   if (fb) fb.textContent = "保存中…";
   try {
-    const r = await (await fetch("/api/workspace/profile", {
+    const r = await (await workspaceFetch("/api/workspace/profile", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({

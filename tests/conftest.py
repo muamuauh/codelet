@@ -9,6 +9,7 @@ import pytest
 def _isolate_global_user_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Redirect default SessionStore and workspace_states away from ~/.codelet."""
     monkeypatch.setattr("codelet.persistence.session.SESSION_DIR", tmp_path / "_test_sessions")
+    monkeypatch.setattr("codelet.persistence.plans.PLANS_DIR", tmp_path / "_test_plans")
     try:
         import codelet.web.server  # noqa: F401
         monkeypatch.setattr(

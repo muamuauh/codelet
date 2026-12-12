@@ -42,10 +42,10 @@ class AgentSink(Protocol):
     def stream_end(self) -> None:
         """The streamed assistant line is complete (terminate it)."""
 
-    def tool_start(self, name: str, tool_input: dict[str, Any]) -> None:
+    def tool_start(self, name: str, tool_input: dict[str, Any], *, tool_use_id: str = "") -> None:
         """A tool_use block is about to run."""
 
-    def tool_result(self, name: str, output: str, is_error: bool) -> None:
+    def tool_result(self, name: str, output: str, is_error: bool, *, tool_use_id: str = "") -> None:
         """A tool finished (or a gate/hook produced an error result)."""
 
     def notice(self, message: str, *, level: str = "info") -> None:
@@ -74,8 +74,8 @@ class NullSink:
     def text_delta(self, text: str) -> None: ...
     def text_block(self, text: str) -> None: ...
     def stream_end(self) -> None: ...
-    def tool_start(self, name: str, tool_input: dict[str, Any]) -> None: ...
-    def tool_result(self, name: str, output: str, is_error: bool) -> None: ...
+    def tool_start(self, name: str, tool_input: dict[str, Any], *, tool_use_id: str = "") -> None: ...
+    def tool_result(self, name: str, output: str, is_error: bool, *, tool_use_id: str = "") -> None: ...
     def notice(self, message: str, *, level: str = "info") -> None: ...
     def reasoning_delta(self, text: str) -> None: ...
     def todos_updated(self, todos: list[dict[str, Any]]) -> None: ...
@@ -102,10 +102,10 @@ class RecordingSink(NullSink):
     def stream_end(self) -> None:
         self.events.append(("stream_end",))
 
-    def tool_start(self, name: str, tool_input: dict[str, Any]) -> None:
+    def tool_start(self, name: str, tool_input: dict[str, Any], *, tool_use_id: str = "") -> None:
         self.events.append(("tool_start", name, tool_input))
 
-    def tool_result(self, name: str, output: str, is_error: bool) -> None:
+    def tool_result(self, name: str, output: str, is_error: bool, *, tool_use_id: str = "") -> None:
         self.events.append(("tool_result", name, output, is_error))
 
     def notice(self, message: str, *, level: str = "info") -> None:

@@ -174,7 +174,7 @@ class ScheduleJob:
     created_at: float = field(default_factory=time.time)
     last_run_at: float = 0.0
     next_run_at: float = 0.0
-    last_status: str = ""           # "" | "ok" | "error" | "running"
+    last_status: str = ""           # queued / running / waiting / ok / error / cancelled
     last_error: str = ""
     run_count: int = 0
 
@@ -423,12 +423,17 @@ class UserScheduler:
         return job
 
     def mark_result(self, job_id: str, *, ok: bool, error: str = "") -> None:
+        self.mark_status(job_id, "ok" if ok else "error", error=error)
+
+    def mark_status(self, job_id: str, status: str, *, run_count: int | None = None,
+                    error: str = "") -> None:
+        """A late completion must not overwrite the state of a newer run."""
         with self._lock:
             job = self._jobs.get(job_id)
-            if job is None:
+            if job is None or (run_count is not None and job.run_count != run_count):
                 return
-            job.last_status = "ok" if ok else "error"
-            job.last_error = error[:300] if error else ""
+            job.last_status = status
+            job.last_error = error[:300]
             self.save()
 
     def _is_due(self, job: ScheduleJob, now: datetime) -> bool:

@@ -36,6 +36,7 @@ import json
 import time
 from typing import Any, Callable
 
+from .cancellation import stream_items
 from .base import LLMClient, LLMResponse, ToolCall
 
 
@@ -340,7 +341,7 @@ class OpenAICompatClient(LLMClient):
         usage: dict[str, Any] = {}
         finish = ""
 
-        for chunk in self._client.chat.completions.create(**stream_kwargs):
+        for chunk in stream_items(self._client.chat.completions.create(**stream_kwargs)):
             usage_obj = getattr(chunk, "usage", None)
             if usage_obj is not None:
                 usage = self._extract_usage(usage_obj)
