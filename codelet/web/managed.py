@@ -500,7 +500,7 @@ class ManagedSessionManager:
             snapshot = None
             if entry.get("id"):
                 with contextlib.suppress(Exception):
-                    snapshot = load_session(entry["id"])
+                    snapshot = load_session(entry["id"], lazy_archive=True)
             if snapshot is not None and snapshot.get("workspace"):
                 ws_path = Path(snapshot["workspace"])
             eff_mode = (snapshot or {}).get("permission_mode") or mode
@@ -514,6 +514,8 @@ class ManagedSessionManager:
                 agent = self._agent_factory(workspace=ws_path, mode=eff_mode, sink=sink, session=ms)
             if snapshot is not None:
                 restore_into(agent, snapshot)
+            if hasattr(agent, "context"):
+                agent.context._page_archive = True
             if hasattr(agent, "set_cache_key"):
                 agent.set_cache_key(ms.id)
             ms.agent = agent

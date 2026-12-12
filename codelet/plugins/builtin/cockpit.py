@@ -32,6 +32,7 @@ from ..base import PluginContext
 DEFAULT_BALANCE_TTL = 300  # 5 minutes
 ZENMUX_DEFAULT_BASE = "https://zenmux.ai/api/v1"
 RETENTION_DAYS = 30
+_USAGE_LOCK = threading.RLock()  # all agents can share the same JSONL file
 
 
 def default_usage_path() -> Path:
@@ -63,7 +64,8 @@ class CockpitStore:
 
     def __init__(self, path: str | Path | None = None) -> None:
         self.path = Path(path) if path is not None else default_usage_path()
-        self._lock = threading.Lock()
+        self._lock = _USAGE_LOCK
+        self._prefix = None
         self._last_prune_ts: float = 0.0
 
     def record(self, entry: dict[str, Any]) -> None:
@@ -71,9 +73,16 @@ class CockpitStore:
             with self._lock:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 row = {"ts": time.time(), **entry}
+                if self._prefix:
+                    st = self.path.stat() if self.path.is_file() else None
+                    if not st or (st.st_ino, st.st_mtime_ns, st.st_size) != self._append_target:
+                        self._prefix = None
                 with self.path.open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps(row, ensure_ascii=False) + "\n")
                 self._summary_cache = None
+                if self._prefix:
+                    st = self.path.stat()
+                    self._append_target = (st.st_ino, st.st_mtime_ns, st.st_size)
                 now_ts = time.time()
                 if (now_ts - self._last_prune_ts) >= 600.0 and self.path.stat().st_size > 1024 * 1024:
                     self._last_prune_ts = now_ts
@@ -85,62 +94,64 @@ class CockpitStore:
         import os as _os
         import tempfile as _tempfile
         cutoff = time.time() - RETENTION_DAYS * 86400
-        kept: list[str] = []
+        tmp_name = None
         try:
-            for line in self.path.read_text(encoding="utf-8", errors="replace").splitlines():
-                if not line.strip():
-                    continue
-                try:
-                    obj = json.loads(line)
-                    if float(obj.get("ts", 0)) >= cutoff:
-                        kept.append(line)
-                except (json.JSONDecodeError, TypeError, ValueError):
-                    continue
             fd, tmp_name = _tempfile.mkstemp(prefix=".cockpit_usage.", suffix=".tmp", dir=str(self.path.parent))
-            try:
-                with _os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write("\n".join(kept) + ("\n" if kept else ""))
-                _os.replace(tmp_name, self.path)
-            except OSError:
+            with _os.fdopen(fd, "w", encoding="utf-8") as out:
+                for row in self._iter_rows():
+                    try:
+                        if float(row.get("ts", 0)) >= cutoff:
+                            out.write(json.dumps(row, ensure_ascii=False) + "\n")
+                    except (TypeError, ValueError):
+                        continue
+            _os.replace(tmp_name, self.path)
+            self._prefix = self._summary_cache = None
+        except OSError:
+            if tmp_name:
                 try:
                     _os.unlink(tmp_name)
                 except OSError:
                     pass
-        except OSError:
-            pass
+
+    def _iter_rows(self, offset: int = 0):
+        with self.path.open("rb") as source:
+            source.seek(offset)
+            for line in source:
+                try:
+                    obj = json.loads(line)
+                    if isinstance(obj, dict):
+                        yield obj
+                except ValueError:
+                    continue
 
     def read_rows(self) -> list[dict[str, Any]]:
-        if not self.path.is_file():
-            return []
-        rows: list[dict[str, Any]] = []
         try:
-            with self.path.open(encoding="utf-8", errors="replace") as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        obj = json.loads(line)
-                        if isinstance(obj, dict):
-                            rows.append(obj)
-                    except json.JSONDecodeError:
-                        continue
+            return list(self._iter_rows())
         except OSError:
             return []
-        return rows
 
     def summary(self, now: float | None = None) -> dict[str, Any]:
+        with self._lock:
+            return self._summary(now)
+
+    def _summary_rows(self, offset: int):
+        try:
+            yield from self._iter_rows(offset)
+        except OSError:
+            return
+
+    def _summary(self, now: float | None) -> dict[str, Any]:
         now_ts = now if now is not None else time.time()
         now_dt = datetime.fromtimestamp(now_ts)
         today_str = now_dt.strftime("%Y-%m-%d")
 
-        cache_key: tuple[int, int, str] | None = None
+        cache_key: tuple[int, int, int, str] | None = None
         if now is None:
             try:
                 st = self.path.stat()
-                cache_key = (st.st_mtime_ns, st.st_size, today_str)
+                cache_key = (st.st_ino, st.st_mtime_ns, st.st_size, today_str)
             except OSError:
-                cache_key = (0, 0, today_str)
+                cache_key = (0, 0, 0, today_str)
             cached = getattr(self, "_summary_cache", None)
             if cached is not None and cached[0] == cache_key:
                 return copy.deepcopy(cached[1])
@@ -172,7 +183,16 @@ class CockpitStore:
             b.update(cost_provider_usd=0.0, cost_estimate_usd=0.0,
                      provider_calls=0, estimate_calls=0, unpriced_calls=0)
 
-        for row in self.read_rows():
+        offset = 0
+        if cache_key and self._prefix:
+            old, state = self._prefix
+            # Continue only after an append to this file on the same calendar day.
+            if (cache_key[:3] == self._append_target and old[0] == cache_key[0]
+                    and old[3] == today_str and old[2] < cache_key[2]):
+                offset = old[2]
+                daily_map, today_bucket, week_bucket, all_bucket, by_model = state
+
+        for row in self._summary_rows(offset):
             try:
                 ts = float(row.get("ts", 0))
             except (TypeError, ValueError):
@@ -236,6 +256,11 @@ class CockpitStore:
                 m["priced_calls"] += 1
             if src == "provider":
                 m["provider_calls"] += 1
+
+        if cache_key:
+            state = (daily_map, today_bucket, week_bucket, all_bucket, by_model)
+            self._prefix = (cache_key, copy.deepcopy(state))
+            self._append_target = cache_key[:3]
 
         for b in (today_bucket, week_bucket, all_bucket):
             for k in ("cost_usd", "cost_provider_usd", "cost_estimate_usd"):

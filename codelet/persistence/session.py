@@ -34,9 +34,12 @@ touched from this working directory" separately from the global list.
 from __future__ import annotations
 
 from .. import workspace as _ws
+from .usage import dump_usage, hydrate_usage
+from .history import ArchiveIndex
 
 import json
 import os
+import re
 import secrets
 import tempfile
 import time
@@ -180,7 +183,7 @@ def _load_archive_sidecar(path: Path) -> tuple[list[dict[str, Any]], list[float]
                 msgs.append(row["msg"])
                 ts.append(float(row.get("ts") or 0.0))
                 costs.append(float(row.get("cost") or 0.0))
-        if st is not None:
+        if st is not None and st.st_size <= 512 * 1024:
             _lru_set(_ARCHIVE_CACHE, key, (st.st_mtime_ns, st.st_size, (msgs, ts, costs)), _ARCHIVE_CACHE_MAX)
     except OSError:
         pass
@@ -226,7 +229,7 @@ class SessionStore:
         # Extra top-level snapshot fields owned by the caller, e.g. a plugin-owned
         # session's `owner` and display-only `plugin_notes`.
         self.extra: dict[str, Any] = {}
-        self._flushed_archive_count: int = _count_archive_lines(self.archive_file)
+        self._flushed_archive_count: int | None = None
 
     @property
     def path(self) -> Path:
@@ -238,8 +241,27 @@ class SessionStore:
 
     def _sync_archive_sidecar(self, agent: "AgentLoop") -> int:
         """Append only newly archived display-history entries to `{id}.archive.jsonl`."""
+        ctx = agent.context
+        disk = getattr(ctx, "_disk_archive", None)
+        if disk is not None:
+            if disk.path != self.archive_file:
+                raise ValueError("indexed archive belongs to a different session")
+            count = len(disk.entries)
+            if not ctx.archived_messages:
+                return count
+            st = disk.path.stat()
+            if (disk.size, disk.mtime) != (st.st_size, st.st_mtime_ns):
+                raise OSError("another viewer modified this archive")
+            self._flushed_archive_count = count
+        if not disk and getattr(ctx, "_page_archive", False) and self.archive_file.is_file():
+            # A second viewer may have compacted the same session after we loaded it.
+            # Do not let a stale, empty in-memory archive truncate that history.
+            raise OSError("another viewer created this archive")
+        if self._flushed_archive_count is None:
+            self._flushed_archive_count = _count_archive_lines(self.archive_file)
         arch = list(getattr(agent.context, "archived_messages", []) or [])
-        n = len(arch)
+        prefix = len(disk.entries) if disk else 0
+        n = prefix + len(arch)
         if n == 0 and not self.archive_file.is_file():
             self._flushed_archive_count = 0
             return 0
@@ -248,15 +270,20 @@ class SessionStore:
 
         if n > self._flushed_archive_count:
             self.archive_file.parent.mkdir(parents=True, exist_ok=True)
-            start = self._flushed_archive_count
+            start = self._flushed_archive_count - prefix
             with self.archive_file.open("a", encoding="utf-8") as fh:
-                for i in range(start, n):
+                for i in range(start, len(arch)):
                     row = {
                         "msg": arch[i],
                         "ts": float(arch_ts[i]) if i < len(arch_ts) else 0.0,
                         "cost": float(arch_costs[i]) if i < len(arch_costs) else 0.0,
                     }
                     fh.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+            if disk or getattr(ctx, "_page_archive", False):
+                ctx._disk_archive = ArchiveIndex.open(self.archive_file, disk)
+                ctx.archived_messages.clear()
+                ctx.archived_timestamps.clear()
+                ctx.archived_costs.clear()
             self._flushed_archive_count = n
         elif n < self._flushed_archive_count:
             # Rare reset/truncation: rewrite sidecar atomically.
@@ -307,6 +334,7 @@ class SessionStore:
             summary=summary,
             include_archived=False,
             archived_count=archived_count,
+            snapshot_path=self.path,
         )
         snapshot.update(self.extra)
         path = _write_atomic(self.path, snapshot)
@@ -335,15 +363,22 @@ def save_session(agent: "AgentLoop", store: SessionStore | None = None) -> Sessi
     return store
 
 
-def load_session(session_id: str, base_dir: Path | None = None) -> dict[str, Any]:
+def load_session(session_id: str, base_dir: Path | None = None, *, lazy_archive: bool = False,
+                 include_usage: bool = True) -> dict[str, Any]:
     """Read a snapshot dict from disk, hydrating archived display history from
     `{id}.archive.jsonl` and plugin notes from `{id}.notes.jsonl` when present
     (falling back to legacy inline arrays)."""
     base_dir = base_dir or SESSION_DIR
     path = base_dir / f"{session_id}.json"
     data = json.loads(path.read_text(encoding="utf-8"))
+    if include_usage and isinstance(data.get("telemetry"), dict):
+        hydrate_usage(path, data["telemetry"])
     arch_file = archive_path(session_id, base_dir)
-    if arch_file.is_file():
+    if lazy_archive and arch_file.is_file():
+        for key in ("archived_messages", "archived_timestamps", "archived_costs"):
+            data.pop(key, None)
+        data["_disk_archive"] = ArchiveIndex.open(arch_file)
+    elif arch_file.is_file():
         msgs, ts, costs = _load_archive_sidecar(arch_file)
         data["archived_messages"] = msgs
         data["archived_timestamps"] = ts
@@ -529,8 +564,17 @@ def delete_session(session_id: str, *, base_dir: Path | None = None,
     _SESSION_META_CACHE.pop(str(path), None)
     try:
         archive_path(session_id, base_dir).unlink(missing_ok=True)
+        archive_path(session_id, base_dir).with_suffix(".idx").unlink(missing_ok=True)
+        _ARCHIVE_CACHE.pop(str(archive_path(session_id, base_dir)), None)
     except OSError:
         pass
+    if not path.exists() and path.parent == base_dir and base_dir.is_dir():
+        for log in base_dir.glob("*.usage.*.jsonl"):
+            if re.fullmatch(re.escape(path.stem) + r"\.usage\.[0-9a-f]{16}\.jsonl", log.name):
+                try:
+                    log.unlink(missing_ok=True)
+                except OSError:
+                    pass
     n_path = notes_path(session_id, base_dir)
     try:
         n_path.unlink(missing_ok=True)
@@ -622,6 +666,7 @@ def _serialize(
     summary: str | None = None,
     include_archived: bool = True,
     archived_count: int | None = None,
+    snapshot_path: Path | None = None,
 ) -> dict[str, Any]:
     cfg = agent.config
     todos: list[dict[str, Any]] = []
@@ -664,7 +709,7 @@ def _serialize(
         "tool_timestamps": dict(getattr(agent.context, "tool_timestamps", {}) or {}),
         "archived_count": n_arch,
         "plan": getattr(agent, "plan_state", None),
-        "telemetry": _telemetry_dump(agent),
+        "telemetry": _telemetry_dump(agent, snapshot_path),
     }
     if include_archived:
         snap["archived_messages"] = arch_msgs
@@ -673,10 +718,12 @@ def _serialize(
     return snap
 
 
-def _telemetry_dump(agent: "AgentLoop") -> dict[str, Any]:
+def _telemetry_dump(agent: "AgentLoop", snapshot_path: Path | None = None) -> dict[str, Any]:
     tele = getattr(agent, "telemetry", None)
     if tele is None:
         return {}
+    if snapshot_path is not None and hasattr(tele, "_usage_journal"):
+        return dump_usage(snapshot_path, tele)
     if hasattr(tele, "to_dict"):
         return tele.to_dict()
     cum = tele.cumulative
@@ -783,6 +830,7 @@ def restore_into(agent: "AgentLoop", snapshot: dict[str, Any]) -> None:
         raw_tts = snapshot.get("tool_timestamps")
         agent.context.tool_timestamps = dict(raw_tts) if isinstance(raw_tts, dict) else {}
     if hasattr(agent.context, "archived_messages"):
+        agent.context._disk_archive = snapshot.get("_disk_archive")
         raw_arch = snapshot.get("archived_messages")
         agent.context.archived_messages = list(raw_arch) if isinstance(raw_arch, list) else []
         raw_ats = snapshot.get("archived_timestamps")

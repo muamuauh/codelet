@@ -16,6 +16,7 @@ from typing import Any
 from .persistence.session import SESSION_DIR, archive_path
 from .trajectory import TOOL_ERRORS_LOG
 from .telemetry import cache_reported, resolve_input_tokens
+from .persistence.usage import hydrate_usage
 
 DEFAULT_USAGE_LOG = Path.home() / ".codelet" / "cockpit_usage.jsonl"
 
@@ -144,6 +145,7 @@ def analyze_session_snapshot(snapshot: dict[str, Any], session_path: Path) -> di
                         })
 
     tel = snapshot.get("telemetry") if isinstance(snapshot.get("telemetry"), dict) else {}
+    hydrate_usage(session_path, tel)
     cache_hit = _cache_ratio(tel.get("turns") or [tel])
 
     return {

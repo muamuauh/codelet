@@ -162,6 +162,8 @@ class ConversationContext:
     archived_messages: list[dict[str, Any]] = field(default_factory=list)
     archived_timestamps: list[float] = field(default_factory=list)
     archived_costs: list[float] = field(default_factory=list)
+    _disk_archive: Any = field(default=None, repr=False)  # indexed prefix, Web sessions only
+    _page_archive: bool = False
     _has_explicit_cache: bool = False
     # Receives (model, usage) for LLM calls the context makes itself (L2 summaries),
     # so they show up in telemetry / spend. Wired by AgentLoop.
@@ -184,22 +186,27 @@ class ConversationContext:
         self._sync_msg_ts_len()
         live = self.messages if limit is None else self.messages[:limit]
         live_ts = self.message_timestamps[: len(live)]
-        if not self.archived_messages or not live:
-            return list(live), list(live_ts)
-        n_arch = len(self.archived_messages)
-        ts_arch = (list(self.archived_timestamps) + [0.0] * n_arch)[:n_arch]
-        return live[:1] + self.archived_messages + live[1:], live_ts[:1] + ts_arch + live_ts[1:]
+        if not live:
+            return [], []
+        prefix, times, _ = self._archive_prefix()
+        n = len(self.archived_messages)
+        times.extend((self.archived_timestamps + [0.0] * n)[:n])
+        return live[:1] + prefix + self.archived_messages + live[1:], live_ts[:1] + times + live_ts[1:]
+
+    def _archive_prefix(self) -> tuple[list, list, list]:
+        disk = self._disk_archive
+        return disk.read(0, len(disk.entries)) if disk else ([], [], [])
 
     def display_costs(self, limit: int | None = None) -> list[float]:
-        """Per-message turn spend aligned 1:1 with `display_history(limit)`."""
+        """Per-message turn spend aligned 1:1 with display_history(limit)."""
         self._sync_msg_ts_len()
-        live = self.messages if limit is None else self.messages[:limit]
-        live_c = self.message_costs[: len(live)]
-        if not self.archived_messages or not live:
-            return list(live_c)
-        n_arch = len(self.archived_messages)
-        c_arch = (list(self.archived_costs) + [0.0] * n_arch)[:n_arch]
-        return live_c[:1] + c_arch + live_c[1:]
+        live_c = self.message_costs[:limit]
+        if not live_c:
+            return []
+        _, _, costs = self._archive_prefix()
+        n = len(self.archived_messages)
+        costs.extend((self.archived_costs + [0.0] * n)[:n])
+        return live_c[:1] + costs + live_c[1:]
 
     def record_last_assistant_cost(self, cost_usd: float) -> None:
         """Attach a completed turn's spend to the latest assistant message for UI persistence."""

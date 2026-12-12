@@ -38,7 +38,7 @@ def test_session_search_and_fork_and_decision_settings_api(tmp_path: Path, monke
     sess_dir.mkdir()
     monkeypatch.setattr(sess_mod, "SESSION_DIR", sess_dir)
     import codelet.web.server as srv_mod
-    monkeypatch.setattr(srv_mod, "load_session", lambda sid: sess_mod.load_session(sid, sess_dir))
+    # The patched SESSION_DIR also covers lazy transcript reads and full fork hydration.
 
     # Write a fake session snapshot with searchable messages and notes.
     sid = "sess-search-1"

@@ -1015,6 +1015,23 @@
               </div>
             </details>
 
+            <details class="st-sec st-sec-collapsible" data-st-sec="storage" id="storage-panel">
+              <summary class="st-sec-title st-sec-sum">
+                <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+                <span data-i18n="st.storage">存储管理</span>
+              </summary>
+              <div class="st-sec-body">
+                <div id="storage-info" class="storage-info" role="status" aria-live="polite"></div>
+                <div class="storage-actions">
+                  <button type="button" class="btn" id="storage-refresh" data-i18n="st.rescan">重新扫描</button>
+                  <button type="button" class="btn" id="storage-recycle" disabled data-i18n="st.recycle">移入回收区</button>
+                  <button type="button" class="btn" id="storage-restore" disabled data-i18n="st.restore">全部恢复</button>
+                  <button type="button" class="btn" id="storage-purge" disabled data-i18n="st.purge">清空回收区</button>
+                </div>
+                <small class="muted" data-i18n="st.storage_help">仅处理已移除或原连接断开且上传超过 7 天的未发送附件。已发送附件、旧版上传和会话记录保留。清空回收区后才会释放磁盘空间。</small>
+              </div>
+            </details>
+
             <details class="st-sec st-sec-collapsible" data-st-sec="agent" open>
               <summary class="st-sec-title st-sec-sum">
                 <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>

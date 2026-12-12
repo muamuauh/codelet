@@ -346,3 +346,31 @@ def test_message_receipts_are_session_bound_and_deduplicated(client, tmp_path, m
         assert _recv_until(ws, "message_ack")["duplicate"]
         ws.send_json({**msg, "type": "message_status"})
         assert _recv_until(ws, "message_ack")["id"] == "m1"
+
+
+def test_storage_is_bound_to_viewer_and_sent_file_is_protected(client, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with client.websocket_connect("/ws") as ws:
+        info = _recv_until(ws, "workspace")
+        headers = {"X-Codelet-Connection": info["connection_id"], "X-Codelet-Session": info["session_id"]}
+        assert client.get("/api/storage").status_code == 409
+        uploads = client.post("/api/upload", headers=headers, files=[
+            ("files", ("a.txt", b"sent")), ("files", ("a.txt", b"draft")),
+        ]).json()["files"]
+        ids = [item["upload_id"] for item in uploads]
+
+        def manage(action):
+            return client.post("/api/storage", headers=headers, json={"action": action, "ids": ids}).json()["count"]
+
+        prompt = {"type": "prompt", "text": "read", "workspace": info["cwd"],
+                  "client_message_id": "file", "session_id": info["session_id"], "attachments": uploads[:1]}
+        ws.send_json(prompt)
+        assert _recv_until(ws, "message_ack", 20)["id"] == "file"
+        _recv_until(ws, "turn_done", 40)
+        assert manage("release") == 1
+        assert client.get("/api/storage", headers=headers).json()["candidates"] == ids[1:]
+        assert manage("recycle") == 1
+        ws.send_json({**prompt, "client_message_id": "missing", "attachments": uploads[1:]})
+        assert _recv_until(ws, "message_rejected", 20)["reason"] == "attachment_unavailable"
+        assert manage("restore") == 1
+        assert [Path(item["path"]).read_bytes() for item in uploads] == [b"sent", b"draft"]

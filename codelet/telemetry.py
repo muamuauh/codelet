@@ -123,7 +123,7 @@ def cost_basis(rows: "list[TurnUsage]") -> str:
     return next(iter(kinds))
 
 
-def _row_from_dict(item: Any) -> "TurnUsage | None":
+def _row_from_dict(item: Any, default_kind: str = "aux") -> "TurnUsage | None":
     if not isinstance(item, dict):
         return None
     try:
@@ -140,8 +140,10 @@ def _row_from_dict(item: Any) -> "TurnUsage | None":
             cache_write_tokens=int(item.get("cache_write_tokens") or 0),
             uncached_input_tokens=int(uncached_raw) if uncached_raw is not None else None,
             latency_ms=float(item.get("latency_ms") or 0.0),
+            ttft_ms=float(item["ttft_ms"]) if item.get("ttft_ms") is not None else None,
+            context_tokens=int(item.get("context_tokens") or 0),
             ts=float(item.get("ts") or 0.0),
-            kind=str(item.get("kind") or "aux"),
+            kind=str(item.get("kind") or default_kind),
             cost_source=str(item.get("cost_source") or ("estimate" if cost_raw is not None else "none")),
         )
     except (TypeError, ValueError):
@@ -160,6 +162,7 @@ class Telemetry:
     aux: list[TurnUsage] = field(default_factory=list)
     # "auto" | "estimate" | "provider" -- see settings.normalize_cost_source
     cost_mode: str = "auto"
+    _usage_journal: dict[str, Any] | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def cumulative(self) -> TurnUsage:
@@ -358,7 +361,7 @@ class Telemetry:
                     entry["cache_write"] = float(table["cache_write"])
                 self.pricing[model] = entry
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, include_rows: bool = True) -> dict[str, Any]:
         """Serialize full per-call telemetry + legacy summary fields for session snapshots."""
         cum = self.cumulative
         out: dict[str, Any] = {
@@ -367,9 +370,10 @@ class Telemetry:
             "cost_usd": cum.cost_usd,
             "calls": len(self.turns) + self.legacy_call_offset,
             "last_turn_start_index": self.last_turn_start_index,
-            "turns": [asdict(t) for t in self.turns],
-            "aux": [asdict(t) for t in self.aux],
         }
+        if include_rows:
+            out["turns"] = [asdict(t) for t in self.turns]
+            out["aux"] = [asdict(t) for t in self.aux]
         if self.legacy_call_offset > 0:
             out["legacy_call_offset"] = self.legacy_call_offset
         return out
@@ -381,6 +385,7 @@ class Telemetry:
         self.aux = []
         self.last_turn_start_index = 0
         self.legacy_call_offset = 0
+        self._usage_journal = None
         if not isinstance(data, dict):
             return
         for item in data.get("aux") or []:
@@ -388,36 +393,17 @@ class Telemetry:
             if row is not None:
                 self.aux.append(row)
         raw_turns = data.get("turns")
-        if isinstance(raw_turns, list) and raw_turns:
+        if isinstance(raw_turns, list) and (raw_turns or self.aux):
             for item in raw_turns:
-                if not isinstance(item, dict):
-                    continue
-                try:
-                    cost_raw = item.get("cost_usd")
-                    ttft_raw = item.get("ttft_ms")
-                    uncached_raw = item.get("uncached_input_tokens")
-                    self.turns.append(TurnUsage(
-                        input_tokens=int(item.get("input_tokens") or 0),
-                        output_tokens=int(item.get("output_tokens") or 0),
-                        cost_usd=float(cost_raw) if cost_raw is not None else None,
-                        model=str(item.get("model") or ""),
-                        cache_read_tokens=int(item.get("cache_read_tokens") or 0),
-                        cache_reported=cache_reported(item),
-                        cache_hint=str(item.get("cache_hint") or ""),
-                        cache_write_tokens=int(item.get("cache_write_tokens") or 0),
-                        uncached_input_tokens=int(uncached_raw) if uncached_raw is not None else None,
-                        latency_ms=float(item.get("latency_ms") or 0.0),
-                        ttft_ms=float(ttft_raw) if ttft_raw is not None else None,
-                        context_tokens=int(item.get("context_tokens") or 0),
-                        ts=float(item.get("ts") or 0.0),
-                        kind=str(item.get("kind") or "chat"),
-                        cost_source=str(item.get("cost_source") or ("estimate" if cost_raw is not None else "none")),
-                    ))
-                except (TypeError, ValueError):
-                    continue
+                row = _row_from_dict(item, "chat")
+                if row is not None:
+                    self.turns.append(row)
             idx = int(data.get("last_turn_start_index") or 0)
             self.last_turn_start_index = max(0, min(len(self.turns), idx))
             self.legacy_call_offset = max(0, int(data.get("legacy_call_offset") or 0))
+            ref = data.get("journal")
+            if isinstance(ref, dict) and ref.get("turns") == len(self.turns) and ref.get("aux") == len(self.aux):
+                self._usage_journal = ref
             return
 
         # Backward compatibility: older snapshots only stored aggregate totals.

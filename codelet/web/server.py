@@ -78,6 +78,8 @@ from ..skills.loader import load_skills
 from ..plugins.app import AppPluginHost, get_host as get_app_host, set_host as set_app_host
 from .managed import ManagedSession, ManagedSessionManager
 from .outbound import FrameSink, Outbox
+from .history import HistoryView
+from . import storage
 from ..slash.loader import expand_command, load_commands
 from ..system_prompt import build_system_prompt
 
@@ -710,6 +712,7 @@ class Connection:
             skill_index=loaded_skills,
             workspace=self.workspace,
         )
+        self.agent.context._page_archive = True
         if self._on_persist_domains is not None:
             self.agent._on_persist_sandbox_domains = self._on_persist_domains
         self._apply_workspace_profile(self.agent, ws_state.get("profile"))
@@ -1008,6 +1011,12 @@ class Connection:
                     isinstance(a, dict) and a.get("path") for a in frame.get("attachments") or []
                 ):
                     rejection = "empty"
+            if not rejection and kind in ("prompt", "btw_ask") and frame.get("attachments"):
+                try:
+                    if not storage.claim(Path(self.workspace), frame["attachments"]):
+                        rejection = "attachment_unavailable"
+                except (OSError, ValueError):
+                    rejection = "attachment_unavailable"
             if rejection:
                 self.send({"type": "message_rejected", "id": message_id, "session_id": sid,
                            "reason": rejection})
@@ -1018,6 +1027,10 @@ class Connection:
                     self.receipts.popitem(last=False)
                 self.send({"type": "message_ack", "id": message_id, "session_id": sid})
 
+        elif kind in ("prompt", "btw_ask") and frame.get("attachments"):
+            if not storage.claim(Path(self.workspace), frame["attachments"]):
+                self.send({"type": "error", "message": "Attachment unavailable"})
+                return
         if kind == "prompt":
             await self._on_prompt(str(frame.get("text", "")), frame.get("attachments") or [])
         elif kind in ("approve", "reject"):
@@ -1084,7 +1097,7 @@ class Connection:
             self._set_workspace(str(frame.get("path", "")))
         elif kind == "resume":
             sid = str(frame.get("id", ""))
-            self._resume(sid)
+            await self._resume(sid)
             self.send({"type": "resume_finished", "session_id": self.store.id if self.store else "", "target": sid})
         elif kind == "set_tool_enabled":
             self.agent.set_tool_enabled(str(frame.get("name", "")), bool(frame.get("enabled")))
@@ -1699,17 +1712,8 @@ class Connection:
             }
         return None
 
-    def _history_transcript(self, notes: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
-        """UI transcript of the full conversation, including compacted-away turns
-        and (for plugin-owned sessions) display-only plugin notes."""
-        msgs, ts = self.agent.context.display_history()
-        costs = self.agent.context.display_costs() if hasattr(self.agent.context, "display_costs") else None
-        return _merge_notes(_transcript(
-            msgs,
-            message_timestamps=ts,
-            message_costs=costs,
-            tool_timestamps=getattr(self.agent.context, "tool_timestamps", None),
-        ), notes)
+    def _history_transcript(self, notes: list[dict[str, Any]] | None = None) -> HistoryView:
+        return HistoryView(self.agent.context, _transcript, _merge_notes, notes)
 
     def _view_managed(self, ms: "ManagedSession") -> None:
         """Show a managed (plugin-owned) session in this connection. Its turns keep
@@ -1739,8 +1743,8 @@ class Connection:
             "workspace": self.workspace,
             "id": ms.id,
             **page,
-            "multi_day": _transcript_is_multi_day(all_ui),
-            "has_past_day": _transcript_has_past_day(all_ui),
+            "multi_day": _transcript_is_multi_day(all_ui.headers),
+            "has_past_day": _transcript_has_past_day(all_ui.headers),
             "is_managed": True,
             "busy": ms.busy,
             "live_events": ms.live_events(),
@@ -2360,7 +2364,7 @@ class Connection:
         if session_id:
             snapshot = None
             with contextlib.suppress(Exception):
-                snapshot = load_session(session_id)
+                snapshot = load_session(session_id, lazy_archive=True)
             if snapshot is not None:
                 restore_into(self.agent, snapshot)
                 self.store = SessionStore(
@@ -2614,7 +2618,7 @@ class Connection:
         except Exception as exc:
             self.send({"type": "error", "message": f"profile switch failed: {exc}"})
 
-    def _resume(self, session_id: str) -> None:
+    async def _resume(self, session_id: str) -> None:
         # Clicking the currently active running session is a safe no-op (never
         # overwrite its in-flight live context from a stale disk snapshot!).
         if self.busy and self.store is not None and self.store.id == session_id:
@@ -2651,21 +2655,11 @@ class Connection:
             self._turn_base_msg_count = bg.base_msg_count
             self._turn_user_text = bg.pending_user_text
 
-            hist_msgs, hist_ts = self.agent.context.display_history(limit=bg.base_msg_count)
-            hist_costs = (
-                self.agent.context.display_costs(limit=bg.base_msg_count)
-                if hasattr(self.agent.context, "display_costs") else None
-            )
-            base_msgs = _transcript(
-                hist_msgs,
-                message_timestamps=hist_ts,
-                message_costs=hist_costs,
-                tool_timestamps=getattr(self.agent.context, "tool_timestamps", None),
-            )
+            base_msgs = HistoryView(self.agent.context, _transcript, _merge_notes, limit=bg.base_msg_count)
             if bg.pending_user_text:
                 ts_list = getattr(self.agent.context, "message_timestamps", []) or []
                 u_ts = ts_list[bg.base_msg_count] if bg.base_msg_count < len(ts_list) else 0.0
-                base_msgs.append({"role": "user", "text": bg.pending_user_text, "tools": [], "steps": [], "ts": u_ts})
+                base_msgs.headers.append({"role": "user", "text": bg.pending_user_text, "tools": [], "steps": [], "ts": u_ts})
             bg.sink._flush_pending()
             live_events = list(bg.sink.turn_events)
             self.send({"type": "workspace", **self._workspace_data()})
@@ -2679,8 +2673,8 @@ class Connection:
                 "workspace": self.workspace,
                 "id": session_id,
                 **page,
-                "multi_day": _transcript_is_multi_day(base_msgs),
-                "has_past_day": _transcript_has_past_day(base_msgs),
+                "multi_day": _transcript_is_multi_day(base_msgs.headers),
+                "has_past_day": _transcript_has_past_day(base_msgs.headers),
                 "is_managed": False,
                 "busy": self.busy,
                 "live_events": live_events,
@@ -2694,7 +2688,7 @@ class Connection:
             return
 
         try:
-            snapshot = load_session(session_id)
+            snapshot = await asyncio.to_thread(load_session, session_id, lazy_archive=True)
         except FileNotFoundError:
             self.send({"type": "error", "message": f"no session: {session_id}"})
             return
@@ -2742,8 +2736,8 @@ class Connection:
             "workspace": self.workspace,
             "id": session_id,
             **page,
-            "multi_day": _transcript_is_multi_day(all_ui),
-            "has_past_day": _transcript_has_past_day(all_ui),
+            "multi_day": _transcript_is_multi_day(all_ui.headers),
+            "has_past_day": _transcript_has_past_day(all_ui.headers),
             "is_managed": bool(snapshot.get("owner")),
             "busy": False,
             "live_events": [],
@@ -3329,7 +3323,7 @@ RESUME_PAGE_SIZE = 25
 
 
 def _paginate_messages(
-    messages: list[dict[str, Any]],
+    messages: list[dict[str, Any]] | HistoryView,
     *,
     before: int | None = None,
     limit: int = RESUME_PAGE_SIZE,
@@ -3820,6 +3814,10 @@ def create_app(
             viewer = next(iter(connections))
         if not viewer and (connections or sid) and request.url.path == "/api/upload":
             return JSONResponse({"detail": "Upload needs a target workspace"}, status_code=409)
+        if request.url.path.startswith("/api/storage"):
+            if not viewer or not connection_id or not sid:
+                return JSONResponse({"detail": "Select an active workspace"}, status_code=409)
+            request.state.upload_owners = {c.connection_id for c in connections}
         with _ws.use(Path(viewer.workspace) if viewer else Path.cwd()):
             request.state.viewer = viewer
             resp = await call_next(request)
@@ -5135,23 +5133,29 @@ def create_app(
     _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"}
 
     @app.post("/api/upload")
-    async def api_upload(files: list[UploadFile] = File(...)) -> dict[str, Any]:
-        """Save attachments into the current workspace's .codelet/uploads/<id>/ so the
-        agent can read them by path. Returns absolute paths for prompt injection."""
-        dest = _ws.current() / ".codelet" / "uploads" / uuid.uuid4().hex[:8]
-        dest.mkdir(parents=True, exist_ok=True)
-        max_upload_bytes = 25 * 1024 * 1024
-        saved = []
-        for f in files:
-            name = Path(f.filename or "file").name
-            data = await f.read(max_upload_bytes + 1)
-            if len(data) > max_upload_bytes:
-                return JSONResponse({"detail": f"File '{name}' exceeds 25 MB limit"}, status_code=413)
-            p = dest / name
-            p.write_bytes(data)
-            saved.append({"name": name, "path": str(p.resolve()),
-                          "is_image": p.suffix.lower() in _IMAGE_EXTS})
-        return {"files": saved}
+    def api_upload(request: Request, files: list[UploadFile] = File(...)) -> Any:
+        owner = getattr(request.state.viewer, "connection_id", "")
+        try:
+            return {"files": storage.save_uploads(_ws.current(), files, _IMAGE_EXTS, owner)}
+        except storage.TooLarge as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=413)
+        except (ValueError, OSError) as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
+
+    @app.get("/api/storage")
+    def api_storage(request: Request) -> Any:
+        try:
+            return storage.overview(_ws.current(), request.state.upload_owners)
+        except (OSError, ValueError) as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
+
+    @app.post("/api/storage")
+    def api_manage_storage(request: Request, body: dict[str, Any]) -> Any:
+        try:
+            count = storage.manage(_ws.current(), body.get("action"), body.get("ids"), request.state.upload_owners)
+            return {"count": count}
+        except (OSError, ValueError) as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
 
     DRIVES = "::drives::"
 
@@ -5293,122 +5297,27 @@ def create_app(
         _broadcast_all({"type": "schedules_changed"})
         return {"ok": True, "job": job.to_dict(), "jobs": user_scheduler.list_jobs()}
 
-    from collections import OrderedDict as _OrderedDict
-    _transcript_cache: "_OrderedDict[str, tuple[Any, list[dict[str, Any]], bool]]" = _OrderedDict()
-    _TRANSCRIPT_CACHE_MAX = 8
-
-    def _transcript_cache_get(sid: str, sig: Any) -> tuple[list[dict[str, Any]], bool] | None:
-        hit = _transcript_cache.get(sid)
-        if hit is not None and hit[0] == sig:
-            _transcript_cache.move_to_end(sid)
-            return hit[1], hit[2]
-        return None
-
-    def _transcript_cache_put(sid: str, sig: Any, all_ui: list[dict[str, Any]], is_managed: bool) -> None:
-        _transcript_cache[sid] = (sig, all_ui, is_managed)
-        _transcript_cache.move_to_end(sid)
-        while len(_transcript_cache) > _TRANSCRIPT_CACHE_MAX:
-            _transcript_cache.popitem(last=False)
-
-    def _resolve_session_transcript(session_id: str) -> tuple[list[dict[str, Any]] | None, bool, tuple[int, str] | None]:
-        """Return `(all_ui_messages, is_managed, error_tuple)` for a live or on-disk session."""
-        from ..persistence.session import load_notes, notes_path
+    def _resolve_session_transcript(session_id: str) -> tuple[HistoryView | None, bool, tuple[int, str] | None]:
+        """Keep only the compact index and materialize the requested page."""
+        from ..persistence.session import load_notes
         ms = managed.get(session_id)
         if ms is not None:
-            msgs, ts = ms.agent.context.display_history()
-            np = notes_path(ms.id, ms.store.base_dir)
-            try:
-                nst = np.stat()
-                nsig = (nst.st_mtime_ns, nst.st_size)
-            except OSError:
-                nsig = (0, len(ms.notes))
-            sig = ("managed", len(msgs), len(ts), ms.agent.context.compactions, nsig)
-            cached = _transcript_cache_get(session_id, sig)
-            if cached is not None:
-                return cached[0], cached[1], None
-            costs = ms.agent.context.display_costs() if hasattr(ms.agent.context, "display_costs") else None
-            full_notes = load_notes(ms.id, ms.store.base_dir, legacy_inline=ms.notes)
-            all_ui = _merge_notes(_transcript(
-                msgs,
-                message_timestamps=ts,
-                message_costs=costs,
-                tool_timestamps=getattr(ms.agent.context, "tool_timestamps", None),
-            ), full_notes)
-            _transcript_cache_put(session_id, sig, all_ui, True)
-            return all_ui, True, None
-
+            notes = load_notes(ms.id, ms.store.base_dir, legacy_inline=ms.notes)
+            return HistoryView(ms.agent.context, _transcript, _merge_notes, notes), True, None
         for conn in list(connections):
             if conn.store is not None and conn.store.id == session_id and conn.agent is not None:
-                ctx = conn.agent.context
-                sig = ("live", len(ctx.messages), len(getattr(ctx, "archived_messages", []) or []), ctx.compactions)
-                cached = _transcript_cache_get(session_id, sig)
-                if cached is not None:
-                    return cached[0], cached[1], None
-                all_ui = conn._history_transcript()
-                _transcript_cache_put(session_id, sig, all_ui, False)
-                return all_ui, False, None
+                return conn._history_transcript(), False, None
             bg = conn._bg_sessions.get(session_id)
             if bg is not None:
-                ctx = bg.agent.context
-                sig = ("bg", len(ctx.messages), len(getattr(ctx, "archived_messages", []) or []), ctx.compactions)
-                cached = _transcript_cache_get(session_id, sig)
-                if cached is not None:
-                    return cached[0], cached[1], None
-                msgs, ts = ctx.display_history()
-                costs = ctx.display_costs() if hasattr(ctx, "display_costs") else None
-                all_ui = _transcript(
-                    msgs,
-                    message_timestamps=ts,
-                    message_costs=costs,
-                    tool_timestamps=getattr(ctx, "tool_timestamps", None),
-                )
-                _transcript_cache_put(session_id, sig, all_ui, False)
-                return all_ui, False, None
-
-        from ..persistence.session import SESSION_DIR, archive_path
-        jpath = SESSION_DIR / f"{session_id}.json"
-        apath = archive_path(session_id)
-        npath = notes_path(session_id)
-        def _fstat(p: Path) -> tuple[int, int]:
-            try:
-                s = p.stat()
-                return (s.st_mtime_ns, s.st_size)
-            except OSError:
-                return (0, 0)
-        disk_sig = ("disk", _fstat(jpath), _fstat(apath), _fstat(npath))
-        cached = _transcript_cache_get(session_id, disk_sig)
-        if cached is not None:
-            return cached[0], cached[1], None
-
+                return HistoryView(bg.agent.context, _transcript, _merge_notes), False, None
         try:
-            snap = load_session(session_id)
+            snap = load_session(session_id, lazy_archive=True, include_usage=False)
         except FileNotFoundError:
             return None, False, (404, f"no session: {session_id}")
         except Exception as exc:
             return None, False, (500, str(exc))
-
-        live_msgs = list(snap.get("messages") or [])
-        arch_msgs = list(snap.get("archived_messages") or [])
-        live_ts = list(snap.get("message_timestamps") or [])
-        arch_ts = list(snap.get("archived_timestamps") or [])
-        live_costs = list(snap.get("message_costs") or [])
-        arch_costs = list(snap.get("archived_costs") or [])
-        if arch_msgs and live_msgs:
-            full_msgs = live_msgs[:1] + arch_msgs + live_msgs[1:]
-            n_arch = len(arch_msgs)
-            full_ts = (live_ts[:1] + [0.0])[:1] + (arch_ts + [0.0] * n_arch)[:n_arch] + live_ts[1:]
-            full_costs = (live_costs[:1] + [0.0])[:1] + (arch_costs + [0.0] * n_arch)[:n_arch] + live_costs[1:]
-        else:
-            full_msgs, full_ts, full_costs = live_msgs, live_ts, live_costs
-        all_ui = _merge_notes(_transcript(
-            full_msgs,
-            message_timestamps=full_ts,
-            message_costs=full_costs,
-            tool_timestamps=snap.get("tool_timestamps"),
-        ), snap.get("plugin_notes"))
-        is_m = bool(snap.get("owner"))
-        _transcript_cache_put(session_id, disk_sig, all_ui, is_m)
-        return all_ui, is_m, None
+        ctx = SimpleNamespace(**{**snap, "messages": snap.get("messages") or []})
+        return HistoryView(ctx, _transcript, _merge_notes, snap.get("plugin_notes")), bool(snap.get("owner")), None
 
     @app.get("/api/sessions/{session_id}/messages")
     def api_session_messages(
@@ -5450,7 +5359,7 @@ def create_app(
             "granularity": gran,
             "total_messages": len(all_ui),
             "is_managed": is_managed,
-            "buckets": _group_transcript_buckets(all_ui, gran),
+            "buckets": _group_transcript_buckets(all_ui.headers, gran),
         }
 
     @app.get("/api/sessions/{session_id}/search")
@@ -5540,6 +5449,8 @@ def create_app(
         fork_snap = dict(snap)
         fork_snap["id"] = new_id
         fork_snap.pop("owner", None)
+        if isinstance(fork_snap.get("telemetry"), dict):
+            fork_snap["telemetry"].pop("journal", None)
         base_title = str(snap.get("title") or session_id)[:40]
         fork_snap["title"] = f"{base_title} (fork)"
         up_to = body.get("up_to_message")
@@ -5654,7 +5565,7 @@ def create_app(
             from ..context import ConversationContext
             from ..telemetry import Telemetry
             try:
-                snap = load_session(sid)
+                snap = load_session(sid, lazy_archive=True)
             except Exception as exc:
                 return {"enabled": True, "error": f"session not found: {exc}"}
             msgs = snap.get("messages") or []

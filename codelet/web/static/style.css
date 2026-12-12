@@ -2855,3 +2855,22 @@ html.page-hidden *, html.page-hidden *::before, html.page-hidden *::after { anim
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
 }
+
+.storage-info { white-space: pre-line; overflow-wrap: anywhere; font-size: 13px; line-height: 1.7; }
+.storage-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
+#storage-purge:not(:disabled) { color: var(--err); }
+#storage-panel small { display: block; line-height: 1.5; }
+
+.storage-location { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.storage-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 8px 0; }
+.storage-stat { border: 1px solid var(--border); background: var(--panel-2); border-radius: 9px; padding: 8px 12px; }
+.storage-stat span { display: block; font-size: 12px; color: var(--muted); }
+.storage-stat strong { font-size: 15px; }
+.storage-actions .btn:disabled { opacity: .45; cursor: default; }
+.hist-earlier { margin-bottom: 8px; }
+.hist-earlier[hidden] { display: none; }
+@media (max-width: 560px) {
+  .storage-stat { padding: 6px; }
+  .storage-grid { gap: 4px; }
+  .storage-stat strong { font-size: 13px; }
+}

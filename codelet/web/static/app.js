@@ -177,6 +177,9 @@ const I18N = {
     "st.nav.plugins": "插件",
     "st.nav.autonomy": "自主与主动",
     "st.nav.about": "关于",
+    "st.storage": "存储管理", "st.rescan": "重新扫描", "st.recycle": "移入回收区",
+    "st.restore": "全部恢复", "st.purge": "清空回收区",
+    "st.storage_help": "仅处理已移除或原连接断开且上传超过 7 天的未发送附件。已发送附件、旧版上传和会话记录保留。清空回收区后才会释放磁盘空间。",
     "st.gen.appearance": "外观与窗口行为",
     "st.gen.theme": "主题外观",
     "st.gen.theme_desc": "切换浅色、深色或跟随操作系统",
@@ -369,6 +372,9 @@ const I18N = {
     "st.nav.plugins": "Plugins",
     "st.nav.autonomy": "Autonomy",
     "st.nav.about": "About",
+    "st.storage": "Storage", "st.rescan": "Refresh", "st.recycle": "Move to trash",
+    "st.restore": "Restore all", "st.purge": "Empty trash",
+    "st.storage_help": "Only discarded drafts and unsubmitted uploads older than 7 days from disconnected clients qualify. Sent files, legacy uploads and conversations stay intact. Empty trash to free disk space.",
     "st.gen.appearance": "Appearance & Window",
     "st.gen.theme": "Theme",
     "st.gen.theme_desc": "Switch between light, dark, or system default",
@@ -1419,8 +1425,13 @@ function render(ev) {
       transcript.innerHTML = ""; current = null;
       saveDraft();
       if (activeSession && attachments.length) stagedFiles.set(activeSession, attachments);
+      if (activeSession && btwAttachments.length) stagedBtwFiles.set(activeSession, btwAttachments);
+      btwAttachments = [];
+      clearBtwUI();
+      renderBtwAttachments();
       activeSession = null;
       $("input").value = ""; attachments = [];
+      revokeAllBlobUrls();
       if (typeof activeQuestionCards !== "undefined") activeQuestionCards.clear();
       historyViewMode = "flat";
       resetHistoryDays();
@@ -1441,8 +1452,11 @@ function render(ev) {
     case "message_rejected":
     case "message_ack": {
       const item = delivery.settle(ev);
+      if (ev.reason === "attachment_unavailable") {
+        showAppToast(currentLang === "en" ? "Restore the file from Storage or reattach it." : "附件不可用，请在存储管理中恢复或重新添加", "warn");
+      }
       if (!item) {
-        if (ev.type === "message_rejected") showToast(currentLang === "en" ? "Session changed" : "会话已切换，请重试", { level: "warn" });
+        if (ev.type === "message_rejected" && ev.reason !== "attachment_unavailable") showToast(currentLang === "en" ? "Session changed" : "会话已切换，请重试", { level: "warn" });
         return;
       }
       if (ev.type === "message_ack" && activeSession === item.sessionId && !item.text.startsWith("/")) unsavedChat = false;
@@ -3769,7 +3783,7 @@ document.querySelectorAll("[data-ck-toggle]").forEach((btn) => {
 // ---------- Side /btw panel ----------
 function clearBtwUI() {
   btwItems.clear();
-  btwLocalUrls.forEach((url) => { try { URL.revokeObjectURL(url); } catch (_) {} });
+  btwLocalUrls.forEach(releaseBlob);
   btwLocalUrls.clear();
   $("btw-messages").innerHTML =
     '<div class="btw-empty"><p><b>/btw 独立侧栏提问</b></p>' +
@@ -3837,23 +3851,24 @@ function onBtwError(ev) {
   if (slot) slot.bub.textContent = "Error: " + (ev.message || "failed");
 }
 async function uploadBtwFiles(fileList) {
+  const sid = activeSession;
+  if (!sid || resumingId || !connectionId) return;
   const files = [...fileList];
   if (!files.length) return;
   const fd = new FormData();
   files.forEach((f) => fd.append("files", f));
-  const locals = files.map((f) => ({ is_image: f.type.startsWith("image/"), url: trackBlobUrl(f) }));
   let res;
-  try { res = await (await workspaceFetch("/api/upload", { method: "POST", body: fd })).json(); }
-  catch (_) {
-    const box = $("btw-messages");
-    box?.appendChild(el("div", "note error", "upload failed"));
+  try {
+    const response = await workspaceFetch("/api/upload", { method: "POST", body: fd });
+    if (!response.ok) throw new Error("Upload failed");
+    res = await response.json();
+  } catch (_) {
+    showAppToast(currentLang === "en" ? "Upload failed" : "附件上传失败", "warn");
     return;
   }
-  (res.files || []).forEach((sv, i) => {
-    const url = locals[i] && locals[i].url;
-    if (sv.path && url) btwLocalUrls.set(sv.path, url);
-    btwAttachments.push({ ...sv, url });
-  });
+  const target = sid === activeSession ? btwAttachments : stagedBtwFiles.get(sid) || [];
+  (res.files || []).forEach((sv, i) => target.push({ ...sv, url: trackBlobUrl(files[i]) }));
+  if (sid !== activeSession) { stagedBtwFiles.set(sid, target); return; }
   renderBtwAttachments();
   $("btw-input")?.focus();
 }
@@ -3866,7 +3881,7 @@ function renderBtwAttachments() {
     if (a.is_image && a.url) { const im = document.createElement("img"); im.src = a.url; chip.appendChild(im); }
     chip.appendChild(el("span", null, a.name));
     const x = el("span", "x", "×");
-    x.onclick = () => { btwAttachments.splice(idx, 1); renderBtwAttachments(); };
+    x.onclick = () => { discardUploads(btwAttachments.splice(idx, 1)); renderBtwAttachments(); };
     chip.appendChild(x);
     box.appendChild(chip);
   });
@@ -3884,6 +3899,7 @@ function submitBtw() {
   const q = $("btw-input").value.trim();
   const atts = btwAttachments.slice();
   if (!q && !atts.length) return;
+  if (!connectionId || resumingId || ws?.readyState !== 1) return;
   $("btw-input").value = "";
   btwAttachments = [];
   renderBtwAttachments();
@@ -4613,7 +4629,7 @@ function appendHistoryItem(m, { container = transcript } = {}) {
 let historyViewMode = "flat"; // "flat" | "day" | "week"
 let historySessionMeta = { isManaged: false, multiDay: false, hasPastDay: false, totalMessages: 0 };
 const historyBucketCache = new Map();
-const HISTORY_BUCKET_CACHE_MAX = 24;
+const HISTORY_BUCKET_CACHE_MAX = 12;
 let historyBucketsGen = 0;
 let historyDayTimer;
 let historyOpenDay = null;
@@ -4622,27 +4638,44 @@ let historyTurnDay = null;
 const historyDays = new Map();
 const activeBlobUrls = new Set();
 
+function releaseBlob(url) {
+  if (url && activeBlobUrls.delete(url)) URL.revokeObjectURL(url);
+}
+function discardUploads(files) {
+  const ids = files.map(a => a.upload_id).filter(Boolean);
+  files.forEach(a => { releaseBlob(a.url); btwLocalUrls.delete(a.path); });
+  if (ids.length && connectionId) storageAction("release", ids).catch(() => {});
+}
 function trackBlobUrl(file) {
+  if (!file.type.startsWith("image/")) return "";
   const url = URL.createObjectURL(file);
   activeBlobUrls.add(url);
   return url;
 }
 function revokeAllBlobUrls() {
-  const retained = new Set([...attachments, ..._uploadingChips, ...[...stagedFiles.values()].flat(),
+  const retained = new Set([...attachments, ...btwAttachments, ..._uploadingChips,
+    ...[...stagedFiles.values()].flat(), ...[...stagedBtwFiles.values()].flat(),
+    ...[...delivery.pending.values()].flatMap(item => item.attachments),
     ...[...delivery.queues.values()].flat().flatMap(item => item.attachments)].map(a => a.url));
+  for (const url of btwLocalUrls.values()) retained.add(url);
   for (const url of activeBlobUrls) {
-    if (retained.has(url)) continue;
-    activeBlobUrls.delete(url);
-    try { URL.revokeObjectURL(url); } catch (_) {}
+    if (!retained.has(url)) releaseBlob(url);
   }
 
 }
 function setBucketCache(key, val) {
   if (historyBucketCache.has(key)) historyBucketCache.delete(key);
+  // Bound both page count and retained strings, including large tool outputs.
+  let remaining = 256 * 1024;
+  function fits(value) {
+    if (typeof value === "string") remaining -= value.length;
+    if (remaining < 0) return false;
+    return !value || typeof value !== "object" || Object.values(value).every(fits);
+  }
+  if (!fits(val)) return;
   historyBucketCache.set(key, val);
   while (historyBucketCache.size > HISTORY_BUCKET_CACHE_MAX) {
-    const oldest = historyBucketCache.keys().next().value;
-    historyBucketCache.delete(oldest);
+    historyBucketCache.delete(historyBucketCache.keys().next().value);
   }
 }
 
@@ -4929,64 +4962,66 @@ async function loadBucketedHistory(sid, gran, { tailMessages = null, tailStart =
     transcript.appendChild(det);
     let loadingNode = null;
 
-    const cacheKey = `${sid}:${gran}:${b.start_idx}-${b.end_idx}`;
-    let loaded = false;
+    let cursor = b.end_idx;
     let loading = false;
-
-    const renderList = (items) => {
-      loadingNode?.remove();
-      body.querySelectorAll?.(".hist-bucket-loading").forEach((n) => n.remove());
-      const frag = document.createDocumentFragment();
-      items.forEach((m) => {
-        try {
-          const cand = appendHistoryItem(m, { container: frag });
-          if (isLatest && cand) lastPlanCandidate = cand;
-        } catch (err) {
-          console.error("[codelet] failed to render history item:", err, m);
-        }
-      });
-      body.insertBefore(frag, boundary);
-      loaded = true;
-    };
+    const older = el("button", "btn hist-earlier", "");
+    older.type = "button";
+    older.hidden = true;
+    body.insertBefore(older, boundary);
 
     const hydrate = async () => {
-      if (loaded || loading) return;
-      if (Array.isArray(tailMessages) && tailStart <= b.start_idx && b.end_idx <= tailStart + tailMessages.length) {
-        const slice = tailMessages.slice(b.start_idx - tailStart, b.end_idx - tailStart);
-        setBucketCache(cacheKey, slice);
-        renderList(slice);
-        return;
-      }
-      if (historyBucketCache.has(cacheKey)) {
-        const hit = historyBucketCache.get(cacheKey);
-        setBucketCache(cacheKey, hit);
-        renderList(hit);
-        return;
-      }
+      if (loading || cursor <= b.start_idx) return;
       loading = true;
-      body.querySelectorAll?.(".hist-bucket-loading").forEach((n) => n.remove());
-      loadingNode = el("div", "hist-bucket-loading", currentLang === "en" ? "Loading…" : "正在按需加载…");
-      body.insertBefore(loadingNode, boundary);
+      older.disabled = true;
+      const start = Math.max(b.start_idx, cursor - 60);
+      const key = [sid, gran, start, cursor].join(":");
+      const previousHeight = scroller.scrollHeight;
+      const prepend = cursor < b.end_idx;
       try {
-        const res = await safe(`/api/sessions/${encodeURIComponent(sid)}/messages?start=${b.start_idx}&end=${b.end_idx}`);
-        if (activeSession !== sid || gen !== historyBucketsGen) return;
-        if (!res) {
-          const errNode = el("div", "hist-bucket-loading", currentLang === "en" ? "Failed to load — collapse and reopen to retry" : "加载失败，收起后重新展开可重试");
-          body.insertBefore(errNode, boundary);
+        let items = historyBucketCache.get(key);
+        if (!items && Array.isArray(tailMessages) && tailStart <= start && cursor <= tailStart + tailMessages.length) {
+          items = tailMessages.slice(start - tailStart, cursor - tailStart);
+        }
+        if (!items) {
+          loadingNode = el("div", "hist-bucket-loading", currentLang === "en" ? "Loading…" : "正在按需加载…");
+          body.insertBefore(loadingNode, boundary);
+          const url = "/api/sessions/" + encodeURIComponent(sid) + "/messages?start=" + start + "&end=" + cursor;
+          items = (await safe(url))?.messages;
+          if (activeSession !== sid || gen !== historyBucketsGen || !det.open) return;
+        }
+        if (!Array.isArray(items)) {
+          older.hidden = false;
+          older.textContent = currentLang === "en" ? "Retry" : "重试加载";
           return;
         }
-        const items = Array.isArray(res.messages) ? res.messages : [];
-        setBucketCache(cacheKey, items);
-        renderList(items);
+        setBucketCache(key, items);
+        const frag = document.createDocumentFragment();
+        for (const m of items) {
+          const cand = appendHistoryItem(m, { container: frag });
+          if (isLatest && !prepend && cand) lastPlanCandidate = cand;
+        }
+        loadingNode?.remove();
+        body.insertBefore(frag, older.nextSibling || boundary);
+        cursor = start;
+        older.hidden = start <= b.start_idx;
+        older.textContent = (currentLang === "en" ? "Load earlier messages · " : "加载更早消息 · ") + (cursor - b.start_idx);
+        if (prepend) scroller.scrollTop += scroller.scrollHeight - previousHeight;
       } finally {
         loadingNode?.remove();
         loadingNode = null;
-        loading = false;
+        older.disabled = loading = false;
       }
     };
-
+    older.onclick = hydrate;
     det.addEventListener("toggle", () => {
-      if (det.open && !loaded) hydrate();
+      if (det.open) {
+        if (cursor === b.end_idx) hydrate();
+      } else {
+        // Keep live events after the boundary, release only the persisted DOM.
+        while (older.nextSibling && older.nextSibling !== boundary) older.nextSibling.remove();
+        cursor = b.end_idx;
+        older.hidden = true;
+      }
     });
     if (open) hydrateTasks.push(hydrate());
   });
@@ -5694,7 +5729,7 @@ async function uploadFiles(fileList) {
     res = await httpRes.json();
   } catch (err) {
     _uploadingChips = _uploadingChips.filter((p) => !placeholders.includes(p));
-    placeholders.forEach((p) => { try { if (p.url) URL.revokeObjectURL(p.url); } catch (_) {} });
+    placeholders.forEach(p => releaseBlob(p.url));
     renderAttachments();
     showToast(
       (currentLang === "en" ? "Upload failed: " : "附件上传失败：") + (err && err.message ? err.message : "network error"),
@@ -5724,10 +5759,7 @@ function renderAttachments() {
     x.type = "button";
     x.setAttribute("aria-label", `Remove ${a.name || "attachment"}`);
     x.onclick = () => {
-      const removed = attachments.splice(idx, 1)[0];
-      if (removed && removed.url && removed.url.startsWith("blob:")) {
-        try { URL.revokeObjectURL(removed.url); } catch (_) {}
-      }
+      discardUploads(attachments.splice(idx, 1));
       renderAttachments();
     };
     chip.appendChild(x); box.appendChild(chip);
@@ -5822,6 +5854,7 @@ let queuedMessageBehavior = (() => {
 const delivery = new SessionDelivery();
 let draftTimer = 0;
 const stagedFiles = new Map();
+const stagedBtwFiles = new Map();
 let unsavedChat = false;
 function draftKey() {
   return "codelet_draft_v2_" + JSON.stringify([activeWorkspace, unsavedChat ? "__new__" : activeSession]);
@@ -5839,8 +5872,14 @@ function selectConversation(id, workspace, fresh = false) {
   if (activeSession === id && activeWorkspace === workspace) return;
   saveDraft();
   if (activeSession && attachments.length) stagedFiles.set(activeSession, attachments);
+  if (activeSession && btwAttachments.length) stagedBtwFiles.set(activeSession, btwAttachments);
+  if (activeSession) clearBtwUI();
+  btwAttachments = stagedBtwFiles.get(id) || [];
+  stagedBtwFiles.delete(id);
+  renderBtwAttachments();
   activeSession = id;
   activeWorkspace = workspace;
+  scanStorage();
   unsavedChat = fresh;
   attachments = stagedFiles.get(id) || [];
   stagedFiles.delete(id);
@@ -5905,7 +5944,7 @@ function renderQueueTray() {
   const clrBtn = el("button", "queue-act-btn danger", currentLang === "en" ? "Clear" : "清空");
   clrBtn.type = "button";
   clrBtn.disabled = q.some(m => m.sending);
-  clrBtn.onclick = () => { q.length = 0; delivery.interrupts.delete(activeSession); renderQueueTray(); };
+  clrBtn.onclick = () => { discardUploads(q.flatMap(m => m.attachments)); q.length = 0; delivery.interrupts.delete(activeSession); renderQueueTray(); };
   head.appendChild(clrBtn);
   tray.appendChild(head);
 
@@ -5938,7 +5977,7 @@ function renderQueueTray() {
       saveDraft();
       $("input").style.height = "auto";
       $("input").style.height = Math.min($("input").scrollHeight, 200) + "px";
-      attachments = Array.isArray(item.attachments) ? item.attachments.slice() : [];
+      attachments = attachments.concat(item.attachments || []);
       renderAttachments();
       renderQueueTray();
       updateQueueSendBtn();
@@ -5950,7 +5989,7 @@ function renderQueueTray() {
     delBtn.title = currentLang === "en" ? "Remove" : "移除";
     delBtn.onclick = () => {
       const i = q.findIndex((x) => x.id === item.id);
-      if (i >= 0) q.splice(i, 1);
+      if (i >= 0) discardUploads(q.splice(i, 1)[0].attachments);
       renderQueueTray();
     };
 
@@ -6736,6 +6775,73 @@ $("st-quit-app")?.addEventListener("click", triggerQuitApp);
     }
   }
 }
+
+// The preview is scoped to one workspace. A later scan cannot expand an action.
+let storageScan = 0;
+async function storageAction(action, ids) {
+  const response = await workspaceFetch("/api/storage", {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ action, ids }),
+  });
+  if (!response.ok) throw new Error("HTTP " + response.status);
+  return (await response.json()).count;
+}
+async function scanStorage() {
+  const panel = $("storage-panel");
+  if (!panel.open) return;
+  const generation = ++storageScan, sid = activeSession, en = currentLang === "en";
+  const info = $("storage-info");
+  const actions = ["recycle", "restore", "purge"];
+  actions.forEach(a => { $("storage-" + a).disabled = true; });
+  info.textContent = en ? "Scanning…" : "正在扫描…";
+  try {
+    const res = await workspaceFetch("/api/storage");
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const data = await res.json();
+    if (generation !== storageScan || sid !== activeSession) return;
+    const label = (zh, english, bytes) => (en ? english : zh) + " " + fmtBytes(bytes);
+    const location = el("div", "storage-location", data.workspace);
+    location.title = data.workspace;
+    const grid = el("div", "storage-grid");
+    const metrics = [
+      [en ? "Uploads" : "工作区附件", data.uploads],
+      [en ? "Eligible" : "可回收", data.available, data.candidates.length],
+      [en ? "Trash" : "回收区", data.trash, data.recycled.length],
+    ];
+    for (const [name, bytes, count] of metrics) {
+      const cell = el("div", "storage-stat");
+      cell.appendChild(el("span", "", count == null ? name : name + " (" + count + ")"));
+      cell.appendChild(el("strong", "mono", fmtBytes(bytes)));
+      grid.appendChild(cell);
+    }
+    const totals = [label("全部会话文件", "All sessions", data.sessions),
+      label("归档与索引", "History & index", data.archives), label("用量日志", "Usage logs", data.usage)];
+    info.replaceChildren(location, grid, el("div", "muted", totals.join(" · ")));
+    for (const action of actions) {
+      const button = $("storage-" + action);
+      const ids = action === "recycle" ? data.candidates : data.recycled;
+      button.disabled = !ids.length;
+      button.onclick = async () => {
+        if (generation !== storageScan || sid !== activeSession) return;
+        const prompt = action === "purge"
+          ? (en ? "Permanently delete these uploads? This cannot be undone." : "永久删除这些附件副本？此操作无法撤销。")
+          : button.textContent + "？";
+        if (!window.confirm([prompt, data.workspace, ids.length + (en ? " files" : " 个文件"),
+              fmtBytes(action === "recycle" ? data.available : data.trash)].join("\n"))) return;
+        actions.forEach(a => { $("storage-" + a).disabled = true; });
+        try {
+          const count = await storageAction(action, ids);
+          showAppToast((en ? "Files processed " : "已处理文件数 ") + count);
+        } catch (_) {
+          showAppToast(en ? "Storage operation failed. Check the updated list." : "操作未完成，请核对刷新后的列表", "warn");
+        } finally { scanStorage(); }
+      };
+    }
+  } catch (_) {
+    if (generation === storageScan) info.textContent = en ? "Reconnect and refresh." : "扫描失败，请确认连接后重试。";
+  }
+}
+$("storage-panel").addEventListener("toggle", scanStorage);
+$("storage-refresh").onclick = scanStorage;
 
 function fmtBytes(n) {
   const b = Number(n || 0);
