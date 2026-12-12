@@ -95,7 +95,7 @@ class OpenAICompatClient(LLMClient):
                 "openai package not installed; run `pip install openai`"
             ) from exc
 
-        kwargs: dict[str, Any] = {}
+        kwargs: dict[str, Any] = {"max_retries": 0}
         if api_key:
             kwargs["api_key"] = api_key
         if base_url:

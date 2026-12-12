@@ -99,7 +99,7 @@ class SessionService:
         fork_snap.pop("owner", None)
         if isinstance(fork_snap.get("telemetry"), dict):
             fork_snap["telemetry"].pop("journal", None)
-        base_title = str(snap.get("title") or session_id)[:40]
+        base_title = str(snap.get("title") or snap.get("summary") or session_id)[:40]
         fork_snap["title"] = f"{base_title} (fork)"
         if up_to is not None:
             try:
@@ -112,6 +112,9 @@ class SessionService:
                     fork_snap["message_costs"] = fork_snap["message_costs"][:n]
             except (TypeError, ValueError):
                 pass
+        fork_snap["branch"] = {"parent": session_id, "at": len(fork_snap.get("messages") or [])}
+        fork_snap.pop("reports", None)
+        fork_snap["summary"] = fork_snap["title"]
         now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
         fork_snap["created_at"] = now_iso
         fork_snap["updated_at"] = now_iso

@@ -31,6 +31,7 @@ dist/
 evals/reports/
 evals/swebench/out/
 sb-cli-reports/
+ui-results/
 
 # Secrets -- the file may contain real API keys. The committed `.env.example`
 # is the template.

@@ -6,6 +6,7 @@
   <title>codelet</title>
   <script>(function(){try{var t=localStorage.getItem("codelet_theme");if(t==="dark"||t==="light")document.documentElement.dataset.theme=t;var p=localStorage.getItem("codelet_palette");if(p==="warm"||p==="indigo"||p==="nordic"||p==="sage")document.documentElement.dataset.palette=p;var fsMap={compact:"13.5px",standard:"14.5px",comfortable:"15.5px",large:"16.5px"};var fs=localStorage.getItem("codelet_font_size");if(fs&&fsMap[fs])document.documentElement.style.setProperty("--user-fs",fsMap[fs]);}catch(_){}})();</script>
   <link rel="stylesheet" href="/static/style.css" />
+  <link rel="stylesheet" href="/static/activity.css" />
 </head>
 <body>
   <header id="desktop-titlebar" class="desktop-titlebar hidden" aria-label="Window title bar">
@@ -34,6 +35,10 @@
       </div>
 
       <div class="side-scroll">
+        <button type="button" id="activity-open" aria-haspopup="dialog" aria-controls="activity">
+          <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18V6m0 12h18M6 14l4-5 4 3 6-8"/></svg>
+          <span data-i18n="side.activity">工作台记录</span>
+        </button>
         <details id="nav-sessions" class="nav" open>
           <summary>
             <svg class="ic" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
@@ -781,14 +786,14 @@
   </div>
 
   <!-- diff / command approval -->
-  <div id="modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-tool">
+  <div id="modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-tool" aria-describedby="modal-diff">
     <div class="modal-card">
       <div class="modal-head">
         <h3>Approve <span id="modal-tool"></span>?</h3>
         <span id="modal-ws-badge" class="ck-src-pill mono hidden"></span>
         <button id="modal-minimize" class="btn ghost sm" type="button" title="收起到顶栏收件箱，稍后再处理 (Esc)">稍后处理</button>
       </div>
-      <pre id="modal-diff" class="diff"></pre>
+      <pre id="modal-diff" class="diff" tabindex="0"></pre>
       <label id="approve-domain-persist-wrap" class="modal-persist-opt hidden">
         <input id="approve-domain-persist" type="checkbox" checked />
         <span>永久加入沙盒域名白名单（写入设置）</span>
@@ -1834,6 +1839,17 @@
   <script src="/static/delivery.js"></script>
   <script src="/static/turn-state.js"></script>
   <script src="/static/queue-tray.js"></script>
+  <dialog id="activity" aria-labelledby="activity-title">
+    <header>
+      <h2 id="activity-title">工作台记录</h2>
+      <button class="btn ghost sm" id="activity-refresh" type="button">刷新</button>
+      <button class="btn ghost sm" id="activity-close" type="button">关闭</button>
+    </header>
+    <nav id="activity-tabs"></nav>
+    <section id="activity-body" aria-live="polite"></section>
+  </dialog>
+  <script src="/static/activity-metrics.js"></script>
+  <script src="/static/activity.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

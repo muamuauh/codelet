@@ -124,6 +124,17 @@ class CockpitStore:
                 except ValueError:
                     continue
 
+    def recent_calls(self, limit: int = 500) -> list[dict[str, Any]]:
+        """Bound both the tail read and the returned diagnostics."""
+        from collections import deque
+        try:
+            with self._lock:
+                offset = max(0, self.path.stat().st_size - 2_000_000)
+                return list(deque((row for row in self._iter_rows(offset)
+                                   if row.get("kind", "chat") in ("chat", "model_error")), maxlen=limit))
+        except OSError:
+            return []
+
     def read_rows(self) -> list[dict[str, Any]]:
         try:
             return list(self._iter_rows())
@@ -193,6 +204,8 @@ class CockpitStore:
                 daily_map, today_bucket, week_bucket, all_bucket, by_model = state
 
         for row in self._summary_rows(offset):
+            if row.get("kind") == "model_error":
+                continue
             try:
                 ts = float(row.get("ts", 0))
             except (TypeError, ValueError):
@@ -545,6 +558,8 @@ class CockpitPlugin:
                 "cache_read_tokens": row.cache_read_tokens,
                 "cache_reported": row.cache_reported,
                 "cache_hint": row.cache_hint,
+                "session_id": getattr(ctx.host, "_cache_key", ""),
+                "prefix_change": getattr(row, "prefix_change", ""),
                 "ttft_ms": row.ttft_ms,
                 "cache_write_tokens": row.cache_write_tokens,
                 "output_tokens": row.output_tokens,

@@ -50,7 +50,7 @@ class WslBwrapSandboxBackend(SandboxBackend):
             proc = subprocess.run(
                 ["wsl", "-d", distro, "--", "sh", "-c", "command -v bwrap"],
                 capture_output=True,
-                text=True,
+                text=True, errors="replace",
                 timeout=5,
             )
             if proc.returncode == 0 and proc.stdout.strip():

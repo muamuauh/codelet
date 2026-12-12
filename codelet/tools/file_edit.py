@@ -6,7 +6,7 @@ import difflib
 from pathlib import Path
 from typing import Any
 
-from .base import Tool, ToolResult
+from .base import Tool, ToolResult, count_line_changes
 
 
 def _normalize_edits(params: dict[str, Any]) -> tuple[list[dict[str, Any]], str | None]:
@@ -191,6 +191,7 @@ class FileEditTool(Tool):
         except Exception as exc:
             return ToolResult(output=f"Error writing file: {exc}", is_error=True)
 
+        changes = count_line_changes(content, new_content)
         if len(edits) == 1 and replaced == 1:
-            return ToolResult(output=f"Replaced 1 occurrence in {filepath}")
-        return ToolResult(output=f"Applied {len(edits)} edit(s) ({replaced} replacement(s)) to {filepath}")
+            return ToolResult(output=f"Replaced 1 occurrence in {filepath}", line_changes=changes)
+        return ToolResult(output=f"Applied {len(edits)} edit(s) ({replaced} replacement(s)) to {filepath}", line_changes=changes)

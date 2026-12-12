@@ -530,6 +530,7 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
 .tp-v { color: var(--text); font-variant-numeric: tabular-nums; white-space: nowrap; text-align: right; }
 .tp-v b { font-weight: 600; }
 
+#inbox-wrap { flex: none; }
 /* Progressive responsive collapsing inside #topbar so nothing ever clips or disappears */
 @container topbar (max-width: 960px) {
   .tel-turn, .tel-sep { display: none; }
@@ -547,9 +548,15 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
 }
 @container topbar (max-width: 390px) {
   .tel-short-tok { display: none; }
+  .top-left, .top-right { gap: 2px; }
+  #ctx-pill { display: none; }
 }
 @container topbar (max-width: 320px) {
-  #ctx-pill { display: none; }
+  #tel-wrap { display: none; }
+}
+@container topbar (max-width: 260px) {
+  .top-btn, .kbd-btn { width: 28px; padding: 0; justify-content: center; }
+  #sandbox-pill { padding-inline: 6px; }
 }
 
 #scroller { flex: 1 1 auto; min-height: 0; overflow-y: auto; position: relative; overscroll-behavior: contain; }

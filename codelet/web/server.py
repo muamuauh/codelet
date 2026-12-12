@@ -43,6 +43,7 @@ from .. import __version__, workspace as _ws
 from ..agent_loop import AgentLoop
 from ..cli import _build_config
 from ..config import Config, LLMProvider, PermissionMode
+from ..llm.failures import error_frame
 from ..llm.factory import build_client
 from ..llm.models import (
     CatalogSnapshot,
@@ -949,7 +950,8 @@ class Connection:
                 self.send({"type": "error", "message": "Attachment unavailable"})
                 return
         if kind == "prompt":
-            await self._on_prompt(str(frame.get("text", "")), frame.get("attachments") or [])
+            await self._on_prompt(str(frame.get("text", "")), frame.get("attachments") or [],
+                                  text_only=frame.get("text_only") is True)
         elif kind in ("approve", "reject"):
             decision: Any = kind == "approve"
             if kind == "approve":
@@ -1352,7 +1354,8 @@ class Connection:
             return self
         return next((peer for peer in self._all_connections or () if peer.sink is sink), None)
 
-    async def _on_prompt(self, text: str, attachments: list[dict[str, Any]] | None = None) -> None:
+    async def _on_prompt(self, text: str, attachments: list[dict[str, Any]] | None = None,
+                         *, text_only: bool = False) -> None:
         attachments = attachments or []
         # Image attachments -> vision content blocks; other files -> a path note the
         # agent can read with its tools.
@@ -1379,7 +1382,7 @@ class Connection:
             return
         if self.managed is not None:
             try:
-                self.managed.submit(prompt, source="user",
+                self.managed.submit(prompt, source="continue_text" if text_only else "user",
                                     attachments=[a for a in attachments if a.get("is_image") and a.get("path")])
             except asyncio.QueueFull:
                 self.send({"type": "error", "message": "Session queue full"})
@@ -1429,7 +1432,8 @@ class Connection:
                     self._aux_tasks.add(task_title)
                     task_title.add_done_callback(self._aux_tasks.discard)
 
-            final_text = await run_agent.run_async(prompt, images=images or None)
+            options = {"turn_source": "continue_text"} if text_only else {}
+            final_text = await run_agent.run_async(prompt, images=images or None, **options)
             plan_updated = False
             is_plan_turn = (
                 run_agent.config.permission_mode == PermissionMode.PLAN
@@ -1480,7 +1484,7 @@ class Connection:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(run_store.record, run_agent)
             if (viewer := self._viewer(run_sink)) is not None:
-                viewer.send({"type": "error", "message": bg_error})
+                viewer.send(error_frame(exc))
         finally:
             run_sink.end_turn()
             self._bg_sessions.pop(run_sid, None)
@@ -1527,7 +1531,7 @@ class Connection:
                                     ["git", "status", "--porcelain"],
                                     cwd=str(run_agent.workspace),
                                     capture_output=True,
-                                    text=True,
+                                    text=True, errors="replace",
                                     timeout=2,
                                 )
                                 if r_git.returncode == 0:
@@ -4759,6 +4763,30 @@ def create_app(
             "last_session_explicit": last_explicit,
             "startup_view": str(settings.get("startup_view") or "last_session").strip().lower(),
         }
+
+    @app.get("/api/activity")
+    def api_activity(request: Request, totals_only: bool = False) -> Any:
+        from .activity import diagnostics
+        viewer = request.state.viewer
+        if not viewer:
+            raise HTTPException(409, "Select a session")
+        agent, store = viewer.agent, viewer.store
+        if not store or not agent or request.headers.get("x-codelet-session", store.id) != store.id:
+            raise HTTPException(409, "Session changed")
+        return diagnostics(agent, store.id, totals_only=totals_only)
+
+    @app.get("/api/activity/tasks")
+    def api_activity_tasks() -> Any:
+        from .activity import task_rows
+        from ..config import AutonomyConfig
+        auto = AutonomyConfig.from_dict(settings.get("autonomy"))
+        return task_rows(managed.state(), user_scheduler.list_jobs(), goal_mgr.list_goals(),
+                         auto.watchers, list(watcher_mgr.alerts))
+
+    @app.get("/api/activity/branches")
+    def api_activity_branches() -> Any:
+        rows = list_sessions()
+        return [{k: r.get(k) for k in ("id", "summary", "branch", "workspace")} for r in rows]
 
     @app.get("/api/schedules")
     def api_list_schedules() -> dict[str, Any]:

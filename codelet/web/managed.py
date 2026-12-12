@@ -30,6 +30,7 @@ from typing import Any, Callable
 from .. import workspace as _ws
 from ..config import PermissionMode
 from .outbound import FrameSink
+from ..llm.failures import error_frame
 from .turn_events import TurnEventSink, turn_done
 from ..persistence.plans import update_plan_state
 from ..persistence.session import (
@@ -222,11 +223,12 @@ class ManagedSession:
                 break
 
     async def _run_turn(self, text: str, source: str, attachments: list[dict[str, Any]]) -> tuple[str, str]:
-        prompt = text if source == "user" else f"[auto · plugin {source}]\n{text}"
+        interactive = source in ("user", "continue_text")
+        prompt = text if interactive else f"[auto · plugin {source}]\n{text}"
         self.busy = True
         self.cancelled_last_turn = False
         self.manager.changed()
-        if source != "user":
+        if not interactive:
             self.sink.emit({"type": "external_prompt", "text": prompt, "source": source, "ts": time.time()}, record=False)
         self.sink.start_turn()
         error = None
@@ -252,7 +254,8 @@ class ManagedSession:
             cancelled = True
             self.cancelled_last_turn = True
         except Exception as exc:                                    # never kill the runner
-            error = f"{type(exc).__name__}: {exc}"
+            failure = error_frame(exc)
+            error = failure["message"]
         finally:
             self.sink.end_turn()
             # Save BEFORE flipping busy: anyone who sees "not busy" (sidebar, API,
@@ -272,7 +275,7 @@ class ManagedSession:
             if cancelled:
                 self.sink.emit({"type": "turn_cancelled"}, record=False)
             elif error:
-                self.sink.emit({"type": "error", "message": error}, record=False)
+                self.sink.emit(failure, record=False)
             self.sink.emit({"type": "telemetry", **self.agent.telemetry.snapshot()}, record=False)
             self.sink.emit(turn_done(self.agent, cancelled=cancelled, failed=bool(error)), record=False)
             if not self.sink.subscribers:

@@ -9,7 +9,11 @@ if TYPE_CHECKING:
     from ..agent_loop import AgentLoop
 
 
-class TurnDone(TypedDict):
+class _TurnExtras(TypedDict, total=False):
+    report: dict[str, Any]
+
+
+class TurnDone(_TurnExtras):
     type: Literal["turn_done"]
     cancelled: bool
     failed: bool
@@ -26,7 +30,7 @@ class TurnDone(TypedDict):
 
 
 def turn_done(agent: AgentLoop, *, cancelled: bool, failed: bool) -> TurnDone:
-    return {
+    frame: TurnDone = {
         "type": "turn_done",
         "cancelled": cancelled,
         "failed": failed,
@@ -41,6 +45,9 @@ def turn_done(agent: AgentLoop, *, cancelled: bool, failed: bool) -> TurnDone:
         "cost_limit_hit": bool(getattr(agent, "last_cost_limit_hit", False)),
         "cost_limit_usd": float(getattr(agent.config, "turn_cost_limit_usd", 0.0) or 0.0),
     }
+    if getattr(agent, "reports", None):
+        frame["report"] = agent.reports[-1]
+    return frame
 
 
 def delta_metadata(frame: dict[str, Any]) -> dict[str, Any] | None:

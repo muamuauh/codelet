@@ -51,6 +51,19 @@ jobs:
           PYTHONUTF8: "1"
         run: pytest -q
 
+      - name: Exercise the workbench in Chrome
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+        run: python scripts/ui-regression.py
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: workbench-ui
+          path: ui-results/
+          if-no-files-found: ignore
+
       - name: Check JS syntax
         shell: pwsh
         # pwsh steps only fail on the LAST command's exit code, so check each file explicitly.

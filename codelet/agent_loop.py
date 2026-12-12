@@ -37,6 +37,7 @@ from typing import Any, Awaitable, Callable, Iterator, Union
 from rich.console import Console
 from rich.syntax import Syntax
 
+from .activity import TURN_LIMIT, TurnReport
 from .autonomy import (
     AISupervisor,
     ApprovalMemory,
@@ -49,6 +50,7 @@ from .autonomy import (
 from .config import Config, PermissionMode
 from .context import ConversationContext, spill
 from .events import AgentSink, NullSink, Status
+from .llm.failures import ModelFailure
 from .llm.invocation import StreamItem, StreamQueue, invoke_model, wait_for_first
 from .tool_scheduler import dispatch_tools
 from .hooks.runner import HookRunner
@@ -329,6 +331,9 @@ class AgentLoop:
         self._stuck_detector = StuckDetector(threshold=self.config.autonomy.stuck_repeat_threshold)
         self.last_edited_files: list[str] = []
         self.last_ran_tests: bool = False
+        self.reports: list[dict[str, Any]] = []
+        self.branch: dict[str, Any] | None = None
+        self.report: TurnReport | None = None
         self.last_turn_tool_calls: int = 0
         self.last_turn_final_text: str = ""
         if not _is_subagent:
@@ -367,12 +372,24 @@ class AgentLoop:
     ) -> str:
         """Run one user turn inside this agent's workspace (see `_run_turn`)."""
         from .plugins.runtime import use_turn_context
+        report = self.report = TurnReport(self)
+        self.last_checkpoint = None
+        status = "error"
         token = _ws.set(self.workspace)
         try:
             with use_turn_context(turn_source, self.config.permission_mode.value):
-                return await self._run_turn(user_message, images, turn_source=turn_source)
+                result = await self._run_turn(user_message, images, turn_source=turn_source)
+                status = self.last_stop_reason
+                return result
+        except asyncio.CancelledError:
+            status = "cancelled"
+            raise
         finally:
             _ws.reset(token)
+            report.finish(self, status)
+            self.reports.append(report.data)
+            del self.reports[:-TURN_LIMIT]
+            self.report = None
 
     async def _run_turn(
         self,
@@ -413,6 +430,8 @@ class AgentLoop:
         # only) so a read-only turn never leaves lasting "policy inertia" on later
         # interactive turns in the same session.
         self._turn = await self._decide_turn(user_message)
+        if turn_source == "continue_text":
+            self._turn = TurnPolicy("continue_text", read_only=True, note="Continue the interrupted answer in text only.")
         self._turn_transient_note = ""
         if self._turn is not None:
             self._sink.notice(f"turn: {self._turn.label}"
@@ -517,10 +536,31 @@ class AgentLoop:
                 self.trajectory.next_step()
             started = Trajectory.now_ms()
             try:
+                if self.report:
+                    self.report.event("model")
                 response, streamed = await self._call_llm()
             except Exception as exc:
+                if self.report:
+                    self.report.event("model_error", category=getattr(exc, "kind", "provider"),
+                                      input_tokens=self.context.estimate_tokens())
+                cockpit = getattr(self, "_cockpit", None)
+                if cockpit and isinstance(exc, ModelFailure):
+                    cockpit.store.record({
+                        "kind": "model_error", "model": self.config.model, "session_id": self._cache_key,
+                        "input_tokens": self.context.estimate_tokens(), "estimated_input": True,
+                        "category": getattr(exc, "kind", "provider"),
+                    })
+                if isinstance(exc, ModelFailure) and exc.partial:
+                    self.context.add_assistant_message([{"type": "text", "text": exc.partial}])
                 self._trace("error", where="llm_call", error=f"{type(exc).__name__}: {exc}"[:2000])
                 raise
+            if turn_source == "continue_text" and response.tool_calls:
+                # Even a provider ignoring tools=[] must not cause another side effect.
+                response.tool_calls = []
+                response.raw_content = [b for b in response.raw_content if b.get("type") != "tool_use"]
+                self._sink.notice("Text-only continuation skipped tool requests.", level="warn")
+            if self.report:
+                self.report.event("response", ttft_ms=(response.usage or {}).get("ttft_ms"))
             llm_calls += 1
             self._trace("llm_call",
                         latency_ms=round(Trajectory.now_ms() - started, 1),
@@ -564,6 +604,8 @@ class AgentLoop:
                             self._sink.notice(f"🔎 正在运行完成前验收：{vcmd}", level="dim")
                             vres = await asyncio.to_thread(run_verification, self.workspace, vcmd)
                             self.last_ran_tests = True
+                            if self.report:
+                                self.report.verify("verify", vres.ok, redact(vres.output or ""), vres.duration_ms)
                             self.autonomy_audit.record(
                                 kind="verify",
                                 tool="verify",
@@ -644,6 +686,7 @@ class AgentLoop:
                     cmd_low = str((tc.input or {}).get("command") or "").lower()
                     if any(tok in cmd_low for tok in ("pytest", "unittest", "node --test", "npm test", "pnpm test", "vitest", "jest", "cargo test", "go test")):
                         self.last_ran_tests = True
+
                 if auto_cfg is not None and auto_cfg.stuck_detector_enabled and stuck_directive is None:
                     hit = self._stuck_detector.observe(tc.name, tc.input or {}, is_error=is_err)
                     if hit is not None:
@@ -1803,6 +1846,8 @@ class AgentLoop:
              if s.get("name") not in self._disabled_tools),
             key=lambda s: str(s.get("name") or ""),
         )
+        if self._turn is not None and self._turn.label == "continue_text":
+            schemas = []
         api_msgs = self._with_turn_note(
             self._with_todo_reminder(
                 self._with_mode_notice(self.context.get_api_messages())
@@ -1838,6 +1883,12 @@ class AgentLoop:
         gap = time.time() - prev.ts if prev and prev.ts else 0
         response = self.client.chat(**kwargs)
         self._last_cache_shape = shape
+        if response.usage:
+            changes = ("history", "results", "system", "tools")
+            response.usage["prefix_change"] = (
+                ",".join(k for k, a, b in zip(changes, shape, last_shape) if a != b) or "stable"
+                if last_shape else "baseline"
+            )
         if response.usage and response.usage.get("cache_read_tokens") == 0:
             if prev is None:
                 hint = "first_call"
@@ -1929,6 +1980,9 @@ class AgentLoop:
 
     def _emit_tool(self, kind: str, tool_use_id: str, *args: Any) -> None:
         callback = getattr(self._sink, kind)
+        if self.report:
+            self.report.event(kind, tool_use_id=tool_use_id, name=args[0],
+                              failed=bool(args[2]) if kind == "tool_result" else False)
         # Preserve third-party sinks that predate correlated tool events.
         if "tool_use_id" in inspect.signature(callback).parameters:
             callback(*args, tool_use_id=tool_use_id)
@@ -2077,6 +2131,8 @@ class AgentLoop:
                 preview = f"$ {cmd}" if cmd else None
 
             if preview:
+                if self.report:
+                    self.report.event("approval", tool_use_id=call.id)
                 approved, meta = await self._resolve_approval(
                     call.name,
                     exec_input,
@@ -2085,6 +2141,8 @@ class AgentLoop:
                     allow_memory=True,
                     allow_supervisor=True,
                 )
+                if self.report:
+                    self.report.event("decision", tool_use_id=call.id, approved=approved)
                 if not approved:
                     if meta.get("source") == "supervisor_deny":
                         reason = str(meta.get("reason") or "Blocked by AI Supervisor")
@@ -2180,6 +2238,8 @@ class AgentLoop:
                         result = await self._exec_with_middleware(call.name, tool, retry_input, call_id=call.id)
                     except Exception as exc:
                         result = ToolResult(output=f"Tool raised: {exc}", is_error=True)
+        if self.report and not result.is_error and call.name in ("write_file", "edit_file"):
+            self.report.edit(str(exec_input.get("path", "")), getattr(result, "line_changes", None))
         # Mask plugin secrets (e.g. a bash `env` dump) before the output reaches the UI,
         # hooks, the model context or an L0 spill file.
         masked = redact(result.output) if isinstance(result.output, str) else result.output
@@ -2187,6 +2247,11 @@ class AgentLoop:
             result = ToolResult(output=masked, is_error=result.is_error)
         duration_ms = round((_time.perf_counter() - started_mono) * 1000.0, 1)
         self.context.record_tool_timing(call.id, started_wall, duration_ms)
+        if self.report and call.name == "bash" and re.match(
+            r"^\s*(?:python(?:3)?\s+-m\s+)?(?:pytest|unittest|node\s+--test|npm\s+test|pnpm\s+test|vitest|jest|cargo\s+test|go\s+test)\b",
+            str(exec_input.get("command") or ""), re.I,
+        ):
+            self.report.verify("bash", not result.is_error, result.output, duration_ms)
 
         self._tool_call_counts[call.name] = self._tool_call_counts.get(call.name, 0) + 1
         ui_output = result.output

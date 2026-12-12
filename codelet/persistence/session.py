@@ -428,6 +428,7 @@ def list_sessions(base_dir: Path | None = None) -> list[dict[str, Any]]:
             "created_at": data.get("created_at"),
             "updated_at": data.get("updated_at"),
             "message_count": len(data.get("messages") or []),
+            "branch": data.get("branch"),
             "owner": data.get("owner") or None,
         }
         _lru_set(_SESSION_META_CACHE, key, (st.st_mtime_ns, st.st_size, meta), _SESSION_META_CACHE_MAX)
@@ -707,6 +708,8 @@ def _serialize(
         "message_timestamps": list(getattr(agent.context, "message_timestamps", []) or []),
         "message_costs": list(getattr(agent.context, "message_costs", []) or []),
         "tool_timestamps": dict(getattr(agent.context, "tool_timestamps", {}) or {}),
+        "reports": list(getattr(agent, "reports", [])),
+        "branch": getattr(agent, "branch", None),
         "archived_count": n_arch,
         "plan": getattr(agent, "plan_state", None),
         "telemetry": _telemetry_dump(agent, snapshot_path),
@@ -793,6 +796,10 @@ def restore_into(agent: "AgentLoop", snapshot: dict[str, Any]) -> None:
     never feeds a stale system prompt to the model.
     """
     agent.context.messages = list(snapshot.get("messages") or [])
+    if hasattr(agent, "reports"):
+        from ..activity import TURN_LIMIT
+        agent.reports = list(snapshot.get("reports") or [])[-TURN_LIMIT:]
+        agent.branch = snapshot.get("branch")
     if hasattr(agent, "_last_cache_shape"):
         agent._last_cache_shape = None
     snap_id = snapshot.get("id")

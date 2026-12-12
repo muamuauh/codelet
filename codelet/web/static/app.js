@@ -124,6 +124,7 @@ const EFFORT_DESC = { ...EFFORT_DESC_I18N.zh };
 let currentLang = "zh";
 const I18N = {
   zh: {
+    "side.activity": "工作台记录",
     "side.new_chat": "新建对话",
     "side.conversations": "对话",
     "side.plugins_packs": "插件扩展",
@@ -319,6 +320,7 @@ const I18N = {
     "turn.resumed": "已继续执行",
   },
   en: {
+    "side.activity": "Activity",
     "side.new_chat": "New chat",
     "side.conversations": "Conversations",
     "side.plugins_packs": "Plugins · Packs",
@@ -1680,8 +1682,9 @@ function render(ev) {
       } else if (outcome.banner === "pause") {
         appendPauseBanner(ev);
       }
+      Activity.showSummary(ev.report);
       if (atBottom()) scroll();
-      if (ev.type === "turn_done") handleTurnFinishedQueue(outcome.advance);
+      if (ev.type === "turn_done") Activity.afterTurn(outcome.advance);
       return;
     }
     case "phase":
@@ -1695,7 +1698,7 @@ function render(ev) {
       resumingId = "";
       if (current) { flushAssistantMarkdown(current); finalizeAssistantTurn(current, { cancelled: true }); }
       if (isCompacting) setCompactingState(false);
-      appendTransientNote(el("div", "note error", ev.message));
+      Activity.failure(ev);
       current = null; setBusy(false); toggleEmpty(); scroll();
       return;
     }
@@ -2363,7 +2366,7 @@ function dismissDrawer() {
 }
 $("drawer-shade").addEventListener("click", dismissDrawer);
 document.addEventListener("keydown", e => {
-  if (e.key === "Escape" && !document.querySelector(".modal:not(.hidden), .popover:not(.hidden)") && dismissDrawer()) {
+  if (e.key === "Escape" && !$("activity").open && !document.querySelector(".modal:not(.hidden), .popover:not(.hidden)") && dismissDrawer()) {
     e.preventDefault();
     e.stopImmediatePropagation();
   }
@@ -4512,6 +4515,7 @@ function hydrateTraceSteps(b, steps) {
 
 function attachHistoryTrace(b, steps) {
   ensureTrace(b, { open: false, running: false });
+  b.traceEl.toolIds = new Set(steps.map(step => step.tool_use_id).filter(Boolean));
   const shouldOpen = !b.text.trim();
   if (shouldOpen) {
     hydrateTraceSteps(b, steps);
@@ -5106,6 +5110,7 @@ function onResumed(ev) {
         toggleEmpty();
         scroll(true);
       }
+      restoreView(sidNow);
     });
     return;
   }
@@ -5131,6 +5136,7 @@ function onResumed(ev) {
     attachPlanReview(lastPlanCandidate);
   }
   toggleEmpty(); scroll(true);
+  restoreView(ev.id);
 }
 
 // ---------- confirm & diff modals ----------
@@ -5157,7 +5163,33 @@ function askConfirm({ title, message, okText = "Confirm", danger = false }) {
 }
 const _approvalQueue = [];
 let _approvalActive = null;
+let approvalFocus = null;
+function restoreApprovalFocus() {
+  const target = approvalFocus;
+  approvalFocus = null;
+  if (target?.isConnected && !target.closest("[inert]")) target.focus({preventScroll:true});
+  else $("input").focus({preventScroll:true});
+}
+function cyclePanelFocus(event, panel) {
+  const controls = [...panel.querySelectorAll("button:not(:disabled),input:not(:disabled),textarea:not(:disabled),select,summary,[tabindex='0']")]
+    .filter(node => node.getClientRects().length && !node.closest("[inert]"));
+  if (!controls.length) return;
+  const first = controls[0], last = controls.at(-1);
+  if (!panel.contains(document.activeElement) || document.activeElement === (event.shiftKey ? first : last)) {
+    event.preventDefault();
+    (event.shiftKey ? last : first).focus();
+  }
+}
+document.addEventListener("keydown", event => {
+  if (event.key !== "Tab" || $("activity").open) return;
+  if (!$("modal").classList.contains("hidden")) return cyclePanelFocus(event, $("modal"));
+  if (document.querySelector(".modal:not(.hidden), .popover:not(.hidden)")) return;
+  if ($("app").matches(".overlay-right.insp-open")) cyclePanelFocus(event, $("inspector"));
+  else if ($("app").matches(".overlay-left:not(.side-collapsed)")) cyclePanelFocus(event, $("sidebar"));
+}, true);
 function _renderApprovalItem(ev) {
+  if ($("activity").open) $("activity").close();
+  if (!approvalFocus) approvalFocus = document.activeElement;
   _approvalActive = ev;
   const suffix = _approvalQueue.length > 0 ? ` (+${_approvalQueue.length})` : "";
   const isSbxRetry = ev.tool === "bash_sandbox_retry";
@@ -5240,6 +5272,7 @@ function _renderApprovalItem(ev) {
     _approvalActive = null;
     if (typeof _minimizedApprovals !== "undefined") _minimizedApprovals.delete(ev.id);
     if (_approvalQueue.length > 0) _renderApprovalItem(_approvalQueue.shift());
+    else restoreApprovalFocus();
     if (typeof refreshAutonomyInbox === "function") refreshAutonomyInbox({ silent: true });
   };
   approveBtn.onclick = () => decide(true);
@@ -5299,8 +5332,38 @@ $("conn-retry-btn")?.addEventListener("click", () => {
 });
 let wsPingTimer = null;
 let wsEverConnected = false;
+function viewKey() { return "codelet_view_v1_" + JSON.stringify([activeWorkspace, activeSession]); }
+function rememberView() {
+  if (!activeSession || resumingId) return;
+  const state = { tab:activeInspectorTab, open:isInspectorOpen(), mode:historyViewMode,
+    distance:atBottom() ? 0 : Math.max(0,scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop),
+    panes:[...document.querySelectorAll("#inspector details[id][open]")].map(d=>d.id) };
+  try { localStorage.setItem(viewKey(),JSON.stringify(state)); } catch (_) {}
+}
+function restoreView(id) {
+  if (!id || id !== activeSession) return;
+  let view;
+  try { view = JSON.parse(localStorage.getItem(viewKey())); } catch (_) {}
+  if (!view) return;
+  if (!compactLeft && !$("app").classList.contains("overlay-right")) {
+    if (view.open && [...document.querySelectorAll(".insp-tab")].some(el=>el.dataset.tab===view.tab)) openInspector(view.tab);
+    else closeInspector();
+  }
+  document.querySelectorAll("#inspector details[id]").forEach(d=>{ d.open = view.panes?.includes(d.id) || false; });
+  if (view.mode === historyViewMode && view.distance > 0) requestAnimationFrame(()=>{
+    if (id !== activeSession || resumingId) return;
+    _pauseAutoFollow();
+    scroller.scrollTop = Math.max(0,scroller.scrollHeight-scroller.clientHeight-view.distance);
+  });
+}
+window.addEventListener("pagehide",rememberView);
 function send(o) {
   if (ws && ws.readyState === 1) {
+    if (["resume", "set_workspace", "new_conversation"].includes(o.type)) {
+      // An explicit navigation must win over a slower startup session listing.
+      autoResumeDone = true;
+      rememberView();
+    }
     ws.send(JSON.stringify(o));
     if (["resume", "new_conversation", "set_workspace"].includes(o.type) && compactLeft) dismissDrawer();
     if (o.type === "resume") resumingId = o.id;
@@ -5828,6 +5891,7 @@ function saveDraft() {
 }
 function selectConversation(id, workspace, fresh = false) {
   if (activeSession === id && activeWorkspace === workspace) return;
+  if ($("activity").open) $("activity").close();
   saveDraft();
   if (activeSession && attachments.length) stagedFiles.set(activeSession, attachments);
   if (activeSession && btwAttachments.length) stagedBtwFiles.set(activeSession, btwAttachments);
@@ -10817,6 +10881,7 @@ function _minimizeActiveApproval() {
   $("modal")?.classList.add("hidden");
   _approvalActive = null;
   if (_approvalQueue.length > 0) _renderApprovalItem(_approvalQueue.shift());
+  else restoreApprovalFocus();
   showToast("审批已收起到顶栏「自治收件箱」，可随时继续处理", { level: "info" });
   refreshAutonomyInbox({ silent: true });
 }
@@ -11220,3 +11285,5 @@ $("st-wsp-save")?.addEventListener("click", async () => {
 // Load workspace profile whenever Settings Center opens & pull inbox badge on boot
 $("settings-btn")?.addEventListener("click", () => { loadWorkspaceProfileSettings(); });
 setTimeout(() => refreshAutonomyInbox({ silent: true }), 1200);
+
+Activity.init();

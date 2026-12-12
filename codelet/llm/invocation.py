@@ -10,6 +10,7 @@ from typing import Awaitable, Callable
 from ..events import AgentSink
 from .base import LLMResponse
 from .cancellation import StreamControl
+from .failures import ModelFailure
 
 StreamItem = tuple[str, str] | None
 StreamQueue = asyncio.Queue[StreamItem]
@@ -54,10 +55,21 @@ async def invoke_model(
 ) -> tuple[LLMResponse, bool]:
     """Return the response and whether the sink already displayed its text."""
     started = time.perf_counter()
-    if streaming and sink.wants_stream:
-        response, printed = await _stream(chat, sink, wait_first)
-    else:
-        response, printed = await asyncio.to_thread(chat), False
+    for attempt in range(2):
+        try:
+            if streaming and sink.wants_stream:
+                response, printed = await _stream(chat, sink, wait_first)
+            else:
+                try:
+                    response, printed = await asyncio.to_thread(chat), False
+                except Exception as exc:
+                    raise ModelFailure(exc) from exc
+            break
+        except ModelFailure as exc:
+            if attempt or exc.retry_delay is None:
+                raise
+            sink.notice(f"{exc.kind} · retrying model request in {exc.retry_delay:g}s", level="warn")
+            await asyncio.sleep(exc.retry_delay)
     if response.usage is not None and not response.usage.get("latency_ms"):
         response.usage["latency_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
     return response, printed
@@ -98,6 +110,7 @@ async def _stream(
     try:
         first = await wait_first(queue)
         printed_text = False
+        parts: list[str] = []
         emit_reasoning = getattr(sink, "reasoning_delta", None)
 
         def _emit(item: tuple[str, str]) -> None:
@@ -108,6 +121,7 @@ async def _stream(
                 if callable(emit_reasoning):
                     emit_reasoning(chunk)
             else:
+                parts.append(chunk)
                 sink.text_delta(chunk)
                 printed_text = True
 
@@ -128,7 +142,10 @@ async def _stream(
         if printed_text:
             sink.stream_end()
 
-        response = await task
+        try:
+            response = await task
+        except Exception as exc:
+            raise ModelFailure(exc, "".join(parts), emitted=first is not None) from exc
     finally:
         if not task.done():
             control.stopped.set()

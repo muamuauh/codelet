@@ -55,6 +55,7 @@ class SessionDelivery {
     const slash = item.text.startsWith("/") && !item.attachments.length;
     const frame = slash ? { type: "slash", line: item.text } : {
       type: "prompt", text: item.text,
+      ...(item.textOnly ? {text_only:true} : {}),
       attachments: item.attachments.map(({name, path, is_image}) => ({name, path, is_image})),
     };
     if (!sendFrame({ ...frame, session_id: sid, workspace, client_message_id: item.id })) return false;

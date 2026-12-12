@@ -24,6 +24,19 @@ class ToolResult:
     sandbox_reason: str = ""
     sandbox_blocked_hosts: tuple[str, ...] = ()
     sandbox_backend: str = ""
+    line_changes: tuple[int, int] | None = None
+
+
+def count_line_changes(old: str, new: str) -> tuple[int, int] | None:
+    """Bound diff work on large or very repetitive files."""
+    import difflib
+    if len(old) + len(new) > 512_000:
+        return None
+    before, after = old.splitlines(keepends=True), new.splitlines(keepends=True)
+    if len(before) + len(after) > 10_000:
+        return None
+    matched = sum(block.size for block in difflib.SequenceMatcher(None, before, after).get_matching_blocks())
+    return len(after) - matched, len(before) - matched
 
 
 class Tool(ABC):

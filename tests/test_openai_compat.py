@@ -236,4 +236,5 @@ def test_finish_reason_length_mapped(monkeypatch):
 def test_init_passes_api_key_and_base_url(monkeypatch):
     _make_client(monkeypatch, _oa_response(content="x"))
     inst = _StubOpenAI.instances[0]
-    assert inst.init_kwargs == {"api_key": "k", "base_url": "https://x.example/v1"}
+    # Request retries are controlled by the invocation layer, including partial streams.
+    assert inst.init_kwargs == {"api_key": "k", "base_url": "https://x.example/v1", "max_retries": 0}

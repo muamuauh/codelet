@@ -53,6 +53,7 @@
 | 模块 | 核心能力 |
 | :--- | :--- |
 | **异步并行 Agent Loop** | 原生 `asyncio` 驱动，单轮多 `tool_use` 经 `asyncio.gather` 并发执行并严格按原始顺序回填（同文件并发写自动串行防覆盖），单个工具异常自动隔离；支持 `edit_file` 批量 `edits`/`replace_all`、实时 Token / 推理链流式输出、随时 **Stop** 中断，以及 `AUTO` 模式下未完成 todo 自动续跑（带 `auto_continue_max` 与暂停原因提示）。 |
+| **[工作台记录](docs/optimization-roadmap.md)** | 从左侧查看回合时间线、缓存和模型对比、预算、后台任务与会话分支。可按会话设置费用和 Token 提醒，启用 Cockpit 后还能查看跨会话记录并设置当日提醒。 |
 | **原生 Cockpit 驾驶舱** | 内置 `cockpit` 插件（默认启用）：顶部支持按项目筛选、历史会话检视与 3s 级自动刷新；SVG 上下文环形仪表盘 + 5 段悬浮构成明细 + 一键 `/compact`；精确解析缓存读写（含 `cacheCreationInputTokens` / `ephemeral_*`）与中转站实付 `cost`（支持按 profile 切换计费来源），将摘要/标题/`/btw`/router 等辅助调用独立记账；TTFT / 均值 / P95 延迟与 `tok/s` 近 24 轮趋势图及跨会话今日 / 7 日消费统计。 |
 | **CLI 终端模式（Rich REPL & 单次执行）** | 零浏览器依赖的终端交互模式（`codelet` 或 `python -m codelet`），支持交互式 REPL 与单次命令行任务（`codelet "任务描述"`），完整复用核心 `AgentLoop`、流式输出、diff 审批、`--mode` / `--effort` / `--profile` / `--resume` / `--trace` 及绝大多数 `/slash` 命令，适合 SSH 远程开发、纯终端工作流与脚本集成；与 Web / 桌面端共享 `~/.codelet/` 配置、会话与定时任务列表。 |
 | **桌面客户端与三栏工作台** | 提供 **Windows 独立桌面版**（Electron + 内置 PyInstaller 后端，零 Python 环境开箱即用）：支持 4 套内置配色与排印预设（**暖曜石与纸感**默认 / 石墨靛蓝 / 北欧雾蓝 / 鼠尾草工作室，同步标题栏与启动页）及 4 档对话字号、历史按天自动折叠与全文搜索（`Ctrl+Shift+F`）、消息复制/编辑重发/分叉、>25 行代码块折叠与 Wrap、图片 Lightbox 预览、关闭窗口询问（托盘 / 退出）、开机静默自启（`--hidden`）、可选 Windows 定时唤醒（`CodeletAutoWake`）、右键 **Open with codelet**、`electron-updater` 实时进度自动更新；支持用户级定时任务（Cron / 固定间隔 / 一次性提醒 + 右侧 `Schedules` 面板）与四分区 **设置中心（通用 / 模型与接口 / 插件 / 关于）**，支持花费与轻量模型路由（`compact_model` / `subagent_model` / `aux_model`）及 Windows DPAPI 加密存储 API Key 与插件密钥。 |

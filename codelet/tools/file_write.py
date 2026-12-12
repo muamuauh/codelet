@@ -6,7 +6,7 @@ import difflib
 from pathlib import Path
 from typing import Any
 
-from .base import Tool, ToolResult
+from .base import Tool, ToolResult, count_line_changes
 
 
 class FileWriteTool(Tool):
@@ -53,8 +53,18 @@ class FileWriteTool(Tool):
         filepath = _ws.resolve(params["path"])
         content = params.get("content", "")
         try:
+            old = None
+            size = filepath.stat().st_size
+            if size <= 512_000 and filepath.is_file():
+                old = filepath.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            old = ""
+        except (OSError, UnicodeError):
+            old = None
+        try:
             filepath.parent.mkdir(parents=True, exist_ok=True)
             filepath.write_text(content, encoding="utf-8")
-            return ToolResult(output=f"Wrote {len(content)} chars to {filepath}")
+            return ToolResult(output=f"Wrote {len(content)} chars to {filepath}",
+                              line_changes=count_line_changes(old, content) if old is not None else None)
         except Exception as exc:
             return ToolResult(output=f"Error writing file: {exc}", is_error=True)

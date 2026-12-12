@@ -95,6 +95,7 @@ class TurnUsage:
     cost_source: str = "estimate"
     cache_reported: bool = False
     cache_hint: str = ""
+    prefix_change: str = ""
 
     @property
     def effective_uncached_input(self) -> int:
@@ -137,6 +138,7 @@ def _row_from_dict(item: Any, default_kind: str = "aux") -> "TurnUsage | None":
             cache_read_tokens=int(item.get("cache_read_tokens") or 0),
             cache_reported=cache_reported(item),
             cache_hint=str(item.get("cache_hint") or ""),
+            prefix_change=str(item.get("prefix_change") or ""),
             cache_write_tokens=int(item.get("cache_write_tokens") or 0),
             uncached_input_tokens=int(uncached_raw) if uncached_raw is not None else None,
             latency_ms=float(item.get("latency_ms") or 0.0),
@@ -195,6 +197,7 @@ class Telemetry:
         """Append one LLM-call usage record. Returns the row for callers that
         want to log it inline."""
         row = self._build_row(model, usage, context_tokens=context_tokens)
+        row.prefix_change = str(usage.get("prefix_change") or "")
         if row.cache_reported and not row.cache_read_tokens and row.input_tokens >= LONG_PROMPT_TOKENS:
             row.cache_hint = str(usage.get("cache_hint") or ("first_call" if not self.turns else "unknown"))
         self.turns.append(row)
