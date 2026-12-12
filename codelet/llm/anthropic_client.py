@@ -299,7 +299,7 @@ class AnthropicClient(LLMClient):
                 "cache_exclusive": True,
                 "total_input_tokens": ipt + cache_read + cache_write,
             }
-            if cache_read:
+            if getattr(u, "cache_read_input_tokens", None) is not None:
                 usage["cache_read_tokens"] = cache_read
             if cache_write:
                 usage["cache_write_tokens"] = cache_write

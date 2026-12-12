@@ -77,6 +77,7 @@ from ..settings import (
 from ..skills.loader import load_skills
 from ..plugins.app import AppPluginHost, get_host as get_app_host, set_host as set_app_host
 from .managed import ManagedSession, ManagedSessionManager
+from .outbound import FrameSink, Outbox
 from ..slash.loader import expand_command, load_commands
 from ..system_prompt import build_system_prompt
 
@@ -281,7 +282,7 @@ class WebSocketSink:
     wants_stream = True
     handles_max_turns_ui = True
 
-    def __init__(self, outbound: "asyncio.Queue[dict[str, Any]]") -> None:
+    def __init__(self, outbound: FrameSink) -> None:
         self._out = outbound
         self.pending: dict[str, asyncio.Future[bool]] = {}
         self.pending_meta: dict[str, dict[str, Any]] = {}
@@ -545,7 +546,7 @@ class Connection:
         }
         self._ws_ui_state: dict[str, Any] = {}
         self.catalog = catalog or ModelCatalog(ttl_seconds=resolve_ttl_seconds(settings))
-        self.outbound: "asyncio.Queue[dict[str, Any]]" = asyncio.Queue()
+        self.outbound = Outbox()
         self.sink = WebSocketSink(self.outbound)
         self.busy = False
         self._active_turn_task: asyncio.Task[Any] | None = None
@@ -938,28 +939,19 @@ class Connection:
     # ---- outbound pump ----
 
     async def sender(self) -> None:
-        pending_next: dict[str, Any] | None = None
-        while True:
-            frame = pending_next if pending_next is not None else await self.outbound.get()
-            pending_next = None
-            # Coalesce consecutive text/reasoning deltas already waiting in the
-            # outbound queue into one WebSocket frame while preserving strict order.
-            ftype = frame.get("type")
-            if ftype in ("text_delta", "reasoning_delta"):
-                chunks = [str(frame.get("text") or "")]
-                while len(chunks) < 32:
-                    try:
-                        nxt = self.outbound.get_nowait()
-                    except asyncio.QueueEmpty:
-                        break
-                    if nxt.get("type") == ftype:
-                        chunks.append(str(nxt.get("text") or ""))
-                    else:
-                        pending_next = nxt
-                        break
-                if len(chunks) > 1:
-                    frame = {**frame, "text": "".join(chunks)}
-            await self.ws.send_json(frame)
+        try:
+            while (payload := await self.outbound.get()) is not None:
+                await asyncio.wait_for(self.ws.send_text(payload), timeout=15)
+                del payload  # release a large snapshot before waiting for the next frame
+        except asyncio.TimeoutError:
+            self.outbound.close()
+        except (WebSocketDisconnect, OSError, RuntimeError):
+            self.outbound.close()
+            return
+        # The viewer is too far behind. Reconnect and replay instead of
+        # silently dropping frames or blocking other viewers of this turn.
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(self.ws.close(code=1013, reason="slow consumer"), timeout=2)
 
     def send(self, frame: dict[str, Any]) -> None:
         self.outbound.put_nowait(frame)
@@ -1804,6 +1796,12 @@ class Connection:
         snap = rt.snapshot(balance_view=balance_view)
         snap["session_id"] = sid
         snap["viewing_history"] = False
+        snap["outbound"] = {
+            "queued_bytes": self.outbound.queued_bytes,
+            "peak_bytes": self.outbound.peak_bytes,
+            "snapshot_bytes": self.outbound.snapshot_bytes,
+            "limit_bytes": self.outbound.max_bytes,
+        }
         snap["autonomy_audit"] = autonomy_audit
         return snap
 
@@ -3629,7 +3627,9 @@ def create_app(
                 "cache_read_tokens": a_rec.cache_read_tokens,
                 "cache_write_tokens": a_rec.cache_write_tokens,
                 "cost_usd": a_rec.cost_usd,
-                "cost_basis": a_rec.cost_basis,
+                "cost_source": a_rec.cost_source,
+                "cache_reported": a_rec.cache_reported,
+                "kind": a_rec.kind,
                 "source": "watcher_triage",
             })
 
@@ -5825,6 +5825,7 @@ def create_app(
         finally:
             connections.discard(conn)
             sender_task.cancel()
+            conn.outbound.close()
             # Keep actively running foreground turns alive in shared_bg_registry across
             # transient WS disconnects or page refreshes instead of killing them.
             detached_fg = False

@@ -58,16 +58,26 @@ def _has_field(obj: Any, *names: str) -> bool:
     return any(_field(obj, n) is not None for n in names)
 
 
-def _int_field(obj: Any, *names: str) -> int:
-    """First non-zero integer among `names` (0 if none)."""
-    for n in names:
+def _optional_count(obj: Any, *names: str) -> int | None:
+    """A reported zero is evidence. An absent or malformed field is not."""
+    result = None
+    for name in names:
+        raw = _field(obj, name)
+        if raw is None:
+            continue
         try:
-            v = int(_field(obj, n) or 0)
-        except (TypeError, ValueError):
-            v = 0
-        if v:
-            return v
-    return 0
+            value = int(raw)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if value > 0:
+            return value
+        if value == 0:
+            result = 0
+    return result
+
+
+def _int_field(obj: Any, *names: str) -> int:
+    return _optional_count(obj, *names) or 0
 
 
 class OpenAICompatClient(LLMClient):
@@ -209,6 +219,18 @@ class OpenAICompatClient(LLMClient):
                 if emitted_any or not self._is_bad_request(first_exc):
                     raise
                 cur_kw = dict(kwargs)
+                # If only the usage extension is rejected, preserve the exact
+                # cacheable request instead of spending retries stripping hints.
+                if use_stream_opts and "stream_options" in str(first_exc).lower():
+                    try:
+                        res = self._chat_streaming(kwargs, _tracked_text, on_reasoning=r_cb, include_usage=False)
+                    except Exception as retry_error:
+                        if emitted_any or not self._is_bad_request(retry_error):
+                            raise
+                        use_stream_opts = False
+                    else:
+                        self._stream_options_unsupported = True
+                        return res
                 # 1) Retry without `reasoning_effort` first while KEEPING cache hints intact.
                 if "reasoning_effort" in cur_kw:
                     rejected_eff = str(cur_kw["reasoning_effort"])
@@ -397,21 +419,24 @@ class OpenAICompatClient(LLMClient):
 
     @staticmethod
     def _extract_usage(usage_obj: Any) -> dict[str, Any]:
-        ipt = int(_field(usage_obj, "prompt_tokens") or 0)
-        out_tok = int(_field(usage_obj, "completion_tokens") or 0)
+        ipt = _int_field(usage_obj, "prompt_tokens", "input_tokens")
+        out_tok = _int_field(usage_obj, "completion_tokens", "output_tokens")
         usage: dict[str, Any] = {
             "input_tokens": ipt,
             "output_tokens": out_tok,
         }
-        details = _field(usage_obj, "prompt_tokens_details")
-        details_cached = 0
+        details = _field(usage_obj, "prompt_tokens_details") or _field(usage_obj, "input_tokens_details")
+        details_cached = _optional_count(details, "cached_tokens", "cache_read_tokens", "cacheReadInputTokens")
+        top_cached = _optional_count(usage_obj, "prompt_cache_hit_tokens", "cached_tokens")
+        if not ipt and top_cached is not None and _has_field(usage_obj, "prompt_cache_miss_tokens"):
+            ipt = top_cached + _int_field(usage_obj, "prompt_cache_miss_tokens")
+            usage["input_tokens"] = ipt
         details_write = 0
         # Anthropic-style cache-write fields some relays (e.g. ZenMux) put inside
         # prompt_tokens_details. Their presence also means `prompt_tokens` is the
         # *uncached* remainder (Anthropic accounting), not an inclusive total.
         anthropic_details = False
         if details is not None:
-            details_cached = _int_field(details, "cached_tokens", "cache_read_tokens")
             details_write = _int_field(
                 details, "cache_creation_tokens", "cache_write_tokens",
                 "cacheCreationInputTokens", "cache_creation_input_tokens",
@@ -420,7 +445,7 @@ class OpenAICompatClient(LLMClient):
                          + _int_field(details, "ephemeral_1h_input_tokens"))
             details_write = details_write or ephemeral
             anthropic_details = _has_field(
-                details, "cacheCreationInputTokens", "cache_creation_input_tokens",
+                details, "cacheCreationInputTokens", "cache_creation_input_tokens", "cacheReadInputTokens",
                 "ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens",
             )
         # Relay-reported billed cost (ZenMux: usage.cost as a decimal string).
@@ -430,20 +455,11 @@ class OpenAICompatClient(LLMClient):
                 usage["provider_cost_usd"] = float(provider_cost)
             except (TypeError, ValueError):
                 pass
-        anthropic_cached = int(
-            _field(usage_obj, "cache_read_input_tokens")
-            or _field(usage_obj, "cache_read_tokens")
-            or 0
-        )
-        cached = details_cached or anthropic_cached
-        if cached:
+        anthropic_cached = _optional_count(usage_obj, "cache_read_input_tokens", "cache_read_tokens")
+        cached = details_cached or top_cached or anthropic_cached or 0
+        if any(v is not None for v in (details_cached, top_cached, anthropic_cached)):
             usage["cache_read_tokens"] = cached
-        cache_write = int(
-            _field(usage_obj, "cache_creation_input_tokens")
-            or _field(usage_obj, "cache_write_tokens")
-            or details_write
-            or 0
-        )
+        cache_write = _int_field(usage_obj, "cache_creation_input_tokens", "cache_write_tokens") or details_write
         if cache_write:
             usage["cache_write_tokens"] = cache_write
 
@@ -452,7 +468,7 @@ class OpenAICompatClient(LLMClient):
         # alongside Anthropic cache fields (or `prompt_tokens < cached + cache_write`).
         if (cached + cache_write) > 0:
             is_exclusive = anthropic_details or (ipt < cached + cache_write) or (
-                details_cached == 0 and (anthropic_cached > 0 or cache_write > 0)
+                not (details_cached or top_cached) and (anthropic_cached or cache_write)
             )
             if is_exclusive:
                 usage["cache_exclusive"] = True
@@ -533,7 +549,7 @@ class OpenAICompatClient(LLMClient):
     def _with_cache_control(oa_messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Attach Anthropic-style `cache_control: {"type": "ephemeral"}` breakpoints
         for Claude models routed through OpenAI-compatible gateways (e.g. ZenMux /
-        OpenRouter). Marks the system prompt and the second-to-last message so the
+        OpenRouter). Marks the system prompt and two recent messages so the
         prefix stays cached across turns without mutating the original list."""
         if not oa_messages:
             return oa_messages
@@ -559,7 +575,7 @@ class OpenAICompatClient(LLMClient):
         # messages so multi-step tool loops cache accumulated tool outputs (falls back
         # cleanly via 400 handler if a relay rejects cache_control on tool messages).
         marked = 0
-        for idx in range(len(out) - 1, 0, -1):
+        for idx in range(len(out) - 1, -1, -1):
             role = out[idx].get("role")
             content = out[idx].get("content")
             if role in ("user", "assistant", "tool") and (

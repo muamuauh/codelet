@@ -29,6 +29,7 @@ from typing import Any, Callable
 
 from .. import workspace as _ws
 from ..config import PermissionMode
+from .outbound import FrameSink
 from ..persistence.plans import update_plan_state
 from ..persistence.session import (
     SessionStore,
@@ -54,7 +55,7 @@ class FanoutSink:
 
     def __init__(self, session: "ManagedSession") -> None:
         self._session = session
-        self.subscribers: list["asyncio.Queue[dict[str, Any]]"] = []
+        self.subscribers: list[FrameSink] = []
         self.recording = False
         self.turn_events: list[dict[str, Any]] = []
 
@@ -211,7 +212,7 @@ class ManagedSession:
                 "unread": self.unread, "queued": self._queue.qsize(), "mode": self.agent.config.permission_mode.value}
 
     # ---- viewers ----------------------------------------------------------------
-    def attach(self, q: "asyncio.Queue[dict[str, Any]]") -> None:
+    def attach(self, q: FrameSink) -> None:
         if q not in self.sink.subscribers:
             self.sink.subscribers.append(q)
         self.unread = False
@@ -219,7 +220,7 @@ class ManagedSession:
             q.put_nowait(frame)
         self.manager.changed()
 
-    def detach(self, q: "asyncio.Queue[dict[str, Any]]") -> None:
+    def detach(self, q: FrameSink) -> None:
         with contextlib.suppress(ValueError):
             self.sink.subscribers.remove(q)
 

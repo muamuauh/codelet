@@ -54,6 +54,10 @@ def balance_endpoint(base_url: str | None) -> str:
     return f"{ZENMUX_DEFAULT_BASE}/management/payg/balance"
 
 
+def _cache_pct(value: float | None) -> str:
+    return "n/a" if value is None else f"{value}%"
+
+
 class CockpitStore:
     """Append-only cross-session spend & token log (~/.codelet/cockpit_usage.jsonl)."""
 
@@ -478,7 +482,8 @@ class CockpitStatusTool(Tool):
         lines = [
             f"Model: {snap['model']} | Mode: {snap['mode']}",
             f"Context: {ctx['used']:,} / {ctx['limit']:,} ({ctx['pct']}%) | Compactions: {ctx['compactions']}",
-            f"Cache hit: {cache['cumulative_hit_pct']}% (latest {cache['latest_hit_pct']}%)",
+            f"Cache hit: {_cache_pct(cache['cumulative_hit_pct'])} (latest {_cache_pct(cache['latest_hit_pct'])}, "
+            f"coverage {cache['reported_calls']}/{cache['total_calls']})",
             f"Speed: {perf['latest_speed_tps'] or 'n/a'} tok/s | Latency: {perf['latest_latency_ms'] or 'n/a'} ms",
             f"Spend: today ${snap['usage']['today']['cost_usd']:.4f} | 7d ${snap['usage']['last_7d']['cost_usd']:.4f}",
         ]
@@ -513,6 +518,9 @@ class CockpitPlugin:
                 "model": row.model or ctx.host.config.model,
                 "input_tokens": row.input_tokens,          # total prompt: uncached + cache read + cache write
                 "cache_read_tokens": row.cache_read_tokens,
+                "cache_reported": row.cache_reported,
+                "cache_hint": row.cache_hint,
+                "ttft_ms": row.ttft_ms,
                 "cache_write_tokens": row.cache_write_tokens,
                 "output_tokens": row.output_tokens,
                 "cost_usd": row.cost_usd,
@@ -561,7 +569,7 @@ class CockpitPlugin:
             return (
                 f"cockpit · {snap['model']} [{snap['mode']}] · "
                 f"ctx {c['pct']}% ({c['used']:,}/{c['limit']:,}) · "
-                f"cache {snap['cache']['cumulative_hit_pct']}% · "
+                f"cache {_cache_pct(snap['cache']['cumulative_hit_pct'])} · "
                 f"speed {p['latest_speed_tps'] or '—'} tok/s{bal_str}"
             )
 

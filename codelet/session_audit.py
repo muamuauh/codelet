@@ -15,11 +15,24 @@ from typing import Any
 
 from .persistence.session import SESSION_DIR, archive_path
 from .trajectory import TOOL_ERRORS_LOG
+from .telemetry import cache_reported, resolve_input_tokens
 
 DEFAULT_USAGE_LOG = Path.home() / ".codelet" / "cockpit_usage.jsonl"
 
 _EDIT_TOOLS = {"edit_file", "write_file"}
 _READ_TOOLS = {"read_file", "write_file"}
+
+
+def _cache_ratio(rows: list[dict[str, Any]]) -> float | None:
+    total = hits = 0
+    for row in rows:
+        if not isinstance(row, dict) or row.get("kind", "chat") != "chat" or not cache_reported(row):
+            continue
+        # Modern rows use inclusive input. Legacy relays can report the remainder.
+        tokens, _, read, _ = resolve_input_tokens(row)
+        total += tokens
+        hits += read
+    return round(hits / total, 3) if total else None
 
 
 def _norm_path(raw: Any) -> str:
@@ -131,10 +144,7 @@ def analyze_session_snapshot(snapshot: dict[str, Any], session_path: Path) -> di
                         })
 
     tel = snapshot.get("telemetry") if isinstance(snapshot.get("telemetry"), dict) else {}
-    in_tok = int(tel.get("input_tokens") or 0)
-    cache_read = int(tel.get("cache_read_tokens") or 0)
-    cache_denom = in_tok + cache_read
-    cache_hit = round(cache_read / cache_denom, 3) if cache_denom > 0 else None
+    cache_hit = _cache_ratio(tel.get("turns") or [tel])
 
     return {
         "id": str(snapshot.get("id") or session_path.stem),
@@ -231,13 +241,10 @@ def _load_usage_summary(path: Path, *, limit: int = 200) -> dict[str, Any]:
 
     recent = rows[-limit:]
     cost = sum(float(r.get("cost_usd") or 0.0) for r in recent)
-    in_tok = sum(int(r.get("input_tokens") or 0) for r in recent)
-    cache_read = sum(int(r.get("cache_read_tokens") or 0) for r in recent)
-    denom = in_tok + cache_read
     return {
         "turns": len(recent),
         "cost_usd": round(cost, 4),
-        "cache_hit_ratio": round(cache_read / denom, 3) if denom > 0 else None,
+        "cache_hit_ratio": _cache_ratio(recent),
     }
 
 

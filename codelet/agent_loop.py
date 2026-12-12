@@ -26,9 +26,11 @@ import asyncio
 import contextlib
 import hashlib
 import inspect
+import json
 import os
 import random
 import re
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -316,6 +318,7 @@ class AgentLoop:
         # Stable prompt-cache routing key (bound to session_id when persisted)
         # and the permission mode baked into the current static system prompt.
         self._cache_key: str = uuid.uuid4().hex[:16]
+        self._last_cache_shape: tuple[int, int, int, int] | None = None
         self._prompt_mode: str = self.config.permission_mode.value
         # Optional System-1 fast decision client (e.g. TypeSafe Jev).
         self.decision_client: Any = None
@@ -1680,13 +1683,21 @@ class AgentLoop:
         # Tuple queue: ("text", delta) | ("reasoning", delta) | None (sentinel)
         queue: "asyncio.Queue[tuple[str, str] | None]" = asyncio.Queue()
 
-        def on_text(delta: str) -> None:
+        # Reserve capacity before scheduling callbacks. A bounded asyncio.Queue
+        # alone would leave an unbounded call_soon_threadsafe backlog.
+        slots = threading.BoundedSemaphore(128)
+
+        def publish(kind: str, delta: str) -> None:
+            while not slots.acquire(timeout=0.05):
+                control.check()
             control.check()
-            loop.call_soon_threadsafe(queue.put_nowait, ("text", delta))
+            loop.call_soon_threadsafe(queue.put_nowait, (kind, delta))
+
+        def on_text(delta: str) -> None:
+            publish("text", delta)
 
         def on_reasoning(delta: str) -> None:
-            control.check()
-            loop.call_soon_threadsafe(queue.put_nowait, ("reasoning", delta))
+            publish("reasoning", delta)
 
         async def call() -> LLMResponse:
             try:
@@ -1703,6 +1714,7 @@ class AgentLoop:
 
             def _emit(item: tuple[str, str]) -> None:
                 nonlocal printed_text
+                slots.release()
                 kind, chunk = item
                 if kind == "reasoning":
                     if callable(emit_reasoning):
@@ -1908,7 +1920,34 @@ class AgentLoop:
                 kwargs["prompt_cache_key"] = self._cache_key
         except (TypeError, ValueError):
             pass
-        return self.client.chat(**kwargs)
+        # Compare only static prompt material, never hash or store the transcript.
+        # Python hashes stay in memory and are used solely for diagnostic hints.
+        shape = (self.context.compactions, self.context.cleared_results,
+                 hash(kwargs["system"]), hash(json.dumps(schemas, ensure_ascii=False, default=str)))
+        prev = self.telemetry.turns[-1] if self.telemetry.turns else None
+        last_shape = self._last_cache_shape
+        gap = time.time() - prev.ts if prev and prev.ts else 0
+        response = self.client.chat(**kwargs)
+        self._last_cache_shape = shape
+        if response.usage and response.usage.get("cache_read_tokens") == 0:
+            if prev is None:
+                hint = "first_call"
+            elif prev.model and prev.model != kwargs["model"]:
+                hint = "model_changed"
+            elif last_shape is None:
+                hint = "resumed"
+            elif shape[:2] != last_shape[:2]:
+                hint = "compacted"
+            elif shape[2:] != last_shape[2:]:
+                hint = "prefix_changed"
+            elif 0 < self.config.compact_cache_ttl_seconds <= gap:
+                hint = "long_gap"
+            elif response.usage.get("cache_write_tokens"):
+                hint = "cache_write"
+            else:
+                hint = "unknown"
+            response.usage["cache_hint"] = hint
+        return response
 
     def _trace(self, kind: str, **fields: Any) -> None:
         if self.trajectory is not None:
@@ -1976,7 +2015,7 @@ class AgentLoop:
         return (f"{output[:head]}\n\n[... {omitted} chars omitted; "
                 f"{where} ...]\n\n{output[-tail:]}")
 
-    async def _spin_until_first_token(self, queue: "asyncio.Queue[str | None]") -> str | None:
+    async def _spin_until_first_token(self, queue: "asyncio.Queue[tuple[str, str] | None]") -> tuple[str, str] | None:
         """Show a "thinking" status with a rotating word until the first queue item
         lands. Returns that item (a text delta, or None if the turn produced no text).
         The status is owned by the sink -- a no-op for headless/web sinks."""
@@ -1984,13 +2023,22 @@ class AgentLoop:
         word = random.choice(_SPINNER_WORDS)
         with self._sink.thinking() as status:
             status.update(f"[dim]{word}…[/dim]")
-            while True:
-                try:
-                    return await asyncio.wait_for(queue.get(), timeout=2.5)
-                except asyncio.TimeoutError:
+            # On Python 3.10 wait_for can swallow outer cancellation when the
+            # first delta completes in the same loop tick. Keep one reader and
+            # use wait only to refresh the spinner, without cancelling the read.
+            first = asyncio.create_task(queue.get())
+            try:
+                while True:
+                    done, _ = await asyncio.wait({first}, timeout=2.5)
+                    if done:
+                        return first.result()
                     word = random.choice(_SPINNER_WORDS)
                     elapsed = time.monotonic() - start
                     status.update(f"[dim]{word}… ({elapsed:.0f}s)[/dim]")
+            finally:
+                if not first.done():
+                    first.cancel()
+                    await asyncio.gather(first, return_exceptions=True)
 
     def _emit_tool(self, kind: str, tool_use_id: str, *args: Any) -> None:
         callback = getattr(self._sink, kind)

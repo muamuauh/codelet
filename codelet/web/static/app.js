@@ -151,7 +151,7 @@ const I18N = {
     "ck.tot_calls": "调用/工具",
     "ck.mode_title": "执行模式控制",
     "ck.perf_title": "延迟与生成速度",
-    "ck.lat_latest": "最近耗时",
+    "ck.lat_latest": "首个增量 / 总耗时",
     "ck.spd_latest": "最近速度",
     "ck.lat_avg": "平均 / P95",
     "ck.spd_avg": "均值 / 峰值",
@@ -343,7 +343,7 @@ const I18N = {
     "ck.tot_calls": "Calls / Tools",
     "ck.mode_title": "Execution Mode",
     "ck.perf_title": "Latency & Speed",
-    "ck.lat_latest": "Latest Latency",
+    "ck.lat_latest": "First delta / Total",
     "ck.spd_latest": "Latest Speed",
     "ck.lat_avg": "Avg / P95",
     "ck.spd_avg": "Avg / Peak",
@@ -730,7 +730,7 @@ function renderMarkdown(md) {
   if (!md) return "";
   const blocks = [];
   const text = String(md).replace(/\r\n/g, "\n").replace(
-    /(^|\n)(`{3,})([A-Za-z0-9_+#.-]*)[ \t]*\n([\s\S]*?)(?:\n\2[ \t]*(?=\n|$)|$)/g,
+    /(^|\n)(`{3,})([A-Za-z0-9_+#.-]*)[ \t]*\n([\s\S]*?)(?:(?:\n|(?<=\n))\2[ \t]*(?=\n|$)|$)/g,
     (_, lead, _fence, lang, code) => {
       const idx = blocks.length;
       const lineCount = code ? code.split("\n").length : 0;
@@ -816,25 +816,29 @@ function renderMarkdown(md) {
   }
   return out.join("");
 }
-function _splitStableMarkdown(md) {
-  const s = String(md || "").replace(/\r\n/g, "\n");
-  let inFence = false;
-  let fenceLen = 0;
-  let lastSplit = 0;
-  let pos = 0;
-  const lines = s.split("\n");
-  for (let idx = 0; idx < lines.length; idx++) {
-    const ln = lines[idx];
-    const fm = ln.match(/^(`{3,})/);
-    if (fm) {
-      if (!inFence) { inFence = true; fenceLen = fm[1].length; }
-      else if (fm[1].length >= fenceLen && /^`+\s*$/.test(ln)) { inFence = false; fenceLen = 0; }
-    } else if (!inFence && ln.trim() === "" && idx < lines.length - 1) {
-      lastSplit = pos + ln.length + 1;
+// Scan only complete new lines. Offsets refer to the original string so a CRLF
+// split between chunks doesn't shift a previously committed boundary.
+function advanceMarkdown(state, text) {
+  let end;
+  while ((end = text.indexOf("\n", state.scanned)) !== -1) {
+    const line = text.slice(state.lineStart, end).replace(/\r$/, "");
+    state.scanned = state.lineStart = end + 1;
+    if (state.fence) {
+      if (line.trimEnd() === state.fence && /^`+[ \t]*$/.test(line)) {
+        state.fence = "";
+        state.stable = end + 1;
+      }
+    } else {
+      const open = /^(`{3,})[A-Za-z0-9_+#.-]*[ \t]*$/.exec(line);
+      if (open) {
+        state.fence = open[1];
+        state.body = end + 1;
+      } else if (!line.trim()) {
+        state.stable = end + 1;
+      }
     }
-    pos += ln.length + 1;
   }
-  return { stable: s.slice(0, lastSplit), tail: s.slice(lastSplit) };
+  state.scanned = text.length;
 }
 function wireCodeCopies(container) {
   if (!container || container._codeCopyDelegated) return;
@@ -850,35 +854,48 @@ function setAssistantMarkdown(a) {
   if (a._mdRaf) { cancelAnimationFrame(a._mdRaf); a._mdRaf = 0; }
   a._mdDirty = false;
   wireCodeCopies(a.bubble);
-  if (!a.finalized && a.text && a.text.length > 400) {
-    const { stable, tail } = _splitStableMarkdown(a.text);
-    if (stable) {
-      let stableEl = a.bubble.querySelector(":scope > .md-stable");
-      let tailEl = a.bubble.querySelector(":scope > .md-tail");
-      if (!stableEl || !tailEl) {
-        a.bubble.innerHTML = '<div class="md-stable"></div><div class="md-tail"></div>';
-        stableEl = a.bubble.querySelector(":scope > .md-stable");
-        tailEl = a.bubble.querySelector(":scope > .md-tail");
-        a._mdStableLen = 0;
-      }
-      if (stable.length > (a._mdStableLen || 0)) {
-        const chunk = stable.slice(a._mdStableLen || 0);
-        const fragWrap = document.createElement("div");
-        fragWrap.innerHTML = renderMarkdown(chunk);
-        while (fragWrap.firstChild) stableEl.appendChild(fragWrap.firstChild);
-        a._mdStableLen = stable.length;
-      }
-      tailEl.innerHTML = renderMarkdown(tail);
+  const text = a.text || "";
+  if (a.finalized || text.length <= 400) {
+    a._md = null;
+    a.bubble.innerHTML = renderMarkdown(text);
+    return;
+  }
+  if (!a._md || text.length < a._md.scanned) {
+    const stableEl = el("div", "md-stable"), tailEl = el("div", "md-tail");
+    a.bubble.replaceChildren(stableEl, tailEl);
+    a._md = { stableEl, tailEl, scanned: 0, stable: 0, lineStart: 0, fence: "" };
+  }
+  const state = a._md;
+  const previous = state.stable;
+  advanceMarkdown(state, text);
+  if (state.stable > previous) {
+    state.stableEl.insertAdjacentHTML("beforeend", renderMarkdown(text.slice(previous, state.stable)));
+    state.preview = null;
+  }
+  if (!state.fence) {
+    state.tailEl.innerHTML = renderMarkdown(text.slice(state.stable));
+    return;
+  }
+  // Keep the code element alive while streaming. Syntax highlighting runs
+  // once on closing the fence (or on finalization of an incomplete block).
+  if (!state.preview) {
+    state.tailEl.innerHTML = renderMarkdown(text.slice(state.stable, state.body));
+    const code = state.tailEl.lastElementChild?.querySelector("pre code");
+    if (!code) {
+      state.tailEl.innerHTML = renderMarkdown(text.slice(state.stable));
       return;
     }
+    state.preview = code.appendChild(document.createTextNode(""));
+    state.rendered = state.body;
   }
-  a._mdStableLen = 0;
-  a.bubble.innerHTML = renderMarkdown(a.text);
+  const end = text.endsWith("\r") ? text.length - 1 : text.length;
+  state.preview.appendData(text.slice(state.rendered, end).replace(/\r\n/g, "\n"));
+  state.rendered = end;
 }
 function scheduleAssistantMarkdown(a) {
   a._mdDirty = true;
   if (a._mdRaf || a._mdTimer) return;
-  // Throttle full markdown re-parse on long streaming replies (>1200 chars)
+  // Throttle tail rendering on long streaming replies (>1200 chars)
   // to ~65ms so the main thread stays smooth without 16ms frame jank.
   const len = (a.text || "").length;
   const delay = len > 1200 ? 65 : 0;
@@ -886,8 +903,9 @@ function scheduleAssistantMarkdown(a) {
     a._mdRaf = 0;
     a._mdTimer = 0;
     if (!a._mdDirty) return;
+    const follow = atBottom();
     setAssistantMarkdown(a);
-    if (atBottom()) scroll();
+    if (follow) scroll();
   };
   if (delay > 0) {
     a._mdTimer = setTimeout(() => {
@@ -1358,6 +1376,8 @@ function appendMsgCostBadge(a, turnCost) {
 function finalizeAssistantTurn(a, { cancelled = false, mode = "", turnCost = 0 } = {}) {
   if (!a || a.finalized) return;
   a.finalized = true;
+  if (a._md?.fence) a._md.tailEl.innerHTML = renderMarkdown(a.text.slice(a._md.stable));
+  a._md = null;
   for (const group of a._openTools?.values() || []) {
     for (const card of group) {
       card.classList.remove("is-running");
@@ -1531,6 +1551,7 @@ function render(ev) {
       if (a.text.trim()) {
         appendTraceNote(a, a.text);
         a.text = "";
+        a._md = null;
         a.bubble.innerHTML = "";
         a.bubble.classList.add("empty-bubble");
       }
@@ -3251,6 +3272,25 @@ let cockpitProjectFilter = "__all__";
 let cockpitSessionGroups = [];
 let cockpitPollTimer = null;
 
+function cacheSummary(cache, en) {
+  const count = `${cache.reported_calls ?? 0}/${cache.total_calls ?? 0}`;
+  const latest = cache.latest_hit_pct == null ? (en ? "unreported" : "未上报") : `${cache.latest_hit_pct}%`;
+  const writes = fmtCompact(cache.total_cache_write || 0);
+  const summary = en ? `Cache reporting ${count} · Latest ${latest} · Writes ${writes}`
+    : `缓存上报 ${count} · 最近 ${latest} · 累计写入 ${writes}`;
+  if (!cache.long_zero_calls) return summary;
+  const hints = {
+    first_call: ["为首次调用", "first call"], resumed: ["在会话恢复后", "session resumed"],
+    model_changed: ["在模型切换后", "model changed"], compacted: ["在上下文压缩后", "context compacted"],
+    prefix_changed: ["有系统提示或工具变化", "system or tools changed"],
+    long_gap: ["请求间隔较长", "long idle gap"], cache_write: ["有缓存写入", "cache written"],
+    unknown: ["暂无线索", "unknown"],
+  };
+  const hint = (hints[cache.last_zero_hint] || hints.unknown)[en ? 1 : 0];
+  return summary + (en ? ` · Zero reads (≥${cache.long_prompt_tokens} tokens) ×${cache.long_zero_calls}, latest clue: ${hint}`
+    : ` · 长请求（≥${cache.long_prompt_tokens} tokens）零读取 ${cache.long_zero_calls} 次，最近一次${hint}`);
+}
+
 function onCockpit(ev, { fromHistory = false, forceRender = false } = {}) {
   if (!fromHistory && !ev?.viewing_history && ev?.session_id) {
     const changed = activeSession !== ev.session_id;
@@ -3294,11 +3334,12 @@ function onCockpit(ev, { fromHistory = false, forceRender = false } = {}) {
   $("ctx-pill").title = `Context: ${fmtCompact(ctx.used)} / ${fmtCompact(ctx.limit)} (${pct}%)${cacheTag} — click for Cockpit`;
   if ($("tp-ctx")) $("tp-ctx").textContent = `${fmtCompact(ctx.used)} / ${fmtCompact(ctx.limit)} (${pct}%)${cacheTag}`;
   const costEl = $("ts-cost");
-  if (costEl && hitPct > 0) {
+  if (costEl && !fromHistory) {
     const baseCost = costEl.dataset.baseCost || costEl.textContent.split(" · ")[0];
     costEl.dataset.baseCost = baseCost;
-    costEl.textContent = `${baseCost} · ${Math.round(hitPct)}%`;
-    costEl.title = `${costEl.title || ""} · Prompt cache hit ${hitPct}%`.replace(/^\s*·\s*/, "");
+    costEl.textContent = hitPct > 0 ? `${baseCost} · ${Math.round(hitPct)}%` : baseCost;
+    const title = costEl.title.split("Prompt cache hit")[0].replace(/\s*·\s*$/, "");
+    costEl.title = hitPct > 0 ? [title, `Prompt cache hit ${hitPct}%`].filter(Boolean).join(" · ") : title;
   }
 
   // Idle sleep: skip heavy SVG charts / spend bars DOM redraws when Cockpit tab
@@ -3315,7 +3356,10 @@ function onCockpit(ev, { fromHistory = false, forceRender = false } = {}) {
   $("ckCtxPct").textContent = pct.toFixed(pct >= 10 ? 0 : 1) + "%";
   $("ckCtxUsed").textContent = fmtCompact(ctx.used);
   $("ckCtxRatio").textContent = `${fmtCompact(ctx.used)} / ${fmtCompact(ctx.limit)}`;
-  $("ckCacheHit").textContent = `${cache.cumulative_hit_pct ?? 0}%`;
+  $("ckCacheHit").textContent = cache.cumulative_hit_pct == null ? "—" : `${cache.cumulative_hit_pct}%`;
+  const info = $("ckCacheInfo");
+  info.hidden = !cache.total_calls;
+  info.textContent = cacheSummary(cache, currentLang === "en");
   $("ckUncachedIn").textContent = fmtCompact(cache.latest_uncached_in);
   $("ckLatestOut").textContent = fmtCompact(cache.latest_out);
   $("ckTotIn").textContent = fmtCompact(cache.total_uncached_in);
@@ -3335,7 +3379,11 @@ function onCockpit(ev, { fromHistory = false, forceRender = false } = {}) {
 
   // Card 3: Latency & speed
   $("ckPerfSamples").textContent = `${perf.samples || 0} calls`;
-  $("ckLatLatest").textContent = fmtMs(perf.latest_latency_ms);
+  $("ckPerfSamples").title = ev.outbound
+    ? (currentLang === "en" ? "Peak send queue" : "发送队列峰值") +
+      " " + fmtCompact(ev.outbound.peak_bytes) + " / " + fmtCompact(ev.outbound.limit_bytes) + " B"
+    : "";
+  $("ckLatLatest").textContent = `${fmtMs(perf.latest_ttft_ms)} / ${fmtMs(perf.latest_latency_ms)}`;
   $("ckSpdLatest").textContent = perf.latest_speed_tps != null ? `${perf.latest_speed_tps} tok/s` : "—";
   $("ckLatAvg").textContent = perf.avg_latency_ms != null ? `${fmtMs(perf.avg_latency_ms)} / ${fmtMs(perf.p95_latency_ms)}` : "—";
   $("ckSpdAvg").textContent = perf.avg_speed_tps != null ? `${perf.avg_speed_tps} / ${perf.peak_speed_tps} t/s` : "—";
@@ -5282,7 +5330,10 @@ function connect() {
       send({ type: "resume", id: activeSession });
     }
   };
-  ws.onclose = () => {
+  ws.onclose = (event) => {
+    if (event.code === 1013) showAppToast(currentLang === "en"
+      ? "Connection fell behind. Reconnecting to restore the conversation…"
+      : "消息积压，正在重新连接并恢复对话…", "warn");
     connectionId = "";
     stopPluginPanelRefresh();
     setConnState("wait");

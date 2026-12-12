@@ -10,9 +10,7 @@ override via settings.json:
     {"pricing": {"claude-sonnet-4-5": {"input": 3.0, "output": 15.0}}}
 
 If a model isn't in the pricing table we still count tokens but report cost
-as "n/a". Cache hits / writes are not modeled in P4 (Claude API exposes them
-in `usage.cache_read_input_tokens` etc.; we'll wire them up if the model
-starts heavily caching).
+as "n/a". Cache reads and writes are priced separately when reported.
 """
 from __future__ import annotations
 
@@ -30,6 +28,15 @@ DEFAULT_PRICING: dict[str, dict[str, float]] = {
     # Older snapshots:
     "claude-sonnet-4-20250514": {"input": 3.00, "output": 15.00},
 }
+
+
+# Diagnostic threshold only, not a provider's minimum cacheable length.
+LONG_PROMPT_TOKENS = 4096
+
+
+def cache_reported(row: dict[str, Any]) -> bool:
+    # Older snapshots always serialized zero, even for missing counters.
+    return bool(row.get("cache_reported") or int(row.get("cache_read_tokens") or 0) > 0)
 
 
 def resolve_input_tokens(usage: dict[str, Any] | None) -> tuple[int, int, int, int]:
@@ -86,6 +93,8 @@ class TurnUsage:
     kind: str = "chat"
     # "provider" = the relay's billed amount, "estimate" = price table, "none" = unpriced
     cost_source: str = "estimate"
+    cache_reported: bool = False
+    cache_hint: str = ""
 
     @property
     def effective_uncached_input(self) -> int:
@@ -126,6 +135,8 @@ def _row_from_dict(item: Any) -> "TurnUsage | None":
             cost_usd=float(cost_raw) if cost_raw is not None else None,
             model=str(item.get("model") or ""),
             cache_read_tokens=int(item.get("cache_read_tokens") or 0),
+            cache_reported=cache_reported(item),
+            cache_hint=str(item.get("cache_hint") or ""),
             cache_write_tokens=int(item.get("cache_write_tokens") or 0),
             uncached_input_tokens=int(uncached_raw) if uncached_raw is not None else None,
             latency_ms=float(item.get("latency_ms") or 0.0),
@@ -181,6 +192,8 @@ class Telemetry:
         """Append one LLM-call usage record. Returns the row for callers that
         want to log it inline."""
         row = self._build_row(model, usage, context_tokens=context_tokens)
+        if row.cache_reported and not row.cache_read_tokens and row.input_tokens >= LONG_PROMPT_TOKENS:
+            row.cache_hint = str(usage.get("cache_hint") or ("first_call" if not self.turns else "unknown"))
         self.turns.append(row)
         self._emit(row)
         return row
@@ -242,6 +255,7 @@ class Telemetry:
             cost_usd=cost,
             model=model,
             cache_read_tokens=cache_read,
+            cache_reported=usage.get("cache_read_tokens") is not None,
             cache_write_tokens=cache_write,
             uncached_input_tokens=uncached_in,
             latency_ms=latency_ms,
@@ -254,21 +268,35 @@ class Telemetry:
 
     def cache_stats(self) -> dict[str, Any]:
         """Latest and cumulative prompt cache hit rate."""
-        def _rate(total_in: int, cr: int) -> float:
-            if cr <= 0 or total_in <= 0:
-                return 0.0
-            return round(min(1.0, cr / total_in) * 100.0, 1)
+        def _rate(total_in: int, cr: int) -> float | None:
+            return round(min(1.0, cr / total_in) * 100.0, 1) if total_in > 0 else None
 
-        tot_in = sum(t.input_tokens for t in self.turns)
-        tot_uncached = sum(t.effective_uncached_input for t in self.turns)
-        tot_cache = sum(t.cache_read_tokens for t in self.turns)
-        tot_out = sum(t.output_tokens for t in self.turns)
+        reported = tot_in = tot_cache = tot_write = tot_uncached = tot_out = long_zero = 0
+        last_hint = ""
+        for row in self.turns:
+            tot_uncached += row.effective_uncached_input
+            tot_out += row.output_tokens
+            tot_write += row.cache_write_tokens
+            if row.cache_reported or row.cache_read_tokens > 0:
+                reported += 1
+                tot_in += row.input_tokens
+                tot_cache += row.cache_read_tokens
+                if row.input_tokens >= LONG_PROMPT_TOKENS and not row.cache_read_tokens:
+                    long_zero += 1
+                    last_hint = row.cache_hint or "unknown"
         latest = self.turns[-1] if self.turns else None
         latest_in = latest.input_tokens if latest else 0
         latest_cache = latest.cache_read_tokens if latest else 0
         latest_uncached = latest.effective_uncached_input if latest else 0
         return {
-            "latest_hit_pct": _rate(latest_in, latest_cache),
+            "latest_hit_pct": _rate(latest_in, latest_cache) if latest and (latest.cache_reported or latest_cache) else None,
+            "reported_calls": reported,
+            "reported_input": tot_in,
+            "long_prompt_tokens": LONG_PROMPT_TOKENS,
+            "long_zero_calls": long_zero,
+            "last_zero_hint": last_hint,
+            "latest_cache_write": latest.cache_write_tokens if latest else 0,
+            "total_cache_write": tot_write,
             "cumulative_hit_pct": _rate(tot_in, tot_cache),
             "latest_uncached_in": latest_uncached,
             "latest_cache_read": latest_cache,
@@ -374,6 +402,8 @@ class Telemetry:
                         cost_usd=float(cost_raw) if cost_raw is not None else None,
                         model=str(item.get("model") or ""),
                         cache_read_tokens=int(item.get("cache_read_tokens") or 0),
+                        cache_reported=cache_reported(item),
+                        cache_hint=str(item.get("cache_hint") or ""),
                         cache_write_tokens=int(item.get("cache_write_tokens") or 0),
                         uncached_input_tokens=int(uncached_raw) if uncached_raw is not None else None,
                         latency_ms=float(item.get("latency_ms") or 0.0),

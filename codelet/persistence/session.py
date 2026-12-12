@@ -746,6 +746,8 @@ def restore_into(agent: "AgentLoop", snapshot: dict[str, Any]) -> None:
     never feeds a stale system prompt to the model.
     """
     agent.context.messages = list(snapshot.get("messages") or [])
+    if hasattr(agent, "_last_cache_shape"):
+        agent._last_cache_shape = None
     snap_id = snapshot.get("id")
     if snap_id and hasattr(agent, "set_cache_key"):
         agent.set_cache_key(str(snap_id))

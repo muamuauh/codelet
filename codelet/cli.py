@@ -722,6 +722,8 @@ def main(argv: list[str] | None = None) -> int:
     persist = not args.no_persist
     project_dir = Path.cwd() / ".codelet"
     session_store = SessionStore(project_dir=project_dir) if persist else None
+    if session_store is not None:
+        agent.set_cache_key(session_store.id)
 
     if args.resume:
         try:
