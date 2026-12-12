@@ -1,13 +1,391 @@
 """Map UI ranges to raw live/archive messages, keeping tool steps together."""
 from __future__ import annotations
 
+import json
+import re
+from datetime import datetime
 from typing import Any, Callable, Iterator
 
 from ..persistence.history import describe
 
 
+def _stringify_tool_result_content(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                parts.append(str(item.get("text") or ""))
+            elif isinstance(item, str):
+                parts.append(item)
+            else:
+                parts.append(json.dumps(item, ensure_ascii=False))
+        return "\n".join(p for p in parts if p)
+    return str(content)
+
+
+_TURN_NOTE_RE = re.compile(r"\s*<turn_note>.*?</turn_note>\s*", re.S)
+_SUMMARY_TAG_RE = re.compile(r"</?conversation_summary>")
+
+
+def _merge_notes(entries: list[dict[str, Any]], notes: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Interleave display-only plugin notes into a transcript by timestamp in O(N + M)."""
+    if not notes:
+        return entries
+    rows = [
+        {
+            "role": "plugin_note",
+            "text": str(n.get("text") or ""),
+            "level": n.get("level") or "info",
+            "source": n.get("source") or "",
+            "tools": [],
+            "steps": [],
+            "ts": float(n.get("ts") or 0),
+        }
+        for n in notes
+        if isinstance(n, dict)
+    ]
+    if not rows:
+        return entries
+    rows.sort(key=lambda r: r["ts"])
+    if not entries:
+        return rows
+    merged: list[dict[str, Any]] = []
+    i = 0
+    n_entries = len(entries)
+    for row in rows:
+        rts = row["ts"]
+        while i < n_entries and float(entries[i].get("ts") or 0) <= rts:
+            merged.append(entries[i])
+            i += 1
+        merged.append(row)
+    if i < n_entries:
+        merged.extend(entries[i:])
+    return merged
+
+
+def _transcript_is_multi_day(messages: list[dict[str, Any]]) -> bool:
+    """Return True if the transcript spans 2+ distinct local calendar days."""
+    seen: set[tuple[int, int, int]] = set()
+    for m in messages:
+        ts = float(m.get("ts") or 0)
+        if ts <= 0:
+            continue
+        dt = datetime.fromtimestamp(ts)
+        seen.add((dt.year, dt.month, dt.day))
+        if len(seen) >= 2:
+            return True
+    return False
+
+
+def _transcript_has_past_day(
+    messages: list[dict[str, Any]],
+    *,
+    today: tuple[int, int, int] | None = None,
+) -> bool:
+    """Return True if any timestamped message falls on a local calendar day before today."""
+    if today is None:
+        now = datetime.now()
+        today = (now.year, now.month, now.day)
+    for m in messages:
+        ts = float(m.get("ts") or 0)
+        if ts <= 0:
+            continue
+        dt = datetime.fromtimestamp(ts)
+        if (dt.year, dt.month, dt.day) < today:
+            return True
+    return False
+
+
+def _bucket_preview(text: str, limit: int = 72) -> str:
+    line = " ".join(str(text or "").strip().split())
+    if not line:
+        return ""
+    return line if len(line) <= limit else line[: limit - 1] + "…"
+
+
+def _group_transcript_buckets(
+    messages: list[dict[str, Any]],
+    granularity: str = "day",
+) -> list[dict[str, Any]]:
+    """Group a chronological UI transcript into contiguous day or ISO-week buckets.
+
+    Each bucket holds only lightweight metadata (`start_idx`, `end_idx`, counts,
+    preview) so the UI can render hundreds of days collapsed and lazy-load any
+    bucket on demand via `GET /api/sessions/{id}/messages?start=S&end=E`.
+    """
+    from datetime import timedelta
+
+    gran = "week" if str(granularity or "").lower() == "week" else "day"
+    buckets: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+    prev_role = ""
+    prev_ts = 0.0
+
+    for idx, m in enumerate(messages):
+        role = str(m.get("role") or "")
+        ts = float(m.get("ts") or 0)
+        # Keep compaction/auto-continue markers inside the active bucket so a
+        # compaction triggered on a later day never splits an earlier day into
+        # out-of-order fragments (e.g. Dec-03 -> Dec-04 [1 compaction] -> Dec-03).
+        if cur is not None and role in ("compaction", "auto_continue"):
+            key = cur["key"]
+            label = cur["label"]
+        # Keep a cross-midnight assistant reply in the same bucket as its
+        # immediately preceding user prompt (within a 1-hour turn window) so a
+        # single Q&A turn is never split across two days.
+        elif (
+            cur is not None
+            and role == "assistant"
+            and prev_role == "user"
+            and ts > 0
+            and prev_ts > 0
+            and 0 <= (ts - prev_ts) <= 3600
+        ):
+            key = cur["key"]
+            label = cur["label"]
+        elif ts > 0:
+            dt = datetime.fromtimestamp(ts)
+            if gran == "week":
+                iso_y, iso_w, iso_wd = dt.isocalendar()
+                mon = dt.date() - timedelta(days=iso_wd - 1)
+                sun = mon + timedelta(days=6)
+                key = f"{iso_y}-W{iso_w:02d}"
+                label = f"{mon.strftime('%Y-%m-%d')} ~ {sun.strftime('%m-%d')} (W{iso_w:02d})"
+            else:
+                key = dt.strftime("%Y-%m-%d")
+                label = key
+        elif cur is not None:
+            # Undated item between timestamped turns stays in the active bucket.
+            key = cur["key"]
+            label = cur["label"]
+        else:
+            key = "undated"
+            label = "undated"
+        prev_role = role
+        if ts > 0:
+            prev_ts = ts
+
+        if cur is None or cur["key"] != key:
+            cur = {
+                "key": key,
+                "label": label,
+                "start_idx": idx,
+                "end_idx": idx + 1,
+                "count": 0,
+                "msg_count": 0,
+                "note_count": 0,
+                "first_ts": ts,
+                "last_ts": ts,
+                "preview": "",
+            }
+            buckets.append(cur)
+
+        cur["end_idx"] = idx + 1
+        cur["count"] += 1
+        role = m.get("role")
+        if role == "plugin_note":
+            cur["note_count"] += 1
+        elif role in ("user", "assistant"):
+            cur["msg_count"] += 1
+        if ts > 0:
+            if not cur["first_ts"]:
+                cur["first_ts"] = ts
+            cur["last_ts"] = ts
+        if not cur["preview"]:
+            if role in ("user", "plugin_note", "assistant"):
+                prev = _bucket_preview(m.get("text") or "")
+                if prev:
+                    cur["preview"] = prev
+    return buckets
+
+
+def _strip_internal_notes(text: str) -> str:
+    """Drop loop-internal annotations (router `<turn_note>`) from user text shown in the UI."""
+    return _TURN_NOTE_RE.sub("", text).rstrip()
+
+
+def _summary_display_text(content: str) -> str:
+    """Summary body for the UI marker (without tags / the pinned `<current_state>` block)."""
+    body = re.split(r"<(?:current_state|latest_user_request|compaction_note)>", content, maxsplit=1)[0]
+    return _SUMMARY_TAG_RE.sub("", body).strip()
+
+
+RESUME_PAGE_SIZE = 25
+
+
+def _paginate_messages(
+    messages: list[dict[str, Any]] | HistoryView,
+    *,
+    before: int | None = None,
+    limit: int = RESUME_PAGE_SIZE,
+) -> dict[str, Any]:
+    """Slice a UI transcript into a bounded tail window for fast resume & pagination."""
+    total = len(messages)
+    end = total if before is None else max(0, min(total, int(before)))
+    size = max(1, min(200, int(limit)))
+    start = max(0, end - size)
+    return {
+        "messages": messages[start:end],
+        "total_messages": total,
+        "loaded_start": start,
+        "has_older": start > 0,
+    }
+
+
+def _transcript(
+    messages: list[dict[str, Any]],
+    *,
+    message_timestamps: list[float] | None = None,
+    message_costs: list[float] | None = None,
+    tool_timestamps: dict[str, dict[str, float]] | None = None,
+) -> list[dict[str, Any]]:
+    """Group stored context messages into UI turns with chronological `steps`
+    (thinking, intermediate notes, tool calls + outputs) and final `text`."""
+    mts = message_timestamps or []
+    mcs = message_costs or []
+    tts = tool_timestamps or {}
+    tool_results: dict[str, dict[str, Any]] = {}
+    for m in messages:
+        content = m.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                tid = str(block.get("tool_use_id") or "")
+                if tid:
+                    tool_results[tid] = {
+                        "output": _stringify_tool_result_content(block.get("content")),
+                        "is_error": bool(block.get("is_error")),
+                    }
+
+    out: list[dict[str, Any]] = []
+    active_assistant: dict[str, Any] | None = None
+
+    for idx, m in enumerate(messages):
+        role = m.get("role")
+        content = m.get("content")
+        msg_ts = float(mts[idx]) if idx < len(mts) and mts[idx] else 0.0
+        msg_cost = float(mcs[idx]) if idx < len(mcs) and mcs[idx] else 0.0
+
+        if role == "user":
+            if isinstance(content, str):
+                active_assistant = None
+                if content.lstrip().startswith("<conversation_summary>"):
+                    # Compaction summary: a context-management artifact, not something the
+                    # user typed -- render it as a collapsible marker, not a "You" bubble.
+                    out.append({"role": "compaction", "text": _summary_display_text(content),
+                                "tools": [], "steps": [], "ts": msg_ts})
+                    continue
+                if content.startswith("<auto_continue>"):
+                    m_n = re.search(r"Automatic continuation (\d+)/(\d+)", content)
+                    out.append({"role": "auto_continue", "text": f"{m_n.group(1)}/{m_n.group(2)}" if m_n else "",
+                                "tools": [], "steps": [], "ts": msg_ts})
+                    continue
+                out.append({"role": "user", "text": _strip_internal_notes(content), "tools": [], "steps": [], "ts": msg_ts})
+                continue
+            text_parts: list[str] = []
+            has_tool_result = False
+            for block in content or []:
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type")
+                if btype == "tool_result":
+                    has_tool_result = True
+                elif btype == "text" and block.get("text"):
+                    text_parts.append(str(block.get("text")))
+            if text_parts:
+                active_assistant = None
+                out.append({"role": "user", "text": _strip_internal_notes("".join(text_parts)),
+                            "tools": [], "steps": [], "ts": msg_ts})
+            elif not has_tool_result:
+                active_assistant = None
+            continue
+
+        if role == "assistant":
+            if isinstance(content, str):
+                if active_assistant is None:
+                    active_assistant = {"role": "assistant", "text": content, "tools": [], "steps": [], "ts": msg_ts}
+                    out.append(active_assistant)
+                else:
+                    if active_assistant["text"].strip():
+                        active_assistant["steps"].append({"type": "note", "text": active_assistant["text"]})
+                    active_assistant["text"] = content
+                if msg_cost > 0:
+                    active_assistant["cost_usd"] = round(float(active_assistant.get("cost_usd") or 0.0) + msg_cost, 6)
+                continue
+
+            think_parts: list[str] = []
+            text_parts = []
+            tool_calls: list[dict[str, Any]] = []
+            for block in content or []:
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type")
+                if btype in ("thinking", "reasoning"):
+                    t = str(block.get("thinking") or block.get("reasoning") or block.get("text") or "")
+                    if t.strip():
+                        think_parts.append(t)
+                elif btype == "text":
+                    t = str(block.get("text") or "")
+                    if t:
+                        text_parts.append(t)
+                elif btype == "tool_use":
+                    tid = str(block.get("id") or "")
+                    name = str(block.get("name") or "?")
+                    res = tool_results.get(tid) or {}
+                    tinfo = tts.get(tid) if isinstance(tts.get(tid), dict) else {}
+                    tool_calls.append({
+                        "type": "tool",
+                        "tool_use_id": tid,
+                        "name": name,
+                        "input": block.get("input") if isinstance(block.get("input"), dict) else {},
+                        "output": res.get("output", ""),
+                        "is_error": bool(res.get("is_error", False)),
+                        "started_at": float(tinfo.get("started_at") or 0.0),
+                        "duration_ms": tinfo.get("duration_ms"),
+                    })
+
+            if not (think_parts or text_parts or tool_calls):
+                continue
+
+            if active_assistant is None:
+                active_assistant = {"role": "assistant", "text": "", "tools": [], "steps": [], "ts": msg_ts}
+                out.append(active_assistant)
+            elif active_assistant["text"].strip():
+                active_assistant["steps"].append({"type": "note", "text": active_assistant["text"]})
+                active_assistant["text"] = ""
+
+            for t in think_parts:
+                active_assistant["steps"].append({"type": "thinking", "text": t})
+
+            joined_text = "".join(text_parts)
+            if tool_calls:
+                if joined_text.strip():
+                    active_assistant["steps"].append({"type": "note", "text": joined_text})
+                for tc in tool_calls:
+                    active_assistant["steps"].append(tc)
+                    active_assistant["tools"].append(tc["name"])
+            else:
+                active_assistant["text"] = joined_text
+            if msg_cost > 0:
+                active_assistant["cost_usd"] = round(float(active_assistant.get("cost_usd") or 0.0) + msg_cost, 6)
+            continue
+
+        # Any other role: preserve text safely
+        active_assistant = None
+        if isinstance(content, str):
+            out.append({"role": role or "assistant", "text": content, "tools": [], "steps": [], "ts": msg_ts})
+
+    return out
+
+
 class HistoryView:
-    def __init__(self, ctx: Any, render: Callable, merge: Callable, notes: list | None = None,
+    def __init__(self, ctx: Any, render: Callable = _transcript, merge: Callable = _merge_notes,
+                 notes: list | None = None,
                  limit: int | None = None):
         live = ctx.messages[:limit]
         self.disk = getattr(ctx, "_disk_archive", None) if live else None

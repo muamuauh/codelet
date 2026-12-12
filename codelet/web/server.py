@@ -34,7 +34,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from fastapi import FastAPI, File, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from rich.console import Console
@@ -78,7 +78,14 @@ from ..skills.loader import load_skills
 from ..plugins.app import AppPluginHost, get_host as get_app_host, set_host as set_app_host
 from .managed import ManagedSession, ManagedSessionManager
 from .outbound import FrameSink, Outbox
-from .history import HistoryView
+from .turn_events import TurnEventSink, turn_done
+from .history import (
+    HistoryView, RESUME_PAGE_SIZE, _paginate_messages, _summary_display_text,
+    _transcript_has_past_day, _transcript_is_multi_day,
+    # Compatibility for callers importing transcript helpers from server.
+    _group_transcript_buckets, _merge_notes, _transcript,
+)
+from .session_service import SessionService
 from . import storage
 from ..slash.loader import expand_command, load_commands
 from ..system_prompt import build_system_prompt
@@ -262,111 +269,21 @@ def _can_fetch_models(base_url: str | None, api_key: str | None, provider: str) 
     return False
 
 
-class _Status:
-    """No-op live status; the browser shows its own 'thinking' indicator."""
-
-    def update(self, text: str) -> None:
-        pass
-
-
-class WebSocketSink:
-    """AgentSink that turns every loop emission into a queued JSON frame.
-
-    Sink methods run on the event-loop thread but WebSocket sends are async, so we
-    only enqueue here; a single sender task drains the queue in order.
-
-    When the user switches to another conversation while this sink's turn is still
-    running, `attached` is flipped to False: frames stop going to the active UI
-    transcript and are buffered in `turn_events` (with consecutive text/reasoning
-    deltas coalesced) so switching back replays the in-flight turn seamlessly.
-    """
-
-    wants_stream = True
-    handles_max_turns_ui = True
+class WebSocketSink(TurnEventSink):
+    """Detaching a viewer pauses delivery while recording continues."""
 
     def __init__(self, outbound: FrameSink) -> None:
+        super().__init__()
         self._out = outbound
         self.pending: dict[str, asyncio.Future[bool]] = {}
         self.pending_meta: dict[str, dict[str, Any]] = {}
         self.pending_questions: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self.attached: bool = True
-        self.recording: bool = False
-        self.turn_events: list[dict[str, Any]] = []
-        self._pending_chunks: list[str] | None = None
-
-    def start_turn(self) -> None:
-        self.turn_events = []
-        self._pending_chunks = None
-        self.recording = True
-
-    def end_turn(self) -> None:
-        self.turn_events = []
-        self.recording = False
-        self._pending_chunks: list[str] | None = None
-
-    def _flush_pending(self) -> None:
-        if self._pending_chunks is not None and self.turn_events:
-            self.turn_events[-1]["text"] = "".join(self._pending_chunks)
-            self._pending_chunks = None
 
     def _emit(self, frame: dict[str, Any]) -> None:
-        if self.recording:
-            ftype = frame.get("type")
-            if (
-                ftype in ("text_delta", "reasoning_delta")
-                and self.turn_events
-                and self.turn_events[-1].get("type") == ftype
-            ):
-                if self._pending_chunks is None:
-                    self._pending_chunks = [str(self.turn_events[-1].get("text") or "")]
-                self._pending_chunks.append(str(frame.get("text") or ""))
-            else:
-                self._flush_pending()
-                item = dict(frame)
-                self.turn_events.append(item)
-                if ftype in ("text_delta", "reasoning_delta"):
-                    self._pending_chunks = [str(item.get("text") or "")]
+        self._record(frame)
         if self.attached:
             self._out.put_nowait(frame)
-
-    def text_delta(self, text: str) -> None:
-        self._emit({"type": "text_delta", "text": text})
-
-    def text_block(self, text: str) -> None:
-        # Non-streamed path (rare here): render identically to a delta.
-        self._emit({"type": "text_delta", "text": text})
-
-    def stream_end(self) -> None:
-        self._emit({"type": "stream_end"})
-
-    def phase(self, name: str) -> None:
-        self._emit({"type": "phase", "name": name})
-
-    def tool_start(self, name: str, tool_input: dict[str, Any], *, tool_use_id: str = "") -> None:
-        import time as _time
-        self._emit({"type": "tool_start", "tool_use_id": tool_use_id, "name": name, "input": tool_input, "ts": _time.time()})
-
-    def tool_result(self, name: str, output: str, is_error: bool, *, tool_use_id: str = "") -> None:
-        import time as _time
-        self._emit({"type": "tool_result", "tool_use_id": tool_use_id, "name": name, "output": output, "is_error": is_error, "ts": _time.time()})
-
-    def notice(self, message: str, *, level: str = "info") -> None:
-        import time as _time
-        self._emit({"type": "notice", "message": message, "level": level, "ts": _time.time()})
-
-    @contextlib.contextmanager
-    def thinking(self):
-        self._emit({"type": "thinking", "on": True})
-        try:
-            yield _Status()
-        finally:
-            self._emit({"type": "thinking", "on": False})
-
-    def reasoning_delta(self, text: str) -> None:
-        self._emit({"type": "reasoning_delta", "text": text})
-
-    def todos_updated(self, todos: list[dict[str, Any]]) -> None:
-        self._emit({"type": "todos", "todos": todos})
 
 
 _BUILTIN_SLASH_COMMANDS: list[dict[str, str]] = [
@@ -1588,21 +1505,7 @@ class Connection:
                 if panels_after != panels_before:
                     viewer.send({"type": "panels", "panels": panels_after})
                 viewer.send({"type": "cockpit", **viewer._cockpit_snapshot()})
-                viewer.send({
-                    "type": "turn_done",
-                    "cancelled": bg_cancelled,
-                    "failed": bool(bg_error),
-                    "mode": run_agent.config.permission_mode.value,
-                    "max_turns_hit": bool(getattr(run_agent, "last_max_turns_hit", False)),
-                    "max_turns": int(run_agent.config.max_turns),
-                    "stop_reason": str(getattr(run_agent, "last_stop_reason", "done")),
-                    "open_todos": int(getattr(run_agent, "last_open_todos", 0)),
-                    "auto_continues": int(getattr(run_agent, "last_auto_continues", 0)),
-                    "auto_continue_max": int(getattr(run_agent.config, "auto_continue_max", 5)),
-                    "turn_cost_usd": float(getattr(run_agent, "last_turn_cost_usd", 0.0) or 0.0),
-                    "cost_limit_hit": bool(getattr(run_agent, "last_cost_limit_hit", False)),
-                    "cost_limit_usd": float(getattr(run_agent.config, "turn_cost_limit_usd", 0.0) or 0.0),
-                })
+                viewer.send(turn_done(run_agent, cancelled=bg_cancelled, failed=bool(bg_error)))
                 # Phase 2: optional inline health nudges & async next-step suggestion chips
                 auto_cfg = getattr(run_agent.config, "autonomy", None)
                 if auto_cfg is not None and not bg_cancelled and not bg_error:
@@ -1713,7 +1616,7 @@ class Connection:
         return None
 
     def _history_transcript(self, notes: list[dict[str, Any]] | None = None) -> HistoryView:
-        return HistoryView(self.agent.context, _transcript, _merge_notes, notes)
+        return HistoryView(self.agent.context, notes=notes)
 
     def _view_managed(self, ms: "ManagedSession") -> None:
         """Show a managed (plugin-owned) session in this connection. Its turns keep
@@ -2655,13 +2558,12 @@ class Connection:
             self._turn_base_msg_count = bg.base_msg_count
             self._turn_user_text = bg.pending_user_text
 
-            base_msgs = HistoryView(self.agent.context, _transcript, _merge_notes, limit=bg.base_msg_count)
+            base_msgs = HistoryView(self.agent.context, limit=bg.base_msg_count)
             if bg.pending_user_text:
                 ts_list = getattr(self.agent.context, "message_timestamps", []) or []
                 u_ts = ts_list[bg.base_msg_count] if bg.base_msg_count < len(ts_list) else 0.0
                 base_msgs.headers.append({"role": "user", "text": bg.pending_user_text, "tools": [], "steps": [], "ts": u_ts})
-            bg.sink._flush_pending()
-            live_events = list(bg.sink.turn_events)
+            live_events = bg.sink.turn_events
             self.send({"type": "workspace", **self._workspace_data()})
             bg.sink.attached = True
             live_events.extend({**f, "background": False} for f in bg.sink.pending_meta.values())
@@ -3089,24 +2991,6 @@ def _btw_file_excerpt(path: str, max_chars: int = 12_000) -> str:
     return text
 
 
-def _stringify_tool_result_content(content: Any) -> str:
-    if content is None:
-        return ""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for item in content:
-            if isinstance(item, dict) and item.get("type") == "text":
-                parts.append(str(item.get("text") or ""))
-            elif isinstance(item, str):
-                parts.append(item)
-            else:
-                parts.append(json.dumps(item, ensure_ascii=False))
-        return "\n".join(p for p in parts if p)
-    return str(content)
-
-
 def _clean_generated_title(raw: str, limit: int = 36) -> str:
     """Normalize LLM-generated session titles into a single clean line."""
     if not raw:
@@ -3130,362 +3014,6 @@ def _clean_generated_title(raw: str, limit: int = 36) -> str:
     if not line:
         return ""
     return line if len(line) <= limit else line[: limit - 1] + "…"
-
-
-_TURN_NOTE_RE = re.compile(r"\s*<turn_note>.*?</turn_note>\s*", re.S)
-_SUMMARY_TAG_RE = re.compile(r"</?conversation_summary>")
-
-
-def _merge_notes(entries: list[dict[str, Any]], notes: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
-    """Interleave display-only plugin notes into a transcript by timestamp in O(N + M)."""
-    if not notes:
-        return entries
-    rows = [
-        {
-            "role": "plugin_note",
-            "text": str(n.get("text") or ""),
-            "level": n.get("level") or "info",
-            "source": n.get("source") or "",
-            "tools": [],
-            "steps": [],
-            "ts": float(n.get("ts") or 0),
-        }
-        for n in notes
-        if isinstance(n, dict)
-    ]
-    if not rows:
-        return entries
-    rows.sort(key=lambda r: r["ts"])
-    if not entries:
-        return rows
-    merged: list[dict[str, Any]] = []
-    i = 0
-    n_entries = len(entries)
-    for row in rows:
-        rts = row["ts"]
-        while i < n_entries and float(entries[i].get("ts") or 0) <= rts:
-            merged.append(entries[i])
-            i += 1
-        merged.append(row)
-    if i < n_entries:
-        merged.extend(entries[i:])
-    return merged
-
-
-def _transcript_is_multi_day(messages: list[dict[str, Any]]) -> bool:
-    """Return True if the transcript spans 2+ distinct local calendar days."""
-    seen: set[tuple[int, int, int]] = set()
-    for m in messages:
-        ts = float(m.get("ts") or 0)
-        if ts <= 0:
-            continue
-        dt = datetime.fromtimestamp(ts)
-        seen.add((dt.year, dt.month, dt.day))
-        if len(seen) >= 2:
-            return True
-    return False
-
-
-def _transcript_has_past_day(
-    messages: list[dict[str, Any]],
-    *,
-    today: tuple[int, int, int] | None = None,
-) -> bool:
-    """Return True if any timestamped message falls on a local calendar day before today."""
-    if today is None:
-        now = datetime.now()
-        today = (now.year, now.month, now.day)
-    for m in messages:
-        ts = float(m.get("ts") or 0)
-        if ts <= 0:
-            continue
-        dt = datetime.fromtimestamp(ts)
-        if (dt.year, dt.month, dt.day) < today:
-            return True
-    return False
-
-
-def _bucket_preview(text: str, limit: int = 72) -> str:
-    line = " ".join(str(text or "").strip().split())
-    if not line:
-        return ""
-    return line if len(line) <= limit else line[: limit - 1] + "…"
-
-
-def _group_transcript_buckets(
-    messages: list[dict[str, Any]],
-    granularity: str = "day",
-) -> list[dict[str, Any]]:
-    """Group a chronological UI transcript into contiguous day or ISO-week buckets.
-
-    Each bucket holds only lightweight metadata (`start_idx`, `end_idx`, counts,
-    preview) so the UI can render hundreds of days collapsed and lazy-load any
-    bucket on demand via `GET /api/sessions/{id}/messages?start=S&end=E`.
-    """
-    from datetime import timedelta
-
-    gran = "week" if str(granularity or "").lower() == "week" else "day"
-    buckets: list[dict[str, Any]] = []
-    cur: dict[str, Any] | None = None
-    prev_role = ""
-    prev_ts = 0.0
-
-    for idx, m in enumerate(messages):
-        role = str(m.get("role") or "")
-        ts = float(m.get("ts") or 0)
-        # Keep compaction/auto-continue markers inside the active bucket so a
-        # compaction triggered on a later day never splits an earlier day into
-        # out-of-order fragments (e.g. Dec-03 -> Dec-04 [1 compaction] -> Dec-03).
-        if cur is not None and role in ("compaction", "auto_continue"):
-            key = cur["key"]
-            label = cur["label"]
-        # Keep a cross-midnight assistant reply in the same bucket as its
-        # immediately preceding user prompt (within a 1-hour turn window) so a
-        # single Q&A turn is never split across two days.
-        elif (
-            cur is not None
-            and role == "assistant"
-            and prev_role == "user"
-            and ts > 0
-            and prev_ts > 0
-            and 0 <= (ts - prev_ts) <= 3600
-        ):
-            key = cur["key"]
-            label = cur["label"]
-        elif ts > 0:
-            dt = datetime.fromtimestamp(ts)
-            if gran == "week":
-                iso_y, iso_w, iso_wd = dt.isocalendar()
-                mon = dt.date() - timedelta(days=iso_wd - 1)
-                sun = mon + timedelta(days=6)
-                key = f"{iso_y}-W{iso_w:02d}"
-                label = f"{mon.strftime('%Y-%m-%d')} ~ {sun.strftime('%m-%d')} (W{iso_w:02d})"
-            else:
-                key = dt.strftime("%Y-%m-%d")
-                label = key
-        elif cur is not None:
-            # Undated item between timestamped turns stays in the active bucket.
-            key = cur["key"]
-            label = cur["label"]
-        else:
-            key = "undated"
-            label = "undated"
-        prev_role = role
-        if ts > 0:
-            prev_ts = ts
-
-        if cur is None or cur["key"] != key:
-            cur = {
-                "key": key,
-                "label": label,
-                "start_idx": idx,
-                "end_idx": idx + 1,
-                "count": 0,
-                "msg_count": 0,
-                "note_count": 0,
-                "first_ts": ts,
-                "last_ts": ts,
-                "preview": "",
-            }
-            buckets.append(cur)
-
-        cur["end_idx"] = idx + 1
-        cur["count"] += 1
-        role = m.get("role")
-        if role == "plugin_note":
-            cur["note_count"] += 1
-        elif role in ("user", "assistant"):
-            cur["msg_count"] += 1
-        if ts > 0:
-            if not cur["first_ts"]:
-                cur["first_ts"] = ts
-            cur["last_ts"] = ts
-        if not cur["preview"]:
-            if role in ("user", "plugin_note", "assistant"):
-                prev = _bucket_preview(m.get("text") or "")
-                if prev:
-                    cur["preview"] = prev
-    return buckets
-
-
-def _strip_internal_notes(text: str) -> str:
-    """Drop loop-internal annotations (router `<turn_note>`) from user text shown in the UI."""
-    return _TURN_NOTE_RE.sub("", text).rstrip()
-
-
-def _summary_display_text(content: str) -> str:
-    """Summary body for the UI marker (without tags / the pinned `<current_state>` block)."""
-    body = re.split(r"<(?:current_state|latest_user_request|compaction_note)>", content, maxsplit=1)[0]
-    return _SUMMARY_TAG_RE.sub("", body).strip()
-
-
-RESUME_PAGE_SIZE = 25
-
-
-def _paginate_messages(
-    messages: list[dict[str, Any]] | HistoryView,
-    *,
-    before: int | None = None,
-    limit: int = RESUME_PAGE_SIZE,
-) -> dict[str, Any]:
-    """Slice a UI transcript into a bounded tail window for fast resume & pagination."""
-    total = len(messages)
-    end = total if before is None else max(0, min(total, int(before)))
-    size = max(1, min(200, int(limit)))
-    start = max(0, end - size)
-    return {
-        "messages": messages[start:end],
-        "total_messages": total,
-        "loaded_start": start,
-        "has_older": start > 0,
-    }
-
-
-def _transcript(
-    messages: list[dict[str, Any]],
-    *,
-    message_timestamps: list[float] | None = None,
-    message_costs: list[float] | None = None,
-    tool_timestamps: dict[str, dict[str, float]] | None = None,
-) -> list[dict[str, Any]]:
-    """Group stored context messages into UI turns with chronological `steps`
-    (thinking, intermediate notes, tool calls + outputs) and final `text`."""
-    mts = message_timestamps or []
-    mcs = message_costs or []
-    tts = tool_timestamps or {}
-    tool_results: dict[str, dict[str, Any]] = {}
-    for m in messages:
-        content = m.get("content")
-        if not isinstance(content, list):
-            continue
-        for block in content:
-            if isinstance(block, dict) and block.get("type") == "tool_result":
-                tid = str(block.get("tool_use_id") or "")
-                if tid:
-                    tool_results[tid] = {
-                        "output": _stringify_tool_result_content(block.get("content")),
-                        "is_error": bool(block.get("is_error")),
-                    }
-
-    out: list[dict[str, Any]] = []
-    active_assistant: dict[str, Any] | None = None
-
-    for idx, m in enumerate(messages):
-        role = m.get("role")
-        content = m.get("content")
-        msg_ts = float(mts[idx]) if idx < len(mts) and mts[idx] else 0.0
-        msg_cost = float(mcs[idx]) if idx < len(mcs) and mcs[idx] else 0.0
-
-        if role == "user":
-            if isinstance(content, str):
-                active_assistant = None
-                if content.lstrip().startswith("<conversation_summary>"):
-                    # Compaction summary: a context-management artifact, not something the
-                    # user typed -- render it as a collapsible marker, not a "You" bubble.
-                    out.append({"role": "compaction", "text": _summary_display_text(content),
-                                "tools": [], "steps": [], "ts": msg_ts})
-                    continue
-                if content.startswith("<auto_continue>"):
-                    m_n = re.search(r"Automatic continuation (\d+)/(\d+)", content)
-                    out.append({"role": "auto_continue", "text": f"{m_n.group(1)}/{m_n.group(2)}" if m_n else "",
-                                "tools": [], "steps": [], "ts": msg_ts})
-                    continue
-                out.append({"role": "user", "text": _strip_internal_notes(content), "tools": [], "steps": [], "ts": msg_ts})
-                continue
-            text_parts: list[str] = []
-            has_tool_result = False
-            for block in content or []:
-                if not isinstance(block, dict):
-                    continue
-                btype = block.get("type")
-                if btype == "tool_result":
-                    has_tool_result = True
-                elif btype == "text" and block.get("text"):
-                    text_parts.append(str(block.get("text")))
-            if text_parts:
-                active_assistant = None
-                out.append({"role": "user", "text": _strip_internal_notes("".join(text_parts)),
-                            "tools": [], "steps": [], "ts": msg_ts})
-            elif not has_tool_result:
-                active_assistant = None
-            continue
-
-        if role == "assistant":
-            if isinstance(content, str):
-                if active_assistant is None:
-                    active_assistant = {"role": "assistant", "text": content, "tools": [], "steps": [], "ts": msg_ts}
-                    out.append(active_assistant)
-                else:
-                    if active_assistant["text"].strip():
-                        active_assistant["steps"].append({"type": "note", "text": active_assistant["text"]})
-                    active_assistant["text"] = content
-                if msg_cost > 0:
-                    active_assistant["cost_usd"] = round(float(active_assistant.get("cost_usd") or 0.0) + msg_cost, 6)
-                continue
-
-            think_parts: list[str] = []
-            text_parts = []
-            tool_calls: list[dict[str, Any]] = []
-            for block in content or []:
-                if not isinstance(block, dict):
-                    continue
-                btype = block.get("type")
-                if btype in ("thinking", "reasoning"):
-                    t = str(block.get("thinking") or block.get("reasoning") or block.get("text") or "")
-                    if t.strip():
-                        think_parts.append(t)
-                elif btype == "text":
-                    t = str(block.get("text") or "")
-                    if t:
-                        text_parts.append(t)
-                elif btype == "tool_use":
-                    tid = str(block.get("id") or "")
-                    name = str(block.get("name") or "?")
-                    res = tool_results.get(tid) or {}
-                    tinfo = tts.get(tid) if isinstance(tts.get(tid), dict) else {}
-                    tool_calls.append({
-                        "type": "tool",
-                        "tool_use_id": tid,
-                        "name": name,
-                        "input": block.get("input") if isinstance(block.get("input"), dict) else {},
-                        "output": res.get("output", ""),
-                        "is_error": bool(res.get("is_error", False)),
-                        "started_at": float(tinfo.get("started_at") or 0.0),
-                        "duration_ms": tinfo.get("duration_ms"),
-                    })
-
-            if not (think_parts or text_parts or tool_calls):
-                continue
-
-            if active_assistant is None:
-                active_assistant = {"role": "assistant", "text": "", "tools": [], "steps": [], "ts": msg_ts}
-                out.append(active_assistant)
-            elif active_assistant["text"].strip():
-                active_assistant["steps"].append({"type": "note", "text": active_assistant["text"]})
-                active_assistant["text"] = ""
-
-            for t in think_parts:
-                active_assistant["steps"].append({"type": "thinking", "text": t})
-
-            joined_text = "".join(text_parts)
-            if tool_calls:
-                if joined_text.strip():
-                    active_assistant["steps"].append({"type": "note", "text": joined_text})
-                for tc in tool_calls:
-                    active_assistant["steps"].append(tc)
-                    active_assistant["tools"].append(tc["name"])
-            else:
-                active_assistant["text"] = joined_text
-            if msg_cost > 0:
-                active_assistant["cost_usd"] = round(float(active_assistant.get("cost_usd") or 0.0) + msg_cost, 6)
-            continue
-
-        # Any other role: preserve text safely
-        active_assistant = None
-        if isinstance(content, str):
-            out.append({"role": role or "assistant", "text": content, "tools": [], "steps": [], "ts": msg_ts})
-
-    return out
 
 
 def create_app(
@@ -5297,27 +4825,15 @@ def create_app(
         _broadcast_all({"type": "schedules_changed"})
         return {"ok": True, "job": job.to_dict(), "jobs": user_scheduler.list_jobs()}
 
-    def _resolve_session_transcript(session_id: str) -> tuple[HistoryView | None, bool, tuple[int, str] | None]:
-        """Keep only the compact index and materialize the requested page."""
-        from ..persistence.session import load_notes
-        ms = managed.get(session_id)
-        if ms is not None:
-            notes = load_notes(ms.id, ms.store.base_dir, legacy_inline=ms.notes)
-            return HistoryView(ms.agent.context, _transcript, _merge_notes, notes), True, None
-        for conn in list(connections):
-            if conn.store is not None and conn.store.id == session_id and conn.agent is not None:
-                return conn._history_transcript(), False, None
-            bg = conn._bg_sessions.get(session_id)
-            if bg is not None:
-                return HistoryView(bg.agent.context, _transcript, _merge_notes), False, None
+    sessions = SessionService(managed, connections)
+
+    def session_history(session_id: str) -> tuple[HistoryView, bool]:
         try:
-            snap = load_session(session_id, lazy_archive=True, include_usage=False)
-        except FileNotFoundError:
-            return None, False, (404, f"no session: {session_id}")
-        except Exception as exc:
-            return None, False, (500, str(exc))
-        ctx = SimpleNamespace(**{**snap, "messages": snap.get("messages") or []})
-        return HistoryView(ctx, _transcript, _merge_notes, snap.get("plugin_notes")), bool(snap.get("owner")), None
+            return sessions.resolve(session_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, f"no session: {session_id}") from exc
+        except (OSError, ValueError) as exc:
+            raise HTTPException(500, str(exc)) from exc
 
     @app.get("/api/sessions/{session_id}/messages")
     def api_session_messages(
@@ -5327,10 +4843,7 @@ def create_app(
         start: int | None = None,
         end: int | None = None,
     ) -> Any:
-        all_ui, _is_managed, err = _resolve_session_transcript(session_id)
-        if err is not None:
-            return JSONResponse({"detail": err[1]}, status_code=err[0])
-        assert all_ui is not None
+        all_ui, _is_managed = session_history(session_id)
         if start is not None and end is not None:
             total = len(all_ui)
             s = max(0, min(total, int(start)))
@@ -5349,10 +4862,7 @@ def create_app(
         session_id: str,
         granularity: str = "day",
     ) -> Any:
-        all_ui, is_managed, err = _resolve_session_transcript(session_id)
-        if err is not None:
-            return JSONResponse({"detail": err[1]}, status_code=err[0])
-        assert all_ui is not None
+        all_ui, is_managed = session_history(session_id)
         gran = "week" if str(granularity or "").lower() == "week" else "day"
         return {
             "session_id": session_id,
@@ -5373,59 +4883,8 @@ def create_app(
         query = (q or "").strip()
         if not query:
             return {"session_id": session_id, "query": "", "total": 0, "matches": []}
-        all_ui, _is_managed, err = _resolve_session_transcript(session_id)
-        if err is not None:
-            return JSONResponse({"detail": err[1]}, status_code=err[0])
-        assert all_ui is not None
-        qlow = query.lower()
-        lim = max(1, min(100, int(limit or 30)))
-        matches: list[dict[str, Any]] = []
-        for idx, item in enumerate(all_ui):
-            role = str(item.get("role") or "")
-            hay = str(item.get("text") or "")
-            if not hay:
-                parts: list[str] = []
-                for step in (item.get("steps") or []):
-                    if not isinstance(step, dict):
-                        continue
-                    if step.get("type") == "tool":
-                        parts.append(
-                            f"{step.get('name', '')} {step.get('summary', '')} "
-                            f"{json.dumps(step.get('input', ''), ensure_ascii=False) if isinstance(step.get('input'), (dict, list)) else ''} "
-                            f"{step.get('output', '')}"
-                        )
-                    elif step.get("text"):
-                        parts.append(str(step.get("text")))
-                if not parts and item.get("tools"):
-                    for t in (item.get("tools") or []):
-                        if isinstance(t, dict):
-                            parts.append(f"{t.get('name', '')} {t.get('summary', '')} {t.get('output', '')}")
-                        elif isinstance(t, str):
-                            parts.append(t)
-                hay = " ".join(parts)
-            pos = hay.lower().find(qlow)
-            if pos < 0:
-                continue
-            start = max(0, pos - 48)
-            end = min(len(hay), pos + len(query) + 96)
-            snippet = ("…" if start > 0 else "") + hay[start:end].replace("\n", " ") + ("…" if end < len(hay) else "")
-            ts = float(item.get("ts") or 0.0)
-            date_key = datetime.fromtimestamp(ts).strftime("%Y-%m-%d") if ts > 0 else ""
-            matches.append({
-                "index": idx,
-                "role": role,
-                "ts": ts,
-                "date_key": date_key,
-                "snippet": snippet,
-            })
-            if len(matches) >= lim:
-                break
-        return {
-            "session_id": session_id,
-            "query": query,
-            "total": len(matches),
-            "matches": matches,
-        }
+        all_ui, _is_managed = session_history(session_id)
+        return sessions.search(session_id, all_ui, query, limit)
 
     @app.post("/api/sessions/{session_id}/fork")
     async def api_session_fork(session_id: str, request: Request) -> Any:
@@ -5438,41 +4897,11 @@ def create_app(
         if not isinstance(body, dict):
             body = {}
         try:
-            snap = load_session(session_id)
+            return await asyncio.to_thread(sessions.fork, session_id, body.get("up_to_message"))
         except FileNotFoundError:
             return JSONResponse({"ok": False, "error": f"no session: {session_id}"}, status_code=404)
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
-
-        from ..persistence import session as _sess_mod
-        new_id = f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
-        fork_snap = dict(snap)
-        fork_snap["id"] = new_id
-        fork_snap.pop("owner", None)
-        if isinstance(fork_snap.get("telemetry"), dict):
-            fork_snap["telemetry"].pop("journal", None)
-        base_title = str(snap.get("title") or session_id)[:40]
-        fork_snap["title"] = f"{base_title} (fork)"
-        up_to = body.get("up_to_message")
-        if up_to is not None:
-            try:
-                n = max(1, int(up_to))
-                if isinstance(fork_snap.get("messages"), list):
-                    fork_snap["messages"] = fork_snap["messages"][:n]
-                if isinstance(fork_snap.get("message_timestamps"), list):
-                    fork_snap["message_timestamps"] = fork_snap["message_timestamps"][:n]
-                if isinstance(fork_snap.get("message_costs"), list):
-                    fork_snap["message_costs"] = fork_snap["message_costs"][:n]
-            except (TypeError, ValueError):
-                pass
-        from datetime import timezone as _tz
-        now_iso = datetime.now(_tz.utc).isoformat(timespec="seconds")
-        fork_snap["created_at"] = now_iso
-        fork_snap["updated_at"] = now_iso
-        out_path = _sess_mod.SESSION_DIR / f"{new_id}.json"
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(fork_snap, ensure_ascii=False, indent=2), encoding="utf-8")
-        return {"ok": True, "session_id": new_id, "title": fork_snap["title"]}
 
     def _viewers(request: Request) -> list[Connection]:
         viewer = getattr(request.state, "viewer", None)

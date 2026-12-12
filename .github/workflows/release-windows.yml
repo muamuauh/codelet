@@ -78,7 +78,7 @@ jobs:
           $nodeTests = (Get-ChildItem -Path tests -Filter "*.test.cjs").FullName
           node --test $nodeTests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $files = @("codelet/web/static/app.js", "codelet/web/static/delivery.js") + (@("main", "preload", "backend", "secrets", "tray", "updater") | ForEach-Object { "desktop/$_.js" })
+          $files = @(Get-ChildItem -Path "codelet/web/static" -Filter "*.js" -File | ForEach-Object { $_.FullName }) + (@("main", "preload", "backend", "secrets", "tray", "updater") | ForEach-Object { "desktop/$_.js" })
           foreach ($f in $files) {
             node --check $f
             if ($LASTEXITCODE -ne 0) { Write-Error "syntax error in $f"; exit 1 }

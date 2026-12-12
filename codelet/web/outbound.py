@@ -7,6 +7,8 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from .turn_events import delta_metadata
+
 
 class FrameSink(Protocol):
     def put_nowait(self, frame: dict[str, Any]) -> None: ...
@@ -57,9 +59,9 @@ class Outbox:
             return
         kind = frame.get("type")
         snapshot = kind == "resumed" and not self.snapshot_bytes
-        if kind in ("text_delta", "reasoning_delta") and isinstance(frame.get("text"), str):
+        meta = delta_metadata(frame)
+        if meta is not None:
             text = frame["text"]
-            meta = {k: v for k, v in frame.items() if k != "text"}
             tail = self._items[-1] if self._items else None
             # JSON string escaping is additive, excluding the surrounding quotes.
             extra = len(_encode(text).encode()) - 2

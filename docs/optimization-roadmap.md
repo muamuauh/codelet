@@ -1,6 +1,6 @@
 # Codelet 产品与工程优化路线
 
-基线为 v0.1.30 的提交 05949b6。P0、P1 已在本地提交 be1150a，P2 已在本地提交 48b23fd，P3 已实现并完成离线对比。P4、P5 为后续计划，优先级按用户影响、依赖和验证成本排列，不代表发版日期。
+基线为 v0.1.30 的提交 05949b6。P0、P1 已在本地提交 be1150a，P2 已在本地提交 48b23fd，P3 已在本地提交 8355ce9。P4 已完成对话主流程的模块拆分与兼容性验证。P5 为后续计划，优先级按用户影响、依赖和验证成本排列，不代表发版日期。
 
 ## P0　正确性与可恢复性
 
@@ -81,11 +81,26 @@
 
 首屏时间只包含后端恢复和组装。内存数值不含浏览器、Electron、操作系统缓存或整个 Python 进程。累计写入量按每次完整快照加日志追加字节计算，与文件净增量分别统计。这个样本的归档索引额外占原归档约 1.5%，实际比例取决于消息长度。使用临时附件和 122 条界面消息在 Chrome 验证了回收与恢复、分组翻页、收起和重新展开。
 
-## P4　后续基础工作
+## P4　对话主流程的模块边界与事件契约
 
-| 阶段 | 重点 | 验证方式 |
+| 业务环节 | 维护入口 | 行为约定 |
 | --- | --- | --- |
-| P4 | 拆分 Agent 调用与调度、Web 会话服务、前端状态和组件，规范事件契约 | 每次只迁移一条业务链，验证 CLI、浏览器、桌面、后台回放与旧快照兼容性 |
+| 模型调用 | [invocation.py](../codelet/llm/invocation.py) | 处理阻塞与流式调用、首个增量等待、背压与取消。AgentLoop 组装请求并在返回后记一次用量 |
+| 工具调度 | [tool_scheduler.py](../codelet/tool_scheduler.py) | 同一批最多并行 6 个工具，对同一路径的 edit_file 和 write_file 依次执行。界面实时显示结果，模型按原始位置收到结果。审批和权限检查仍由 AgentLoop 执行 |
+| 会话历史 | [session_service.py](../codelet/web/session_service.py) 和 [history.py](../codelet/web/history.py) | 先查托管会话和连接中的前后台会话，再查磁盘快照。分页、搜索和恢复共用界面消息的顺序。分叉使用已保存的快照，在工作线程中写入并原子替换 |
+| 事件生成与回放 | [turn_events.py](../codelet/web/turn_events.py) | 前台和托管会话使用同一套事件，托管会话额外带 session_id。恢复时读取当前回合快照，后续增量不会修改已取出的尾段 |
+| 前端状态与组件 | [turn-state.js](../codelet/web/static/turn-state.js)、[delivery.js](../codelet/web/static/delivery.js)、[queue-tray.js](../codelet/web/static/queue-tray.js) | 回合状态负责工具关联、阶段提示和结束判定。消息队列负责确认、重试、排序与延迟发送。队列组件只渲染和转交操作 |
+
+### 实时对话与回放的兼容规则
+
+- text_delta 和 reasoning_delta 只有在相邻、类型相同且除 text 外所有字段相同的情况下才合并。phase、通知和工具事件会隔开两段文本。
+- tool_start 与 tool_result 使用 tool_use_id 配对。结果提供未知 ID 时不更新其他卡片。只有未带 ID 的旧结果才按名称匹配最近启动且尚未结束的工具。
+- turn_done 提供取消、失败、停止原因、迭代上限、待办与费用信息。兼容只发送事件名的旧命令。turn_cancelled 用于结束当前显示，发送队列只在 turn_done 时处理一次。
+- 用户取消、执行失败、达到费用或迭代上限、验证失败时，保留普通排队消息。用户明确选择“立即发送”时，等待当前回合结束后再检查会话和队列项是否仍有效。
+
+[共享事件样例](../tests/turn-events.json) 由 [Python 测试](../tests/test_turn_contract.py) 核对生成结果，由 [Node 测试](../tests/turn-state.test.cjs) 验证前端消费。字段变更时同时运行这两组测试。调整历史结构时还需运行 [分页回归](../tests/test_storage_paging.py) 和 [桌面后端回归](../tests/test_desktop_backend.py)，覆盖旧快照、归档及切换会话后的回放。
+
+本轮以对话主流程为界。设置、插件和检查器等功能仍保留在原入口，后续随各自的功能改动逐项拆分。
 
 ## P5　产品能力拓展
 

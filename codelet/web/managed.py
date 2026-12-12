@@ -30,6 +30,7 @@ from typing import Any, Callable
 from .. import workspace as _ws
 from ..config import PermissionMode
 from .outbound import FrameSink
+from .turn_events import TurnEventSink, turn_done
 from ..persistence.plans import update_plan_state
 from ..persistence.session import (
     SessionStore,
@@ -47,108 +48,23 @@ def _registry_path() -> Path:
     return Path.home() / ".codelet" / "managed_sessions.json"
 
 
-class FanoutSink:
+class FanoutSink(TurnEventSink):
     """AgentSink that records the current turn and forwards frames to subscribers."""
 
-    wants_stream = True
-    handles_max_turns_ui = True
-
     def __init__(self, session: "ManagedSession") -> None:
+        super().__init__()
         self._session = session
         self.subscribers: list[FrameSink] = []
-        self.recording = False
-        self.turn_events: list[dict[str, Any]] = []
-
-    def start_turn(self) -> None:
-        self._turn_events_raw: list[dict[str, Any]] = []
-        self._pending_chunks: list[str] | None = None
-        self.recording = True
-
-    def end_turn(self) -> None:
-        self._turn_events_raw = []
-        self._pending_chunks = None
-        self.recording = False
-
-    def _flush_pending(self) -> None:
-        if self._pending_chunks is not None and self._turn_events_raw:
-            self._turn_events_raw[-1]["text"] = "".join(self._pending_chunks)
-            self._pending_chunks = None
-
-    @property
-    def turn_events(self) -> list[dict[str, Any]]:
-        self._flush_pending()
-        return getattr(self, "_turn_events_raw", [])
-
-    @turn_events.setter
-    def turn_events(self, value: list[dict[str, Any]]) -> None:
-        self._pending_chunks = None
-        self._turn_events_raw = list(value)
 
     def emit(self, frame: dict[str, Any], *, record: bool = True) -> None:
         frame = {**frame, "session_id": self._session.id}
-        if record and self.recording:
-            raw = getattr(self, "_turn_events_raw", None)
-            if raw is None:
-                raw = []
-                self._turn_events_raw = raw
-            ftype = frame.get("type")
-            last = raw[-1] if raw else None
-            if ftype in ("text_delta", "reasoning_delta") and last and last.get("type") == ftype:
-                if self._pending_chunks is None:
-                    self._pending_chunks = [str(last.get("text") or "")]
-                self._pending_chunks.append(str(frame.get("text") or ""))
-            else:
-                self._flush_pending()
-                item = dict(frame)
-                raw.append(item)
-                if ftype in ("text_delta", "reasoning_delta"):
-                    self._pending_chunks = [str(item.get("text") or "")]
+        if record:
+            self._record(frame)
         for q in list(self.subscribers):
             with contextlib.suppress(Exception):
                 q.put_nowait(frame)
 
-    # AgentSink protocol ------------------------------------------------------
     _emit = emit
-
-    def text_delta(self, text: str) -> None:
-        self.emit({"type": "text_delta", "text": text})
-
-    def text_block(self, text: str) -> None:
-        self.emit({"type": "text_delta", "text": text})
-
-    def stream_end(self) -> None:
-        self.emit({"type": "stream_end"})
-
-    def phase(self, name: str) -> None:
-        self.emit({"type": "phase", "name": name})
-
-    def tool_start(self, name: str, tool_input: dict[str, Any], *, tool_use_id: str = "") -> None:
-        self.emit({"type": "tool_start", "tool_use_id": tool_use_id, "name": name, "input": tool_input, "ts": time.time()})
-
-    def tool_result(self, name: str, output: str, is_error: bool, *, tool_use_id: str = "") -> None:
-        self.emit({"type": "tool_result", "tool_use_id": tool_use_id, "name": name, "output": output, "is_error": is_error, "ts": time.time()})
-
-    def notice(self, message: str, *, level: str = "info") -> None:
-        self.emit({"type": "notice", "message": message, "level": level, "ts": time.time()})
-
-    @contextlib.contextmanager
-    def thinking(self):
-        self.emit({"type": "thinking", "on": True})
-        try:
-            yield _NullStatus()
-        finally:
-            self.emit({"type": "thinking", "on": False})
-
-    def reasoning_delta(self, text: str) -> None:
-        self.emit({"type": "reasoning_delta", "text": text})
-
-    def todos_updated(self, todos: list[dict[str, Any]]) -> None:
-        self.emit({"type": "todos", "todos": todos})
-
-
-class _NullStatus:
-    def update(self, text: str) -> None:
-        pass
 
 
 RunStatus = Callable[[str, str], None]
@@ -358,18 +274,7 @@ class ManagedSession:
             elif error:
                 self.sink.emit({"type": "error", "message": error}, record=False)
             self.sink.emit({"type": "telemetry", **self.agent.telemetry.snapshot()}, record=False)
-            self.sink.emit({
-                "type": "turn_done",
-                "cancelled": cancelled,
-                "failed": bool(error),
-                "mode": self.agent.config.permission_mode.value,
-                "max_turns_hit": bool(getattr(self.agent, "last_max_turns_hit", False)),
-                "max_turns": int(self.agent.config.max_turns),
-                "stop_reason": str(getattr(self.agent, "last_stop_reason", "done")),
-                "open_todos": int(getattr(self.agent, "last_open_todos", 0)),
-                "auto_continues": int(getattr(self.agent, "last_auto_continues", 0)),
-                "auto_continue_max": int(getattr(self.agent.config, "auto_continue_max", 5)),
-            }, record=False)
+            self.sink.emit(turn_done(self.agent, cancelled=cancelled, failed=bool(error)), record=False)
             if not self.sink.subscribers:
                 self.unread = True
             self.manager.changed()
@@ -431,7 +336,7 @@ class ManagedSession:
             print(f"[session] could not save managed session {self.id}: {exc}", file=sys.stderr)
 
     def live_events(self) -> list[dict[str, Any]]:
-        return list(self.sink.turn_events) if self.busy else []
+        return self.sink.turn_events if self.busy else []
 
 
 class ManagedSessionManager:

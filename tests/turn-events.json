@@ -1,0 +1,9 @@
+[
+  {"type":"tool_start","tool_use_id":"one","name":"read_file","input":{"path":"a"},"ts":100.0},
+  {"type":"tool_start","tool_use_id":"two","name":"read_file","input":{"path":"b"},"ts":100.0},
+  {"type":"tool_result","tool_use_id":"two","name":"read_file","output":"second","is_error":false,"ts":100.0},
+  {"type":"tool_result","tool_use_id":"one","name":"read_file","output":"first","is_error":true,"ts":100.0},
+  {"type":"turn_done","cancelled":false,"failed":false,"mode":"auto","max_turns_hit":false,
+   "max_turns":60,"stop_reason":"cost_limit","open_todos":2,"auto_continues":0,"auto_continue_max":5,
+   "turn_cost_usd":0.12,"cost_limit_hit":true,"cost_limit_usd":0.1}
+]

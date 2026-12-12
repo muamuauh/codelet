@@ -1163,7 +1163,7 @@ function updateTraceSummary(a, { done = false, cancelled = false, showDuration =
   const parts = [];
   if (!done) {
     if (a.toolCount > 0) {
-      const running = [...(a._openTools?.values() || [])].reduce((n, cards) => n + cards.length, 0);
+      const running = a._openTools?.size || 0;
       parts.push((currentLang === "en" ? "Tools finished " : "工具已结束 ") + (a.toolCount - running) + "/" + a.toolCount);
       if (toolsSummary) parts.push(`(${toolsSummary})`);
     } else if (a.thinkCount > 0) {
@@ -1344,7 +1344,6 @@ function appendToolCard(a, { name, input, tool_use_id = "", output = "", is_erro
   card.appendChild(tbody);
   card._name = name;
   if (tool_use_id) card.dataset.toolUseId = tool_use_id;
-  card._done = !isRunning;
   card._tbody = tbody;
   card._startedMs = startedMs;
   card._ttime = ttime;
@@ -1353,11 +1352,8 @@ function appendToolCard(a, { name, input, tool_use_id = "", output = "", is_erro
   a.toolCount += 1;
   a.toolNames.push(name || "?");
   if (isRunning) {
-    if (!a._openTools) a._openTools = new Map();
-    const key = tool_use_id || name;
-    const q = a._openTools.get(key) || [];
-    q.push(card);
-    a._openTools.set(key, q);
+    if (!a._openTools) a._openTools = new OpenTools();
+    a._openTools.start({ tool_use_id, name }, card);
   }
   if (is_error) a.errCount += 1;
   return card;
@@ -1384,13 +1380,11 @@ function finalizeAssistantTurn(a, { cancelled = false, mode = "", turnCost = 0 }
   a.finalized = true;
   if (a._md?.fence) a._md.tailEl.innerHTML = renderMarkdown(a.text.slice(a._md.stable));
   a._md = null;
-  for (const group of a._openTools?.values() || []) {
-    for (const card of group) {
-      card.classList.remove("is-running");
-      const badge = card.querySelector(".badge");
-      badge.className = "badge";
-      badge.textContent = currentLang === "en" ? "Stopped" : "已停止";
-    }
+  for (const card of a._openTools?.cards() || []) {
+    card.classList.remove("is-running");
+    const badge = card.querySelector(".badge");
+    badge.className = "badge";
+    badge.textContent = currentLang === "en" ? "Stopped" : "已停止";
   }
   a._openTools?.clear();
   a.activeThinkBody = null;
@@ -1463,7 +1457,6 @@ function render(ev) {
       if (ev.type === "message_rejected") {
         item.preview?.remove();
         item.preview = null;
-        item.needsRetry = true;
         showToast(currentLang === "en" ? "Message unconfirmed. Kept in its queue." : "消息未确认，已保留在原会话队列", { level: "warn" });
         if (activeSession === item.sessionId && ev.reason !== "busy") setBusy(false);
       } else if (item.draftKey) {
@@ -1577,18 +1570,8 @@ function render(ev) {
     }
     case "tool_result": {
       const a = ensureAssistant();
-      let card = null;
-      const key = ev.tool_use_id || ev.name;
-      const q = a._openTools?.get(key);
-      if (q && q.length) {
-        card = q.pop();
-        if (!q.length) a._openTools.delete(key);
-      } else if (!ev.tool_use_id) {
-        const scope = a.traceSteps || a.body;
-        card = [...scope.querySelectorAll(".tool")].reverse().find((c) => c._name === ev.name && !c._done) || null;
-      }
+      const card = a._openTools?.finish(ev);
       if (card) {
-        card._done = true;
         card.classList.remove("is-running");
         if (card._ttime && card._startedMs > 0) {
           const endMs = ev.ts ? (ev.ts > 1e12 ? ev.ts : ev.ts * 1000) : Date.now();
@@ -1684,28 +1667,25 @@ function render(ev) {
     case "telemetry": return onTelemetry(ev);
     case "turn_cancelled":
     case "turn_done": {
+      const outcome = turnOutcome(ev);
       if (current) {
         flushAssistantMarkdown(current);
-        finalizeAssistantTurn(current, {
-          cancelled: ev.type === "turn_cancelled",
-          mode: ev.mode || "",
-          turnCost: ev.type === "turn_done" ? Number(ev.turn_cost_usd || 0) : 0,
-        });
+        finalizeAssistantTurn(current, outcome);
       }
       current = null; if (isCompacting) setCompactingState(false); setBusy(false);
-      if (ev.type === "turn_done" && ev.cost_limit_hit) {
-        appendCostLimitBanner(Number(ev.turn_cost_usd || 0), Number(ev.cost_limit_usd || 0));
-      } else if (ev.type === "turn_done" && ev.max_turns_hit) {
+      if (outcome.banner === "cost") {
+        appendCostLimitBanner(outcome.turnCost, Number(ev.cost_limit_usd || 0));
+      } else if (outcome.banner === "limit") {
         appendMaxTurnsBanner(ev.max_turns || 60);
-      } else if (ev.type === "turn_done" && (ev.open_todos || 0) > 0 && ev.stop_reason && ev.stop_reason !== "done") {
+      } else if (outcome.banner === "pause") {
         appendPauseBanner(ev);
       }
       if (atBottom()) scroll();
-      if (ev.type === "turn_done") handleTurnFinishedQueue(ev.cancelled || ev.failed);
+      if (ev.type === "turn_done") handleTurnFinishedQueue(outcome.advance);
       return;
     }
     case "phase":
-      if (Object.hasOwn(phaseLabels, ev.name)) setTurnPhase(ev.name);
+      setTurnPhase(ev.name);
       return;
     case "resume_finished":
       if (resumingId === ev.target) resumingId = "";
@@ -4327,25 +4307,13 @@ function fmtSessionTime(raw) {
 setInterval(() => {
   if (document.hidden) return;
   const activeTurn = current && !current.finalized;
-  const hasOpenTools = Boolean(activeTurn && current._openTools && current._openTools.size > 0);
-  if (hasOpenTools) {
+  if (activeTurn && current._openTools?.size) {
     const now = Date.now();
-    current._openTools.forEach((cards) => {
-      cards.forEach((card) => {
-        if (card._ttime && card._startedMs > 0) {
-          card._ttime.textContent = `${fmtClockTime(card._startedMs / 1000)} · ${fmtDurationMs(Math.max(0, now - card._startedMs), true)}`;
-        }
-      });
-    });
-  } else if (busy) {
-    const runningTools = transcript?.querySelectorAll(".tool.is-running");
-    if (runningTools && runningTools.length) {
-      const now = Date.now();
-      runningTools.forEach((card) => {
-        if (card._ttime && card._startedMs > 0) {
-          card._ttime.textContent = `${fmtClockTime(card._startedMs / 1000)} · ${fmtDurationMs(Math.max(0, now - card._startedMs), true)}`;
-        }
-      });
+    for (const card of current._openTools.cards()) {
+      if (card._ttime && card._startedMs > 0) {
+        card._ttime.textContent = fmtClockTime(card._startedMs / 1000) + " · " +
+          fmtDurationMs(Math.max(0, now - card._startedMs), true);
+      }
     }
   }
   if (activeTurn && current.traceMeta) {
@@ -5395,18 +5363,8 @@ function toolBadge(running, failed) {
   if (currentLang === "en") return running ? "Running" : failed ? "Error" : "Done";
   return running ? "运行中" : failed ? "失败" : "完成";
 }
-const phaseLabels = {
-  pending: ["等待响应", "Waiting for response"], thinking: ["正在思考", "Thinking"],
-  writing: ["正在回复", "Writing"], tools: ["执行工具", "Running tools"],
-  waiting: ["等待确认", "Waiting for input"], stopping: ["正在停止", "Stopping"],
-  verifying: ["正在验证", "Verifying"], compacting: ["正在压缩上下文", "Compacting"],
-};
 function setTurnPhase(phase) {
-  const label = $("turn-phase");
-  if ((label.dataset.phase === "stopping" && phase) || label.dataset.phase === phase) return;
-  label.hidden = !phase;
-  label.dataset.phase = phase;
-  label.textContent = phase ? phaseLabels[phase][currentLang === "en" ? 1 : 0] : "";
+  renderTurnPhase($("turn-phase"), phase, currentLang);
 }
 function setBusy(b) {
   busy = b;
@@ -5924,91 +5882,39 @@ function updateQueueSendBtn() {
     : (currentLang === "en" ? "Add to queue (Enter) · Ctrl+Enter to send immediately" : "加入发送队列 (Enter) · Ctrl+Enter 立即发送");
 }
 function renderQueueTray() {
-  const tray = $("queue-tray");
-  if (!tray) return;
-  const q = getActiveQueue();
-  if (!q.length) {
-    tray.classList.add("hidden");
-    tray.innerHTML = "";
-    return;
-  }
-  tray.classList.remove("hidden");
-  tray.innerHTML = "";
-
-  const head = el("div", "queue-head");
-  const headL = el("div", "queue-head-l");
-  headL.appendChild(el("span", "", currentLang === "en" ? "Queued messages" : "待发送队列"));
-  headL.appendChild(el("span", "queue-badge", String(q.length)));
-  head.appendChild(headL);
-
-  const clrBtn = el("button", "queue-act-btn danger", currentLang === "en" ? "Clear" : "清空");
-  clrBtn.type = "button";
-  clrBtn.disabled = q.some(m => m.sending);
-  clrBtn.onclick = () => { discardUploads(q.flatMap(m => m.attachments)); q.length = 0; delivery.interrupts.delete(activeSession); renderQueueTray(); };
-  head.appendChild(clrBtn);
-  tray.appendChild(head);
-
-  const list = el("div", "queue-list");
-  q.forEach((item, idx) => {
-    const row = el("div", "queue-item");
-    if (item.needsRetry) row.appendChild(el("span", "queue-att", currentLang === "en" ? "Retry" : "待重试"));
-    row.appendChild(el("span", "queue-idx", `#${idx + 1}`));
-    row.appendChild(el("span", "queue-text", item.text || (currentLang === "en" ? "(attachments)" : "(附件消息)")));
-    if (item.attachments && item.attachments.length) {
-      row.appendChild(el("span", "queue-att", `📎 ${item.attachments.length}`));
-    }
-    const acts = el("div", "queue-acts");
-
-    const nowBtn = el("button", "queue-act-btn", currentLang === "en" ? "Send now" : "立即发送");
-    nowBtn.type = "button";
-    nowBtn.title = currentLang === "en" ? "Cancel current turn and send now" : "打断当前回复并立即发送";
-    nowBtn.onclick = () => {
+  const sid = currentQueueKey();
+  drawQueueTray($("queue-tray"), delivery.queue(sid), currentLang, el, {
+    clear() {
+      discardUploads(delivery.clear(sid).flatMap(item => item.attachments));
+      renderQueueTray();
+    },
+    send(item) {
       item.needsRetry = false;
       if (busy) triggerImmediateSend(item);
       else dispatchPayloadNow(item);
-    };
-
-    const editBtn = el("button", "queue-act-btn", currentLang === "en" ? "Edit" : "编辑");
-    editBtn.type = "button";
-    editBtn.onclick = () => {
-      const i = q.findIndex((x) => x.id === item.id);
-      if (i >= 0) q.splice(i, 1);
-      $("input").value = item.text || "";
+    },
+    edit(item) {
+      if (!delivery.remove(sid, item)) return;
+      const input = $("input");
+      input.value = item.text || "";
       saveDraft();
-      $("input").style.height = "auto";
-      $("input").style.height = Math.min($("input").scrollHeight, 200) + "px";
+      input.style.height = "auto";
+      input.style.height = Math.min(input.scrollHeight, 200) + "px";
       attachments = attachments.concat(item.attachments || []);
       renderAttachments();
       renderQueueTray();
       updateQueueSendBtn();
-      $("input").focus();
-    };
-
-    const delBtn = el("button", "queue-act-btn danger", "×");
-    delBtn.type = "button";
-    delBtn.title = currentLang === "en" ? "Remove" : "移除";
-    delBtn.onclick = () => {
-      const i = q.findIndex((x) => x.id === item.id);
-      if (i >= 0) discardUploads(q.splice(i, 1)[0].attachments);
+      input.focus();
+    },
+    remove(item) {
+      if (delivery.remove(sid, item)) discardUploads(item.attachments);
       renderQueueTray();
-    };
-
-    if (idx > 0) {
-      const up = el("button", "queue-act-btn", "↑");
-      up.type = "button";
-      up.title = currentLang === "en" ? "Move up" : "上移";
-      up.disabled = item.sending || q[idx - 1].sending;
-      up.onclick = () => { [q[idx-1], q[idx]] = [q[idx], q[idx-1]]; renderQueueTray(); };
-      acts.appendChild(up);
-    }
-    nowBtn.disabled = editBtn.disabled = delBtn.disabled = Boolean(item.sending);
-    acts.appendChild(nowBtn);
-    acts.appendChild(editBtn);
-    acts.appendChild(delBtn);
-    row.appendChild(acts);
-    list.appendChild(row);
+    },
+    moveUp(item) {
+      delivery.moveUp(sid, item);
+      renderQueueTray();
+    },
   });
-  tray.appendChild(list);
 }
 function dispatchPayloadNow(item) {
   const { text, attachments: atts = [] } = item;
@@ -6051,17 +5957,11 @@ function triggerImmediateSend(item) {
   if (requestStop()) delivery.interrupts.set(activeSession, item);
   renderQueueTray();
 }
-function handleTurnFinishedQueue(wasCancelled) {
+function handleTurnFinishedQueue(advance) {
   const sid = activeSession;
-  const immediate = delivery.interrupts.get(sid);
-  delivery.interrupts.delete(sid);
-  const q = getActiveQueue();
-  const next = immediate || (!wasCancelled && q[0]);
-  if (!next || next.sending || next.needsRetry) return;
-  setTimeout(() => {
-    if (!busy && !resumingId && sid === activeSession && q.includes(next) &&
-        (immediate || q[0] === next)) dispatchPayloadNow(next);
-  }, 40);
+  delivery.afterTurn(sid, advance, (item) => {
+    if (!busy && !resumingId && sid === activeSession) dispatchPayloadNow(item);
+  });
 }
 
 function submit({ modeOverride = null, fromStopButton = false } = {}) {
@@ -9654,10 +9554,8 @@ function onQuestionExpired(ev) {
   const reqId = String((ev && ev.id) || "");
   activeQuestionCards.delete(reqId);
   if (current) {
-    const scope = current.traceSteps || current.body;
-    const card = [...scope.querySelectorAll(".tool")].reverse().find((c) => c._name === "ask_user_question" && !c._done);
+    const card = current._openTools?.finish({ name: "ask_user_question" });
     if (card) {
-      card._done = true;
       card.classList.remove("is-running");
       const badge = card.querySelector(".badge");
       if (badge) { badge.className = "badge err"; badge.textContent = "expired"; }
