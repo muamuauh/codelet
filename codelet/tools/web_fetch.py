@@ -9,6 +9,7 @@ from __future__ import annotations
 import ipaddress
 import re
 import socket
+import urllib.request
 from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import urlparse
@@ -24,11 +25,53 @@ USER_AGENT = "codelet/0.1 (+https://github.com/gjq00/my-codelet)"
 _BLOCKED_HOSTNAMES = frozenset({
     "localhost", "localhost.localdomain", "metadata.google.internal", "metadata",
 })
+_INTERNAL_SUFFIXES = (".local", ".internal", ".lan", ".home", ".arpa")
+# RFC 2544 benchmark range widely used by Clash / Mihomo / Surge / Sing-box TUN fake-ip DNS.
+_TUN_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _is_public_fqdn(host: str) -> bool:
+    """True if `host` looks like an external domain name (not an IP literal,
+    not a single-label LAN hostname, and not a blocked/internal suffix)."""
+    if not host or "." not in host:
+        return False
+    if host in _BLOCKED_HOSTNAMES or any(host.endswith(s) for s in _INTERNAL_SUFFIXES):
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return False
+    except ValueError:
+        return True
+
+
+def _has_http_proxy_for(scheme: str, host: str) -> bool:
+    """True when httpx (trust_env=True) will hand `host` to an upstream HTTP/SOCKS
+    proxy rather than resolving DNS locally."""
+    try:
+        proxies = urllib.request.getproxies()
+    except Exception:
+        return False
+    if not proxies:
+        return False
+    if not (proxies.get(scheme) or proxies.get("all")):
+        return False
+    try:
+        if urllib.request.proxy_bypass(host):
+            return False
+    except Exception:
+        pass
+    return True
 
 
 def check_ssrf_url(url: str) -> str | None:
     """Return a denial reason if `url` targets loopback, private, link-local, or
-    cloud metadata hosts (SSRF guard); otherwise None."""
+    cloud metadata hosts (SSRF guard); otherwise None.
+
+    Allows external FQDN hostnames that resolve into 198.18.0.0/15 (Clash/Mihomo
+    TUN fake-ip pool) or route through a configured upstream HTTP proxy, while
+    still strictly blocking raw IP literals and all real private/loopback/metadata
+    ranges (RFC 1918, 127/8, 169.254/16, ::1, fc00::/7, fe80::/10).
+    """
     try:
         parsed = urlparse(url)
     except ValueError:
@@ -38,13 +81,15 @@ def check_ssrf_url(url: str) -> str | None:
     host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host:
         return "url must include a hostname"
-    if host in _BLOCKED_HOSTNAMES or host.endswith(".local") or host.endswith(".internal"):
+    if host in _BLOCKED_HOSTNAMES or any(host.endswith(s) for s in _INTERNAL_SUFFIXES):
         return f"blocked local/internal host '{host}' (SSRF protection)"
 
-    def _check_ip(ip_str: str) -> str | None:
+    def _check_ip(ip_str: str, *, allow_tun_fake_ip: bool = False) -> str | None:
         try:
             ip = ipaddress.ip_address(ip_str)
         except ValueError:
+            return None
+        if allow_tun_fake_ip and isinstance(ip, ipaddress.IPv4Address) and ip in _TUN_FAKE_IP_NET:
             return None
         if (
             ip.is_private
@@ -57,10 +102,16 @@ def check_ssrf_url(url: str) -> str | None:
             return f"blocked non-public IP '{ip}' for host '{host}' (SSRF protection)"
         return None
 
-    # Direct IP literal check first (works even offline / without DNS)
-    direct = _check_ip(host)
+    # Direct IP literal check first (works offline and always blocks 198.18.x.x literals too)
+    direct = _check_ip(host, allow_tun_fake_ip=False)
     if direct is not None:
         return direct
+
+    is_fqdn = _is_public_fqdn(host)
+    # When an upstream HTTP proxy handles this external hostname, local DNS may return
+    # fake/polluted IPs or fail entirely; the upstream proxy resolves the domain itself.
+    if is_fqdn and _has_http_proxy_for(parsed.scheme, host):
+        return None
 
     try:
         infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
@@ -69,7 +120,7 @@ def check_ssrf_url(url: str) -> str | None:
         return None
     for info in infos:
         addr = info[4][0]
-        denial = _check_ip(addr)
+        denial = _check_ip(addr, allow_tun_fake_ip=is_fqdn)
         if denial is not None:
             return denial
     return None

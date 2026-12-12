@@ -130,11 +130,61 @@ def test_web_fetch_ssrf_blocks_loopback_private_and_metadata() -> None:
         "http://169.254.169.254/latest/meta-data/",
         "http://10.0.0.1/internal",
         "http://192.168.1.1/",
+        "http://198.18.0.98/",
         "http://[::1]/",
         "http://service.internal/api",
+        "http://printer.lan/",
         "file:///etc/passwd",
     ):
         denial = tool.check_permissions({"url": bad})
         assert denial is not None, f"expected SSRF block for {bad}"
 
     assert check_ssrf_url("https://93.184.216.34/docs") is None
+
+
+def test_ssrf_allows_tun_fake_ip_and_upstream_proxy_for_public_fqdn(monkeypatch) -> None:
+    import socket
+    from codelet.tools import web_fetch as wf
+    from codelet.sandbox import proxy as sproxy
+
+    # Simulate direct TUN mode (no HTTP_PROXY, local DNS returns Clash fake-ip 198.18.0.x)
+    monkeypatch.setattr(wf, "_has_http_proxy_for", lambda scheme, host: False)
+
+    def _fake_getaddrinfo(host, port, type=0):
+        mapping = {
+            "docs.moomoo.com": "198.18.0.101",
+            "intranet": "198.18.0.50",
+            "evil.example.com": "127.0.0.1",
+            "lan.example.com": "192.168.1.20",
+            "meta.example.com": "169.254.169.254",
+        }
+        ip = mapping.get(host, "93.184.216.34")
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, int(port or 443)))]
+
+    monkeypatch.setattr(wf.socket, "getaddrinfo", _fake_getaddrinfo)
+    monkeypatch.setattr(sproxy.socket, "getaddrinfo", _fake_getaddrinfo)
+
+    # Public FQDN resolving to Clash TUN fake-ip (198.18.0.0/15) is allowed
+    assert wf.check_ssrf_url("https://docs.moomoo.com/en") is None
+    ip, err = sproxy._resolve_public_target("docs.moomoo.com", 443)
+    assert err is None and ip == "198.18.0.101"
+
+    # Single-label host or raw 198.18.x.x literal or real private/loopback/metadata stay blocked
+    assert wf.check_ssrf_url("http://198.18.0.101/") is not None
+    assert wf.check_ssrf_url("http://intranet/") is not None
+    assert wf.check_ssrf_url("https://evil.example.com/") is not None
+    assert wf.check_ssrf_url("https://lan.example.com/") is not None
+    assert wf.check_ssrf_url("https://meta.example.com/") is not None
+
+    assert sproxy._resolve_public_target("198.18.0.101", 443)[1] is not None
+    assert sproxy._resolve_public_target("intranet", 80)[1] is not None
+    assert sproxy._resolve_public_target("evil.example.com", 443)[1] is not None
+
+    # When an upstream HTTP proxy is configured, public FQDNs skip local DNS check,
+    # while explicit private IP literals and local/internal hosts remain blocked.
+    monkeypatch.setattr(wf, "_has_http_proxy_for", lambda scheme, host: True)
+    assert wf.check_ssrf_url("https://evil.example.com/") is None
+    assert wf.check_ssrf_url("http://127.0.0.1/") is not None
+    assert wf.check_ssrf_url("http://198.18.0.98/") is not None
+    assert wf.check_ssrf_url("http://localhost:8080/") is not None
+    assert wf.check_ssrf_url("http://service.internal/") is not None

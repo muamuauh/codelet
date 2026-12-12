@@ -73,11 +73,33 @@ def detect_upstream_proxy(exclude_port: int = 0) -> tuple[str, int] | None:
     return None
 
 
-def _is_non_public_ip(ip_str: str) -> bool:
+_BLOCKED_HOSTNAMES = frozenset({
+    "localhost", "localhost.localdomain", "metadata", "metadata.google.internal",
+})
+_INTERNAL_SUFFIXES = (".local", ".internal", ".lan", ".home", ".arpa")
+# RFC 2544 benchmark range widely used by Clash / Mihomo / Surge / Sing-box TUN fake-ip DNS.
+_TUN_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _is_public_fqdn(host: str) -> bool:
+    if not host or "." not in host:
+        return False
+    if host in _BLOCKED_HOSTNAMES or any(host.endswith(s) for s in _INTERNAL_SUFFIXES):
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return False
+    except ValueError:
+        return True
+
+
+def _is_non_public_ip(ip_str: str, *, allow_tun_fake_ip: bool = False) -> bool:
     try:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
         return True
+    if allow_tun_fake_ip and isinstance(ip, ipaddress.IPv4Address) and ip in _TUN_FAKE_IP_NET:
+        return False
     return bool(
         ip.is_private
         or ip.is_loopback
@@ -114,18 +136,19 @@ def domain_matches(host: str, patterns: Iterable[str]) -> bool:
 def _resolve_public_target(host: str, port: int) -> tuple[str | None, str | None]:
     """Resolve `host:port` and verify it does not point at a private/loopback IP."""
     h = (host or "").strip().lower().rstrip(".")
-    if not h or h in ("localhost", "localhost.localdomain", "metadata", "metadata.google.internal"):
+    if not h or h in _BLOCKED_HOSTNAMES:
         return None, f"blocked local host '{h}'"
-    if h.endswith(".local") or h.endswith(".internal"):
+    if any(h.endswith(s) for s in _INTERNAL_SUFFIXES):
         return None, f"blocked internal host '{h}'"
-    # Check raw IP literal directly
+    # Check raw IP literal directly (never exempts 198.18.0.0/15 literals)
     try:
         ipaddress.ip_address(h)
-        if _is_non_public_ip(h):
+        if _is_non_public_ip(h, allow_tun_fake_ip=False):
             return None, f"blocked non-public IP '{h}'"
         return h, None
     except ValueError:
         pass
+    is_fqdn = _is_public_fqdn(h)
     try:
         infos = socket.getaddrinfo(h, port, type=socket.SOCK_STREAM)
     except OSError as exc:
@@ -134,7 +157,7 @@ def _resolve_public_target(host: str, port: int) -> tuple[str | None, str | None
         return None, f"no DNS records for '{h}'"
     for info in infos:
         addr = info[4][0]
-        if _is_non_public_ip(addr):
+        if _is_non_public_ip(addr, allow_tun_fake_ip=is_fqdn):
             return None, f"blocked non-public IP '{addr}' for '{h}'"
     return infos[0][4][0], None
 
@@ -189,24 +212,25 @@ class _ProxyHandler(http.server.BaseHTTPRequestHandler):
             return None, f"Sandbox blocked outbound network to '{host}' (not in allowed_domains)"
         # Always enforce local/private/metadata SSRF blocklist.
         h = (host or "").strip().lower().rstrip(".")
-        if not h or h in ("localhost", "localhost.localdomain", "metadata", "metadata.google.internal") or h.endswith(".local") or h.endswith(".internal"):
+        if not h or h in _BLOCKED_HOSTNAMES or any(h.endswith(s) for s in _INTERNAL_SUFFIXES):
             srv.record_blocked(host)
             return None, f"Sandbox blocked outbound network: blocked internal host '{h}'"
         try:
             ipaddress.ip_address(h)
-            if _is_non_public_ip(h):
+            if _is_non_public_ip(h, allow_tun_fake_ip=False):
                 srv.record_blocked(host)
                 return None, f"Sandbox blocked outbound network: blocked non-public IP '{h}'"
             return h, None
         except ValueError:
             pass
-        # When chaining to an upstream proxy, local DNS may be unavailable or polluted for
-        # allowlisted external domains; still block private IP literals above, and only skip
-        # strict local DNS failure when upstream_proxy is configured.
+        # When chaining to an upstream proxy for an external FQDN, the upstream proxy
+        # performs DNS resolution itself (local DNS may be unavailable, polluted, or
+        # returning TUN fake-ips). Local/internal hosts and private IP literals are
+        # already blocked above.
+        if srv.upstream_proxy is not None and _is_public_fqdn(h):
+            return h, None
         ip, err = _resolve_public_target(host, port)
         if err is not None:
-            if srv.upstream_proxy is not None and err.startswith("DNS resolution failed"):
-                return host, None
             srv.record_blocked(host)
             return None, f"Sandbox blocked outbound network: {err}"
         return ip, None
