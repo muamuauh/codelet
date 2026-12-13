@@ -199,3 +199,52 @@ def test_missing_usage_journal_preserves_committed_totals(tmp_path):
     restore_into(a, snap)
     assert a.telemetry.cumulative.input_tokens == 3500
     assert a.telemetry.cumulative.cost_usd == 35
+
+
+def test_bucket_preview_strips_markdown_and_internal_prefixes():
+    from codelet.web.history import _bucket_preview
+
+    assert _bucket_preview("截至 **22:33:50**，今晚仍在 `execute`，**复核中**") == "截至 22:33:50，今晚仍在 execute，复核中"
+    assert _bucket_preview("[auto · plugin quant-ops] [quant-ops:read-only-triage] 检查失败原因") == "检查失败原因"
+    assert _bucket_preview("## [详情](https://example.com) 摘要") == "详情 摘要"
+
+
+def test_history_view_archive_before_late_compaction_and_notes_order(tmp_path):
+    from datetime import datetime
+    from codelet.web.history import _group_transcript_buckets
+
+    def _ts(day: int, hour: int = 12) -> float:
+        return datetime(2026, 12, day, hour, 0, 0).timestamp()
+
+    a = agent(tmp_path)
+    ctx = a.context
+    # Simulate a session where live[0] is a later compaction summary (Dec 08) while
+    # archived messages belong to earlier days (Dec 03..05), interleaved with Dec 06/08 notes.
+    ctx.archived_messages = [
+        {"role": "user", "content": "dec 03 question"},
+        {"role": "assistant", "content": "dec 03 answer"},
+        {"role": "user", "content": "dec 05 question"},
+    ]
+    ctx.archived_timestamps = [_ts(3, 10), _ts(3, 10), _ts(5, 11)]
+    ctx.archived_costs = [0.0, 0.1, 0.0]
+    ctx.messages = [
+        {"role": "user", "content": "<conversation_summary>summary made on dec 08</conversation_summary>"},
+        {"role": "user", "content": "dec 09 question"},
+    ]
+    ctx.message_timestamps = [_ts(8, 22), _ts(9, 10)]
+    ctx.message_costs = [0.0, 0.0]
+    notes = [
+        {"ts": _ts(6, 22), "text": "dec 06 preflight"},
+        {"ts": _ts(8, 21), "text": "dec 08 preflight"},
+        {"ts": _ts(9, 22), "text": "dec 09 preflight"},
+    ]
+    view = HistoryView(ctx, _transcript, _merge_notes, notes)
+    buckets = _group_transcript_buckets(view.headers, "day")
+    keys = [b["key"] for b in buckets]
+    assert keys == ["2026-12-03", "2026-12-05", "2026-12-06", "2026-12-08", "2026-12-09"]
+    # Slicing still renders archived and live turns accurately.
+    rendered = view[0:len(view)]
+    texts = [m["text"] for m in rendered]
+    assert "dec 03 question" in texts
+    assert "dec 09 question" in texts
+    assert texts.index("dec 03 question") < texts.index("dec 06 preflight") < texts.index("dec 09 question")

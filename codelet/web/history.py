@@ -29,6 +29,10 @@ def _stringify_tool_result_content(content: Any) -> str:
 
 _TURN_NOTE_RE = re.compile(r"\s*<turn_note>.*?</turn_note>\s*", re.S)
 _SUMMARY_TAG_RE = re.compile(r"</?conversation_summary>")
+_PREVIEW_PREFIX_TAG_RE = re.compile(r"^(?:\[[^\]\n]{1,64}\](?!\()\s*)+")
+_PREVIEW_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_PREVIEW_MD_WRAP_RE = re.compile(r"(\*\*|__|~~|`+)")
+_PREVIEW_HEADING_RE = re.compile(r"^\s{0,3}(?:#{1,6}|>+)\s*")
 
 
 def _merge_notes(entries: list[dict[str, Any]], notes: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
@@ -53,12 +57,25 @@ def _merge_notes(entries: list[dict[str, Any]], notes: list[dict[str, Any]] | No
     rows.sort(key=lambda r: r["ts"])
     if not entries:
         return rows
+    # Precompute a non-decreasing suffix-min merge key so a single out-of-order
+    # entry (e.g. a later compaction timestamp sitting before older archived
+    # turns) can never trap earlier plugin notes ahead of the entire transcript.
+    n_entries = len(entries)
+    eff_ts = [0.0] * n_entries
+    running_min = float("inf")
+    for idx in range(n_entries - 1, -1, -1):
+        ts = float(entries[idx].get("ts") or 0)
+        if ts > 0:
+            if ts < running_min:
+                running_min = ts
+            eff_ts[idx] = running_min
+        else:
+            eff_ts[idx] = 0.0
     merged: list[dict[str, Any]] = []
     i = 0
-    n_entries = len(entries)
     for row in rows:
         rts = row["ts"]
-        while i < n_entries and float(entries[i].get("ts") or 0) <= rts:
+        while i < n_entries and eff_ts[i] <= rts:
             merged.append(entries[i])
             i += 1
         merged.append(row)
@@ -101,7 +118,19 @@ def _transcript_has_past_day(
 
 
 def _bucket_preview(text: str, limit: int = 72) -> str:
-    line = " ".join(str(text or "").strip().split())
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    # Clean each line's leading heading/quote markers, collapse whitespace, then
+    # strip internal bracketed trigger prefixes (e.g. `[auto · plugin ...]`) and
+    # raw Markdown emphasis/code punctuation so folded day rows read cleanly.
+    line = " ".join(_PREVIEW_HEADING_RE.sub("", ln).strip() for ln in raw.splitlines() if ln.strip())
+    line = _PREVIEW_MD_LINK_RE.sub(r"\1", line)
+    stripped = _PREVIEW_PREFIX_TAG_RE.sub("", line).strip()
+    if stripped:
+        line = stripped
+    line = _PREVIEW_MD_WRAP_RE.sub("", line)
+    line = " ".join(line.split())
     if not line:
         return ""
     return line if len(line) <= limit else line[: limit - 1] + "…"
@@ -391,7 +420,6 @@ class HistoryView:
         self.disk = getattr(ctx, "_disk_archive", None) if live else None
         self.count = len(self.disk.entries) if self.disk else 0
         pending = getattr(ctx, "archived_messages", []) if live else []
-        self.messages = live[:1] + pending + live[1:]
         self.render = render
         self.tools = getattr(ctx, "tool_timestamps", {})
 
@@ -399,21 +427,52 @@ class HistoryView:
             v = getattr(ctx, name, []) or []
             return v[:count] + [0.0] * max(0, count - len(v))
 
-        def combine(tail: str) -> list:
-            data = aligned("message_" + tail, len(live))
-            return data[:1] + aligned("archived_" + tail, len(pending)) + data[1:]
+        live_times = aligned("message_timestamps", len(live))
+        pending_times = aligned("archived_timestamps", len(pending))
+        first_arch_ts = 0.0
+        if self.count > 0:
+            first_arch_ts = float(self.disk.entries[0][1] or 0.0)
+        elif pending_times:
+            first_arch_ts = float(pending_times[0] or 0.0)
+        # Normal sessions keep the original prompt at live[0] before archived
+        # turns; if compaction replaced live[0] with a later summary/anchor,
+        # place archived turns before live[0] so history stays chronological.
+        self._archive_first = bool(
+            live
+            and (self.count > 0 or pending)
+            and (
+                describe(live[0])[0] == "compaction"
+                or (first_arch_ts > 0 and float(live_times[0] or 0.0) > first_arch_ts)
+            )
+        )
 
-        self.times = combine("timestamps")
-        self.costs = combine("costs")
+        if self._archive_first:
+            self.messages = list(pending) + list(live)
+            self.times = pending_times + live_times
+            self.costs = aligned("archived_costs", len(pending)) + aligned("message_costs", len(live))
+        else:
+            self.messages = live[:1] + list(pending) + live[1:]
+            self.times = live_times[:1] + pending_times + live_times[1:]
+            live_costs = aligned("message_costs", len(live))
+            self.costs = live_costs[:1] + aligned("archived_costs", len(pending)) + live_costs[1:]
+
         rows: list[dict] = []
         assistant = False
         for i in range(len(self.messages) + self.count):
-            if 1 <= i <= self.count:
-                _, ts, role, preview = self.disk.entries[i - 1]
+            if self._archive_first:
+                if i < self.count:
+                    _, ts, role, preview = self.disk.entries[i]
+                else:
+                    j = i - self.count
+                    ts = self.times[j]
+                    role, preview = describe(self.messages[j])
             else:
-                j = i - self.count if i else 0
-                ts = self.times[j]
-                role, preview = describe(self.messages[j])
+                if 1 <= i <= self.count:
+                    _, ts, role, preview = self.disk.entries[i - 1]
+                else:
+                    j = i - self.count if i else 0
+                    ts = self.times[j]
+                    role, preview = describe(self.messages[j])
             if role == "skip":
                 continue
             if role == "reset":
@@ -448,12 +507,20 @@ class HistoryView:
         if not turns:
             return selected
         lo, hi = turns[0]["start"], turns[-1]["end"]
-        disk = self.disk.read(max(0, lo - 1), min(hi - 1, self.count)) if self.disk else ([], [], [])
+        if self._archive_first:
+            disk = self.disk.read(max(0, lo), min(hi, self.count)) if self.disk else ([], [], [])
 
-        def take(values: list, middle: list) -> list:
-            if not self.disk:
-                return values[lo:hi]
-            return values[lo:1] + middle + values[max(1, lo - self.count):max(1, hi - self.count)]
+            def take(values: list, middle: list) -> list:
+                if not self.disk:
+                    return values[lo:hi]
+                return middle + values[max(0, lo - self.count):max(0, hi - self.count)]
+        else:
+            disk = self.disk.read(max(0, lo - 1), min(hi - 1, self.count)) if self.disk else ([], [], [])
+
+            def take(values: list, middle: list) -> list:
+                if not self.disk:
+                    return values[lo:hi]
+                return values[lo:1] + middle + values[max(1, lo - self.count):max(1, hi - self.count)]
 
         rendered = iter(self.render(take(self.messages, disk[0]),
                                     message_timestamps=take(self.times, disk[1]),
