@@ -303,7 +303,8 @@ class UserScheduler:
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
                     json.dump(payload, fh, ensure_ascii=False, indent=2)
-                os.replace(tmp, self.path)
+                from .persistence.session import replace_with_retry
+                replace_with_retry(tmp, self.path)
             except Exception:
                 try:
                     os.unlink(tmp)

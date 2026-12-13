@@ -261,7 +261,7 @@ class Telemetry:
             cost_usd=cost,
             model=model,
             cache_read_tokens=cache_read,
-            cache_reported=usage.get("cache_read_tokens") is not None,
+            cache_reported=(usage.get("cache_read_tokens") is not None) or (cache_write > 0),
             cache_write_tokens=cache_write,
             uncached_input_tokens=uncached_in,
             latency_ms=latency_ms,

@@ -109,6 +109,9 @@ class ManagedSession:
         self._status: RunStatus | None = None
         self._runner: asyncio.Task[Any] | None = None
         self._current: asyncio.Task[Any] | None = None
+        self._turn_lock = asyncio.Lock()
+        self._turn_base_msg_count: int | None = None
+        self._turn_user_text: str = ""
         self.pending: dict[str, tuple[asyncio.Future[Any], dict[str, Any]]] = {}
 
     @property
@@ -223,71 +226,81 @@ class ManagedSession:
                 break
 
     async def _run_turn(self, text: str, source: str, attachments: list[dict[str, Any]]) -> tuple[str, str]:
-        interactive = source in ("user", "continue_text")
-        prompt = text if interactive else f"[auto · plugin {source}]\n{text}"
-        self.busy = True
-        self.cancelled_last_turn = False
-        self.manager.changed()
-        if not interactive:
-            self.sink.emit({"type": "external_prompt", "text": prompt, "source": source, "ts": time.time()}, record=False)
-        self.sink.start_turn()
-        error = None
-        cancelled = False
-        plan_updated = False
-        try:
-            images = self.manager.images_for(attachments)
-            final_text = await self.agent.run_async(prompt, images=images or None, turn_source=source)
-            is_plan_turn = (
-                self.agent.config.permission_mode == PermissionMode.PLAN
-                or getattr(getattr(self.agent, "_turn", None), "label", "") == "plan"
-            )
-            if is_plan_turn and isinstance(final_text, str) and final_text.strip():
-                with contextlib.suppress(Exception):
-                    self.agent.plan_state = update_plan_state(
-                        getattr(self.agent, "plan_state", None),
-                        session_id=self.id,
-                        content=final_text,
-                        status="draft",
-                    )
-                    plan_updated = True
-        except asyncio.CancelledError:
-            cancelled = True
-            self.cancelled_last_turn = True
-        except Exception as exc:                                    # never kill the runner
-            failure = error_frame(exc)
-            error = failure["message"]
-        finally:
-            self.sink.end_turn()
-            # Save BEFORE flipping busy: anyone who sees "not busy" (sidebar, API,
-            # another tab) must find the finished turn on disk.
-            just_completed_todos = self.agent.todo_store.archive_completed()
-            await asyncio.to_thread(self._persist)
-            self.busy = False
-            if plan_updated:
-                self.sink.emit({"type": "plan", "plan": self.agent.plan_state}, record=False)
-            if just_completed_todos > 0:
-                self.sink.emit({
-                    "type": "todos",
-                    "todos": self.agent.todos_state(),
-                    "completed_todos": self.agent.completed_todos_state(),
-                    "just_completed": just_completed_todos,
-                }, record=False)
-            if cancelled:
-                self.sink.emit({"type": "turn_cancelled"}, record=False)
-            elif error:
-                self.sink.emit(failure, record=False)
-            self.sink.emit({"type": "telemetry", **self.agent.telemetry.snapshot()}, record=False)
-            self.sink.emit(turn_done(self.agent, cancelled=cancelled, failed=bool(error)), record=False)
-            if not self.sink.subscribers:
-                self.unread = True
+        async with self._turn_lock:
+            interactive = source in ("user", "continue_text")
+            prompt = text if interactive else f"[auto · plugin {source}]\n{text}"
+            self.busy = True
+            self.cancelled_last_turn = False
+            self._turn_base_msg_count = len(self.agent.context.messages)
+            self._turn_user_text = prompt
             self.manager.changed()
+            if not interactive:
+                self.sink.emit({"type": "external_prompt", "text": prompt, "source": source, "ts": time.time()}, record=False)
+            self.sink.start_turn()
+            error = None
+            failure: dict[str, Any] | None = None
+            cancelled = False
+            plan_updated = False
+            try:
+                images = self.manager.images_for(attachments)
+                final_text = await self.agent.run_async(prompt, images=images or None, turn_source=source)
+                is_plan_turn = (
+                    self.agent.config.permission_mode == PermissionMode.PLAN
+                    or getattr(getattr(self.agent, "_turn", None), "label", "") == "plan"
+                )
+                if is_plan_turn and isinstance(final_text, str) and final_text.strip():
+                    with contextlib.suppress(Exception):
+                        self.agent.plan_state = update_plan_state(
+                            getattr(self.agent, "plan_state", None),
+                            session_id=self.id,
+                            content=final_text,
+                            status="draft",
+                        )
+                        plan_updated = True
+            except asyncio.CancelledError:
+                cancelled = True
+                self.cancelled_last_turn = True
+            except Exception as exc:                                    # never kill the runner
+                failure = error_frame(exc)
+                error = failure["message"]
+            finally:
+                # Clear `_current` before awaiting persistence so a second cancel click
+                # cannot abort persistence and skip terminal `turn_done` broadcast.
+                self._current = None
+                self.sink.end_turn()
+                just_completed_todos = self.agent.todo_store.archive_completed()
+                try:
+                    await asyncio.shield(asyncio.to_thread(self._persist))
+                except (asyncio.CancelledError, Exception):
+                    pass
+                self._turn_base_msg_count = None
+                self._turn_user_text = ""
+                self.busy = False
+                if plan_updated:
+                    self.sink.emit({"type": "plan", "plan": self.agent.plan_state}, record=False)
+                if just_completed_todos > 0:
+                    self.sink.emit({
+                        "type": "todos",
+                        "todos": self.agent.todos_state(),
+                        "completed_todos": self.agent.completed_todos_state(),
+                        "just_completed": just_completed_todos,
+                    }, record=False)
+                if cancelled:
+                    self.sink.emit({"type": "turn_cancelled"}, record=False)
+                elif error and failure is not None:
+                    self.sink.emit(failure, record=False)
+                self.sink.emit({"type": "telemetry", **self.agent.telemetry.snapshot()}, record=False)
+                self.sink.emit(turn_done(self.agent, cancelled=cancelled, failed=bool(error)), record=False)
+                if not self.sink.subscribers:
+                    self.unread = True
+                self.manager.changed()
 
-        if cancelled:
-            return "cancelled", ""
-        reason = getattr(self.agent, "last_stop_reason", "done")
-        if error or reason in ("cost_limit", "max_turns", "verify_failed"):
-            return "error", error or reason
-        return "ok", ""
+            if cancelled:
+                return "cancelled", ""
+            reason = getattr(self.agent, "last_stop_reason", "done")
+            if error or reason in ("cost_limit", "max_turns", "verify_failed"):
+                return "error", error or reason
+            return "ok", ""
 
     # ---- approvals / questions (agent callbacks) ---------------------------------
     async def confirm(self, tool_name: str, diff: str) -> Any:

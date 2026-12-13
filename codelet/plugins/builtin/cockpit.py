@@ -104,7 +104,8 @@ class CockpitStore:
                             out.write(json.dumps(row, ensure_ascii=False) + "\n")
                     except (TypeError, ValueError):
                         continue
-            _os.replace(tmp_name, self.path)
+            from ...persistence.session import replace_with_retry
+            replace_with_retry(tmp_name, self.path)
             self._prefix = self._summary_cache = None
         except OSError:
             if tmp_name:
@@ -201,7 +202,7 @@ class CockpitStore:
             if (cache_key[:3] == self._append_target and old[0] == cache_key[0]
                     and old[3] == today_str and old[2] < cache_key[2]):
                 offset = old[2]
-                daily_map, today_bucket, week_bucket, all_bucket, by_model = state
+                daily_map, today_bucket, week_bucket, all_bucket, by_model = copy.deepcopy(state)
 
         for row in self._summary_rows(offset):
             if row.get("kind") == "model_error":
@@ -551,8 +552,9 @@ class CockpitPlugin:
         ctx.provide("cockpit", runtime)
 
         def _on_record(row: Any) -> None:
+            ws = getattr(ctx.host, "workspace", None) or _ws.current()
             store.record({
-                "project": _ws.current().name or str(_ws.current()),
+                "project": getattr(ws, "name", "") or str(ws),
                 "model": row.model or ctx.host.config.model,
                 "input_tokens": row.input_tokens,          # total prompt: uncached + cache read + cache write
                 "cache_read_tokens": row.cache_read_tokens,

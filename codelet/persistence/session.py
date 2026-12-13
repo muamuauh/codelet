@@ -74,14 +74,37 @@ def _lru_set(cache: OrderedDict, key: str, value: Any, max_size: int) -> None:
         cache.popitem(last=False)
 
 
+def _validate_session_id(session_id: str, base_dir: Path | None = None) -> str:
+    """Reject empty or path-traversing session IDs before touching disk."""
+    sid = str(session_id or "")
+    if (
+        not sid
+        or sid in (".", "..")
+        or ".." in sid
+        or "/" in sid
+        or "\\" in sid
+        or "\x00" in sid
+        or any(ord(ch) < 32 for ch in sid)
+        or Path(sid).name != sid
+    ):
+        raise ValueError(f"invalid session id: {session_id!r}")
+    root = (base_dir or SESSION_DIR).resolve()
+    candidate = (root / f"{sid}.json").resolve()
+    if candidate.parent != root:
+        raise ValueError(f"invalid session id: {session_id!r}")
+    return sid
+
+
 def archive_path(session_id: str, base_dir: Path | None = None) -> Path:
     """Append-only JSONL sidecar storing compacted-away display history."""
-    return (base_dir or SESSION_DIR) / f"{session_id}.archive.jsonl"
+    sid = _validate_session_id(session_id, base_dir)
+    return (base_dir or SESSION_DIR) / f"{sid}.archive.jsonl"
 
 
 def notes_path(session_id: str, base_dir: Path | None = None) -> Path:
     """Append-only JSONL sidecar storing unlimited display-only plugin notes."""
-    return (base_dir or SESSION_DIR) / f"{session_id}.notes.jsonl"
+    sid = _validate_session_id(session_id, base_dir)
+    return (base_dir or SESSION_DIR) / f"{sid}.notes.jsonl"
 
 
 def append_note(session_id: str, entry: dict[str, Any], base_dir: Path | None = None) -> Path:
@@ -369,6 +392,7 @@ def load_session(session_id: str, base_dir: Path | None = None, *, lazy_archive:
     `{id}.archive.jsonl` and plugin notes from `{id}.notes.jsonl` when present
     (falling back to legacy inline arrays)."""
     base_dir = base_dir or SESSION_DIR
+    session_id = _validate_session_id(session_id, base_dir)
     path = base_dir / f"{session_id}.json"
     data = json.loads(path.read_text(encoding="utf-8"))
     if include_usage and isinstance(data.get("telemetry"), dict):
@@ -530,6 +554,7 @@ def rename_session(session_id: str, title: str, *, base_dir: Path | None = None,
                    project_dir: Path | None = None) -> None:
     """Retitle a session: update the snapshot's summary + the project registry."""
     base_dir = base_dir or SESSION_DIR
+    session_id = _validate_session_id(session_id, base_dir)
     path = base_dir / f"{session_id}.json"
     snap_ws: str | None = None
     if path.exists():
@@ -551,6 +576,7 @@ def delete_session(session_id: str, *, base_dir: Path | None = None,
                    project_dir: Path | None = None) -> None:
     """Remove a session snapshot and its project-registry entry."""
     base_dir = base_dir or SESSION_DIR
+    session_id = _validate_session_id(session_id, base_dir)
     path = base_dir / f"{session_id}.json"
     snap_ws: str | None = None
     if path.exists():
@@ -993,6 +1019,9 @@ def _replace_with_retry(src: str, dst: Path, *, attempts: int = 60, delay: float
             if i == attempts - 1:
                 raise
             time.sleep(delay)
+
+
+replace_with_retry = _replace_with_retry
 
 
 def _write_atomic(path: Path, data: dict[str, Any]) -> Path:

@@ -470,6 +470,7 @@ class Connection:
         self.sink = WebSocketSink(self.outbound)
         self.busy = False
         self._active_turn_task: asyncio.Task[Any] | None = None
+        self._pending_turn_tasks: set[asyncio.Task[Any]] = set()
         # Share background running sessions across reconnects when bg_registry is supplied.
         self._bg_sessions: dict[str, _BgSession] = bg_registry if bg_registry is not None else {}
         self._turn_base_msg_count: int = 0
@@ -915,6 +916,18 @@ class Connection:
             elif message_id and key in self.receipts:
                 self.send({"type": "message_ack", "id": message_id, "session_id": sid, "duplicate": True})
                 return
+            elif kind == "slash":
+                line = str(frame.get("line") or "").strip()
+                cmd = line.split(None, 1)[0].lower() if line else ""
+                # Only `/btw` (side panel) and pure read-only info commands may run while busy;
+                # slash commands that launch a prompt turn must reject with `busy` instead of
+                # acking and dropping silently.
+                if (
+                    self.busy
+                    and not self.managed
+                    and cmd not in ("/btw", "/help", "/status", "/cost", "/usage", "/context", "/model", "/mode", "/effort")
+                ):
+                    rejection = "busy"
             elif kind == "prompt":
                 if self.busy and not self.managed:
                     rejection = "busy"
@@ -946,7 +959,17 @@ class Connection:
                 self.send({"type": "message_ack", "id": message_id, "session_id": sid})
 
         elif kind in ("prompt", "btw_ask") and frame.get("attachments"):
-            if not storage.claim(Path(self.workspace), frame["attachments"]):
+            atts = frame.get("attachments")
+            if not isinstance(atts, list) or not all(
+                isinstance(a, dict) and isinstance(a.get("path"), str) for a in atts
+            ):
+                self.send({"type": "error", "message": "Invalid attachments"})
+                return
+            try:
+                ok = storage.claim(Path(self.workspace), atts)
+            except (OSError, ValueError):
+                ok = False
+            if not ok:
                 self.send({"type": "error", "message": "Attachment unavailable"})
                 return
         if kind == "prompt":
@@ -1571,16 +1594,18 @@ class Connection:
             else:
                 with contextlib.suppress(Exception):
                     run_agent._applied_plugins.dispose_all(run_agent.registry)
-                self.send({
-                    "type": "sessions_changed",
-                    "active_session_id": self.store.id if self.store is not None else None,
-                    "running_sessions": self._running_session_ids(),
-                })
+                targets = list(self._all_connections) if self._all_connections else [self]
                 label = (run_store.title if run_store and run_store.title else run_sid) or "background"
-                if bg_error:
-                    self.send({"type": "notice", "message": f"后台对话「{label}」出错: {bg_error}", "level": "warn"})
-                elif not bg_cancelled:
-                    self.send({"type": "notice", "message": f"后台对话「{label}」已完成", "level": "info"})
+                for c in targets:
+                    c.send({
+                        "type": "sessions_changed",
+                        "active_session_id": c.store.id if c.store is not None else None,
+                        "running_sessions": c._running_session_ids(),
+                    })
+                    if bg_error:
+                        c.send({"type": "notice", "message": f"后台对话「{label}」出错: {bg_error}", "level": "warn"})
+                    elif not bg_cancelled:
+                        c.send({"type": "notice", "message": f"后台对话「{label}」已完成", "level": "info"})
 
     def _recent_compaction_banner(self) -> dict[str, Any] | None:
         """Return latest compaction summary metadata if a compaction occurred AFTER
@@ -1643,7 +1668,17 @@ class Connection:
         self._title_finalized = True
         self._sync_plugins_setting_for_workspace()
         _save_last_session_id(ms.id)
-        all_ui = self._history_transcript(notes=ms.notes)
+        from ..persistence.session import load_notes as _load_session_notes
+        all_notes = _load_session_notes(ms.id, ms.store.base_dir, legacy_inline=ms.notes)
+        if ms.busy and ms._turn_base_msg_count is not None:
+            limit_idx = self._effective_turn_limit(ms.agent.context, ms._turn_base_msg_count, ms._turn_user_text)
+            all_ui = HistoryView(ms.agent.context, limit=limit_idx, notes=all_notes)
+            if ms._turn_user_text:
+                ts_list = getattr(ms.agent.context, "message_timestamps", []) or []
+                u_ts = ts_list[limit_idx] if limit_idx < len(ts_list) else 0.0
+                all_ui.headers.append({"role": "user", "text": ms._turn_user_text, "tools": [], "steps": [], "ts": u_ts})
+        else:
+            all_ui = self._history_transcript(notes=all_notes)
         page = _paginate_messages(all_ui)
         self.send({
             "type": "resumed",
@@ -1672,6 +1707,30 @@ class Connection:
         self.send({"type": "cockpit", **self._cockpit_snapshot()})
         self._send_panels()
 
+    @staticmethod
+    def _effective_turn_limit(ctx: Any, base_msg_count: int, pending_user_text: str) -> int:
+        """Compute a safe HistoryView `limit` even if mid-turn L2 compaction shrank `ctx.messages`."""
+        msgs = getattr(ctx, "messages", None) or []
+        n = len(msgs)
+        if base_msg_count < n:
+            return base_msg_count
+        # Compaction shrank `ctx.messages` so `base_msg_count >= n`: locate the
+        # in-flight turn's trailing user prompt so it is not rendered twice.
+        if pending_user_text:
+            for idx in range(n - 1, -1, -1):
+                m = msgs[idx]
+                if not isinstance(m, dict) or m.get("role") != "user":
+                    continue
+                c = m.get("content")
+                if isinstance(c, str) and c == pending_user_text:
+                    return idx
+                if isinstance(c, list) and any(
+                    isinstance(b, dict) and b.get("type") == "text" and b.get("text") == pending_user_text
+                    for b in c
+                ):
+                    return idx
+        return n
+
     def _cancel_turn(self) -> None:
         """Stop an in-flight main turn and reject any pending approval/question prompt."""
         if self.managed is not None:
@@ -1685,6 +1744,9 @@ class Connection:
                 fut.set_result({"skipped": True, "answers": {}})
         if self._active_turn_task is not None and not self._active_turn_task.done():
             self._active_turn_task.cancel()
+        for t in list(self._pending_turn_tasks):
+            if not t.done():
+                t.cancel()
 
     def _cockpit_snapshot(self, balance_view: dict[str, Any] | None = None) -> dict[str, Any]:
         rt = getattr(self.agent, "_cockpit", None)
@@ -1771,138 +1833,161 @@ class Connection:
             return
         run_agent = self.agent
         run_store = self.store
+        run_sink = self.sink
         run_managed = self.managed
         run_sid = run_store.id if run_store is not None else None
-        before_tokens = run_agent.context.estimate_tokens()
-        before_messages = len(run_agent.context.messages)
         task = asyncio.current_task()
 
-        self.busy = True
-        self._active_turn_task = task
-        if run_managed is not None:
-            run_managed.busy = True
-            run_managed._current = task
-            run_managed.manager.changed()
+        async def _execute_compact() -> None:
+            before_tokens = run_agent.context.estimate_tokens()
+            before_messages = len(run_agent.context.messages)
+            self.busy = True
+            self._active_turn_task = task
+            if run_managed is not None:
+                run_managed.busy = True
+                run_managed._current = task
+                run_managed.manager.changed()
 
-        start_frame = {
-            "type": "compact_start",
-            "session_id": run_sid,
-            "focus": focus,
-            "before_tokens": before_tokens,
-            "before_messages": before_messages,
-        }
-        if run_managed is not None:
-            run_managed.sink.emit(start_frame, record=False)
-        else:
-            self.send(start_frame)
-
-        cancelled = False
-        try:
-            res = await run_agent.compact_now(focus=focus)
-            if res["compacted"]:
-                if run_managed is not None:
-                    await asyncio.to_thread(run_managed._persist)
-                elif run_store is not None and run_agent.context.messages:
-                    await asyncio.to_thread(run_store.record, run_agent)
-
-            still_fg = self.agent is run_agent
-            if not still_fg and run_sid:
-                self._bg_sessions.pop(run_sid, None)
-
-            if res["compacted"]:
-                msg = (
-                    f"Compacted context: {res['before_tokens']:,} → {res['after_tokens']:,} tok "
-                    f"({res['before_messages']} → {res['after_messages']} msgs)"
-                )
-            else:
-                msg = "Nothing to compact yet (conversation is short)."
-
-            done_frame = {
-                "type": "compact_done",
+            start_frame = {
+                "type": "compact_start",
                 "session_id": run_sid,
-                "compacted": bool(res["compacted"]),
-                "summarized": bool(res.get("summarized")),
-                "cleared": int(res.get("cleared") or 0),
-                "before_tokens": int(res["before_tokens"]),
-                "after_tokens": int(res["after_tokens"]),
-                "before_messages": int(res["before_messages"]),
-                "after_messages": int(res["after_messages"]),
-                "summary": str(res.get("summary") or ""),
-                "ts": float(res.get("ts") or time.time()),
-                "message": msg,
-                "level": "info" if res["compacted"] else "dim",
+                "focus": focus,
+                "before_tokens": before_tokens,
+                "before_messages": before_messages,
             }
             if run_managed is not None:
-                run_managed.sink.emit(done_frame, record=False)
-                run_managed.sink.emit({"type": "telemetry", **run_agent.telemetry.snapshot()}, record=False)
-                if still_fg:
-                    self.send({"type": "cockpit", **self._cockpit_snapshot()})
-                if res["compacted"]:
-                    self.send({
-                        "type": "sessions_changed",
-                        "active_session_id": self.store.id if self.store is not None else None,
-                        "running_sessions": self._running_session_ids(),
-                    })
-                    run_managed.manager.changed()
-            elif still_fg:
-                self.send(done_frame)
-                self.send({"type": "telemetry", **run_agent.telemetry.snapshot()})
-                self.send({"type": "cockpit", **self._cockpit_snapshot()})
-                if res["compacted"]:
-                    self.send({
-                        "type": "sessions_changed",
-                        "active_session_id": self.store.id if self.store is not None else None,
-                        "running_sessions": self._running_session_ids(),
-                    })
+                run_managed.sink.emit(start_frame, record=False)
             else:
-                with contextlib.suppress(Exception):
-                    run_agent._applied_plugins.dispose_all(run_agent.registry)
-                self.send({
-                    "type": "sessions_changed",
-                    "active_session_id": self.store.id if self.store is not None else None,
-                    "running_sessions": self._running_session_ids(),
-                })
+                self.send(start_frame)
+
+            cancelled = False
+            try:
+                res = await run_agent.compact_now(focus=focus)
                 if res["compacted"]:
+                    if run_managed is not None:
+                        await asyncio.to_thread(run_managed._persist)
+                    elif run_store is not None and run_agent.context.messages:
+                        await asyncio.to_thread(run_store.record, run_agent)
+
+                viewer = self._viewer(run_sink)
+                if viewer is None and run_sid:
+                    self._bg_sessions.pop(run_sid, None)
+
+                if res["compacted"]:
+                    msg = (
+                        f"Compacted context: {res['before_tokens']:,} → {res['after_tokens']:,} tok "
+                        f"({res['before_messages']} → {res['after_messages']} msgs)"
+                    )
+                else:
+                    msg = "Nothing to compact yet (conversation is short)."
+
+                done_frame = {
+                    "type": "compact_done",
+                    "session_id": run_sid,
+                    "compacted": bool(res["compacted"]),
+                    "summarized": bool(res.get("summarized")),
+                    "cleared": int(res.get("cleared") or 0),
+                    "before_tokens": int(res["before_tokens"]),
+                    "after_tokens": int(res["after_tokens"]),
+                    "before_messages": int(res["before_messages"]),
+                    "after_messages": int(res["after_messages"]),
+                    "summary": str(res.get("summary") or ""),
+                    "ts": float(res.get("ts") or time.time()),
+                    "message": msg,
+                    "level": "info" if res["compacted"] else "dim",
+                }
+                if run_managed is not None:
+                    run_managed.sink.emit(done_frame, record=False)
+                    run_managed.sink.emit({"type": "telemetry", **run_agent.telemetry.snapshot()}, record=False)
+                    if viewer is not None:
+                        viewer.send({"type": "cockpit", **viewer._cockpit_snapshot()})
+                    if res["compacted"]:
+                        targets = list(self._all_connections) if self._all_connections else [self]
+                        for c in targets:
+                            c.send({
+                                "type": "sessions_changed",
+                                "active_session_id": c.store.id if c.store is not None else None,
+                                "running_sessions": c._running_session_ids(),
+                            })
+                        run_managed.manager.changed()
+                elif viewer is not None:
+                    viewer.send(done_frame)
+                    viewer.send({"type": "telemetry", **run_agent.telemetry.snapshot()})
+                    viewer.send({"type": "cockpit", **viewer._cockpit_snapshot()})
+                    if res["compacted"]:
+                        viewer.send({
+                            "type": "sessions_changed",
+                            "active_session_id": viewer.store.id if viewer.store is not None else None,
+                            "running_sessions": viewer._running_session_ids(),
+                        })
+                else:
+                    with contextlib.suppress(Exception):
+                        run_agent._applied_plugins.dispose_all(run_agent.registry)
+                    targets = list(self._all_connections) if self._all_connections else [self]
                     label = (run_store.title if run_store and run_store.title else run_sid) or "background"
-                    self.send({"type": "notice", "message": f"后台压缩「{label}」已完成：{msg}", "level": "info"})
-        except asyncio.CancelledError:
-            cancelled = True
-            still_fg = self.agent is run_agent
-            if not still_fg and run_sid:
-                self._bg_sessions.pop(run_sid, None)
-            cancel_frame = {"type": "compact_done", "session_id": run_sid, "compacted": False, "cancelled": True}
-            if run_managed is not None:
-                run_managed.sink.emit(cancel_frame, record=False)
-            elif still_fg:
-                self.send(cancel_frame)
-            else:
-                with contextlib.suppress(Exception):
-                    run_agent._applied_plugins.dispose_all(run_agent.registry)
-        except Exception as exc:
-            still_fg = self.agent is run_agent
-            if not still_fg and run_sid:
-                self._bg_sessions.pop(run_sid, None)
-            err_frame = {"type": "compact_done", "session_id": run_sid, "compacted": False, "error": f"Compact failed: {exc}"}
-            if run_managed is not None:
-                run_managed.sink.emit(err_frame, record=False)
-            elif still_fg:
-                self.send(err_frame)
-            else:
-                with contextlib.suppress(Exception):
-                    run_agent._applied_plugins.dispose_all(run_agent.registry)
-                label = (run_store.title if run_store and run_store.title else run_sid) or "background"
-                self.send({"type": "notice", "message": f"后台压缩「{label}」出错: {exc}", "level": "warn"})
-        finally:
-            if run_managed is not None:
-                run_managed.busy = False
-                if run_managed._current is task:
-                    run_managed._current = None
-                run_managed.manager.changed()
-            if self.agent is run_agent:
-                self.busy = False
-                if self._active_turn_task is task:
-                    self._active_turn_task = None
-                self.send({"type": "turn_cancelled"} if cancelled else {"type": "turn_done"})
+                    for c in targets:
+                        c.send({
+                            "type": "sessions_changed",
+                            "active_session_id": c.store.id if c.store is not None else None,
+                            "running_sessions": c._running_session_ids(),
+                        })
+                        if res["compacted"]:
+                            c.send({"type": "notice", "message": f"后台压缩「{label}」已完成：{msg}", "level": "info"})
+            except asyncio.CancelledError:
+                cancelled = True
+                viewer = self._viewer(run_sink)
+                if viewer is None and run_sid:
+                    self._bg_sessions.pop(run_sid, None)
+                cancel_frame = {"type": "compact_done", "session_id": run_sid, "compacted": False, "cancelled": True}
+                if run_managed is not None:
+                    run_managed.sink.emit(cancel_frame, record=False)
+                elif viewer is not None:
+                    viewer.send(cancel_frame)
+                else:
+                    with contextlib.suppress(Exception):
+                        run_agent._applied_plugins.dispose_all(run_agent.registry)
+            except Exception as exc:
+                viewer = self._viewer(run_sink)
+                if viewer is None and run_sid:
+                    self._bg_sessions.pop(run_sid, None)
+                err_frame = {"type": "compact_done", "session_id": run_sid, "compacted": False, "error": f"Compact failed: {exc}"}
+                if run_managed is not None:
+                    run_managed.sink.emit(err_frame, record=False)
+                elif viewer is not None:
+                    viewer.send(err_frame)
+                else:
+                    with contextlib.suppress(Exception):
+                        run_agent._applied_plugins.dispose_all(run_agent.registry)
+                    targets = list(self._all_connections) if self._all_connections else [self]
+                    label = (run_store.title if run_store and run_store.title else run_sid) or "background"
+                    for c in targets:
+                        c.send({"type": "notice", "message": f"后台压缩「{label}」出错: {exc}", "level": "warn"})
+            finally:
+                if run_managed is not None:
+                    run_managed.busy = False
+                    if run_managed._current is task:
+                        run_managed._current = None
+                    run_managed.manager.changed()
+                viewer = self._viewer(run_sink)
+                if viewer is not None:
+                    viewer.busy = False
+                    if viewer._active_turn_task is task:
+                        viewer._active_turn_task = None
+                    if cancelled:
+                        viewer.send({"type": "turn_cancelled"})
+                        viewer.send({"type": "turn_done", "cancelled": True})
+                    else:
+                        viewer.send({"type": "turn_done"})
+                elif self.agent is run_agent:
+                    self.busy = False
+                    if self._active_turn_task is task:
+                        self._active_turn_task = None
+
+        if run_managed is not None:
+            async with run_managed._turn_lock:
+                await _execute_compact()
+        else:
+            await _execute_compact()
 
     async def _on_btw(
         self,
@@ -2545,11 +2630,13 @@ class Connection:
                 with contextlib.suppress(Exception):
                     self.agent._applied_plugins.dispose_all(self.agent.registry)
             bg = self._bg_sessions.pop(session_id)
+            ws_changed = False
             if bg.workspace and os.path.normcase(bg.workspace) != os.path.normcase(self.workspace):
                 wp = Path(bg.workspace)
                 if wp.is_dir():
                     with contextlib.suppress(OSError):
                         self.workspace = str(wp.resolve())
+                        ws_changed = True
             self.agent = bg.agent
             self.store = bg.store
             self.sink = bg.sink
@@ -2562,10 +2649,11 @@ class Connection:
             self._turn_base_msg_count = bg.base_msg_count
             self._turn_user_text = bg.pending_user_text
 
-            base_msgs = HistoryView(self.agent.context, limit=bg.base_msg_count)
+            limit_idx = self._effective_turn_limit(self.agent.context, bg.base_msg_count, bg.pending_user_text)
+            base_msgs = HistoryView(self.agent.context, limit=limit_idx)
             if bg.pending_user_text:
                 ts_list = getattr(self.agent.context, "message_timestamps", []) or []
-                u_ts = ts_list[bg.base_msg_count] if bg.base_msg_count < len(ts_list) else 0.0
+                u_ts = ts_list[limit_idx] if limit_idx < len(ts_list) else 0.0
                 base_msgs.headers.append({"role": "user", "text": bg.pending_user_text, "tools": [], "steps": [], "ts": u_ts})
             live_events = bg.sink.turn_events
             self.send({"type": "workspace", **self._workspace_data()})
@@ -2588,6 +2676,18 @@ class Connection:
                 "plan": getattr(self.agent, "plan_state", None),
                 "last_compaction": self._recent_compaction_banner(),
             })
+            if ws_changed:
+                self.send({"type": "profile", **self._profile_data()})
+                self.send({"type": "tools", "tools": self.agent.tools_state()})
+                self.send({"type": "skills", "skills": self.agent.skills_state()})
+                self.send(self._plugins_frame(self.agent))
+                self.send({"type": "commands", "commands": self._commands_data()})
+                self.send(self._panels_frame())
+                self.send({
+                    "type": "sessions_changed",
+                    "active_session_id": session_id,
+                    "running_sessions": self._running_session_ids(),
+                })
             self.send(self._todos_frame())
             self.send({"type": "telemetry", **self.agent.telemetry.snapshot()})
             self.send({"type": "cockpit", **self._cockpit_snapshot()})
@@ -3318,21 +3418,6 @@ def create_app(
     app.state.catalog = model_catalog
     app.state.desktop_token = token
 
-    if token:
-        @app.middleware("http")
-        async def _desktop_auth_middleware(request: Request, call_next: Any) -> Any:
-            path = request.url.path
-            if path in ("/", "/api/health") or path.startswith("/static/"):
-                return await call_next(request)
-            candidate = (
-                request.cookies.get(DESKTOP_COOKIE)
-                or request.headers.get("x-codelet-token")
-                or request.query_params.get("desktop_token")
-            )
-            if not _token_ok(candidate):
-                return JSONResponse({"detail": "desktop token required"}, status_code=403)
-            return await call_next(request)
-
     @app.middleware("http")
     async def _no_cache_ui_assets(request: Request, call_next: Any) -> Any:
         # Localhost serves UI assets in <1ms; disabling HTTP disk caching ensures
@@ -3357,6 +3442,23 @@ def create_app(
         if path == "/" or path.startswith("/static/"):
             resp.headers["Cache-Control"] = "no-store"
         return resp
+
+    # Registered AFTER `_no_cache_ui_assets` because Starlette wraps `@app.middleware`
+    # LIFO — so desktop token authentication runs outermost BEFORE any route/header logic.
+    if token:
+        @app.middleware("http")
+        async def _desktop_auth_middleware(request: Request, call_next: Any) -> Any:
+            path = request.url.path
+            if path in ("/", "/api/health") or path.startswith("/static/"):
+                return await call_next(request)
+            candidate = (
+                request.cookies.get(DESKTOP_COOKIE)
+                or request.headers.get("x-codelet-token")
+                or request.query_params.get("desktop_token")
+            )
+            if not _token_ok(candidate):
+                return JSONResponse({"detail": "desktop token required"}, status_code=403)
+            return await call_next(request)
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -4860,7 +4962,9 @@ def create_app(
             return sessions.resolve(session_id)
         except FileNotFoundError as exc:
             raise HTTPException(404, f"no session: {session_id}") from exc
-        except (OSError, ValueError) as exc:
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except OSError as exc:
             raise HTTPException(500, str(exc)) from exc
 
     @app.get("/api/sessions/{session_id}/messages")
@@ -4928,6 +5032,8 @@ def create_app(
             return await asyncio.to_thread(sessions.fork, session_id, body.get("up_to_message"))
         except FileNotFoundError:
             return JSONResponse({"ok": False, "error": f"no session: {session_id}"}, status_code=404)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
@@ -5173,20 +5279,33 @@ def create_app(
                 tasks.add(t)
                 t.add_done_callback(tasks.discard)
 
+        async def _run_bg_frame(f: dict[str, Any]) -> None:
+            try:
+                await conn.handle(f)
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                print(f"[ws] background handler error for {f.get('type')}: {exc}", file=sys.stderr)
+                conn.send({"type": "error", "message": f"internal error: {exc}"})
+
         try:
             while True:
                 frame = await websocket.receive_json()
                 # Long-running frames run as background tasks so approvals, cancel,
                 # and concurrent `/btw` side questions can flow freely.
-                if frame.get("type") in ("prompt", "slash", "refresh_models", "btw_ask", "compact", "refresh_balance"):
-                    t = asyncio.create_task(conn.handle(frame))
+                ftype = frame.get("type")
+                if ftype in ("prompt", "slash", "refresh_models", "btw_ask", "compact", "refresh_balance"):
+                    t = asyncio.create_task(_run_bg_frame(frame))
                     tasks.add(t)
                     t.add_done_callback(tasks.discard)
+                    if ftype in ("prompt", "slash", "compact"):
+                        conn._pending_turn_tasks.add(t)
+                        t.add_done_callback(conn._pending_turn_tasks.discard)
                 else:
                     try:
                         await conn.handle(frame)
                     except Exception as exc:
-                        print(f"[ws] handler error for {frame.get('type')}: {exc}", file=sys.stderr)
+                        print(f"[ws] handler error for {ftype}: {exc}", file=sys.stderr)
                         conn.send({"type": "error", "message": f"internal error: {exc}"})
         except WebSocketDisconnect:
             pass
