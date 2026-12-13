@@ -1373,9 +1373,12 @@ class Connection:
         return self.sink.pending_questions
 
     def _viewer(self, sink: WebSocketSink) -> Connection | None:
-        if self.sink is sink:
+        if getattr(self, "sink", None) is sink:
             return self
-        return next((peer for peer in self._all_connections or () if peer.sink is sink), None)
+        return next(
+            (peer for peer in (getattr(self, "_all_connections", None) or ()) if getattr(peer, "sink", None) is sink),
+            None,
+        )
 
     async def _on_prompt(self, text: str, attachments: list[dict[str, Any]] | None = None,
                          *, text_only: bool = False) -> None:
@@ -1833,10 +1836,19 @@ class Connection:
             return
         run_agent = self.agent
         run_store = self.store
-        run_sink = self.sink
+        run_sink = getattr(self, "sink", None)
         run_managed = self.managed
         run_sid = run_store.id if run_store is not None else None
         task = asyncio.current_task()
+
+        def _compact_viewer() -> Connection | None:
+            if run_sink is not None:
+                return self._viewer(run_sink)
+            return self if self.agent is run_agent else None
+
+        def _broadcast_targets() -> list[Connection]:
+            conns = getattr(self, "_all_connections", None)
+            return list(conns) if conns else [self]
 
         async def _execute_compact() -> None:
             before_tokens = run_agent.context.estimate_tokens()
@@ -1869,7 +1881,7 @@ class Connection:
                     elif run_store is not None and run_agent.context.messages:
                         await asyncio.to_thread(run_store.record, run_agent)
 
-                viewer = self._viewer(run_sink)
+                viewer = _compact_viewer()
                 if viewer is None and run_sid:
                     self._bg_sessions.pop(run_sid, None)
 
@@ -1902,8 +1914,7 @@ class Connection:
                     if viewer is not None:
                         viewer.send({"type": "cockpit", **viewer._cockpit_snapshot()})
                     if res["compacted"]:
-                        targets = list(self._all_connections) if self._all_connections else [self]
-                        for c in targets:
+                        for c in _broadcast_targets():
                             c.send({
                                 "type": "sessions_changed",
                                 "active_session_id": c.store.id if c.store is not None else None,
@@ -1923,9 +1934,8 @@ class Connection:
                 else:
                     with contextlib.suppress(Exception):
                         run_agent._applied_plugins.dispose_all(run_agent.registry)
-                    targets = list(self._all_connections) if self._all_connections else [self]
                     label = (run_store.title if run_store and run_store.title else run_sid) or "background"
-                    for c in targets:
+                    for c in _broadcast_targets():
                         c.send({
                             "type": "sessions_changed",
                             "active_session_id": c.store.id if c.store is not None else None,
@@ -1935,7 +1945,7 @@ class Connection:
                             c.send({"type": "notice", "message": f"后台压缩「{label}」已完成：{msg}", "level": "info"})
             except asyncio.CancelledError:
                 cancelled = True
-                viewer = self._viewer(run_sink)
+                viewer = _compact_viewer()
                 if viewer is None and run_sid:
                     self._bg_sessions.pop(run_sid, None)
                 cancel_frame = {"type": "compact_done", "session_id": run_sid, "compacted": False, "cancelled": True}
@@ -1947,7 +1957,7 @@ class Connection:
                     with contextlib.suppress(Exception):
                         run_agent._applied_plugins.dispose_all(run_agent.registry)
             except Exception as exc:
-                viewer = self._viewer(run_sink)
+                viewer = _compact_viewer()
                 if viewer is None and run_sid:
                     self._bg_sessions.pop(run_sid, None)
                 err_frame = {"type": "compact_done", "session_id": run_sid, "compacted": False, "error": f"Compact failed: {exc}"}
@@ -1958,9 +1968,8 @@ class Connection:
                 else:
                     with contextlib.suppress(Exception):
                         run_agent._applied_plugins.dispose_all(run_agent.registry)
-                    targets = list(self._all_connections) if self._all_connections else [self]
                     label = (run_store.title if run_store and run_store.title else run_sid) or "background"
-                    for c in targets:
+                    for c in _broadcast_targets():
                         c.send({"type": "notice", "message": f"后台压缩「{label}」出错: {exc}", "level": "warn"})
             finally:
                 if run_managed is not None:
@@ -1968,7 +1977,7 @@ class Connection:
                     if run_managed._current is task:
                         run_managed._current = None
                     run_managed.manager.changed()
-                viewer = self._viewer(run_sink)
+                viewer = _compact_viewer()
                 if viewer is not None:
                     viewer.busy = False
                     if viewer._active_turn_task is task:
