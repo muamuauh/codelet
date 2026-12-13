@@ -213,3 +213,78 @@ def test_web_phase4_watchers_and_reflect_endpoints(tmp_path: Path, monkeypatch):
         assert got_prof["ok"] is True
         assert got_prof["profile"]["sandbox_mode"] == "read-only"
         assert got_prof["profile"]["extra_allowed_domains"] == ["api.example.com", "data.test.org"]
+
+
+def test_sandbox_implicitly_allows_reading_user_experience_and_memory(tmp_path: Path):
+    from codelet.config import SandboxConfig
+    from codelet.workspace import check_path_access
+
+    sbx = SandboxConfig(mode="workspace-write")
+    exp_dir = Path.home() / ".codelet" / "experience"
+    mem_dir = Path.home() / ".codelet" / "memory"
+    _, err_exp = check_path_access(exp_dir / "sample.md", mode="read", sandbox=sbx, workspace=tmp_path)
+    _, err_mem = check_path_access(mem_dir / "note.md", mode="read", sandbox=sbx, workspace=tmp_path)
+    assert err_exp is None
+    assert err_mem is None
+    # Secrets inside ~/.codelet remain hard-blocked even for read.
+    _, err_sec = check_path_access(Path.home() / ".codelet" / "secrets.dpapi.json", mode="read", sandbox=sbx, workspace=tmp_path)
+    assert err_sec is not None
+
+
+def test_reflect_deduplication_and_undo_flow(tmp_path: Path):
+    import json
+    from codelet.autonomy.reflector import (
+        accept_experience_proposal_detail,
+        propose_experience_card,
+        undo_experience_proposal,
+    )
+    from codelet.config import Config
+
+    cfg = Config()
+    cfg.autonomy.auto_reflect_enabled = True
+    cfg.autonomy.auto_reflect_min_tool_calls = 1
+
+    # 1. Accept a new DOM card -> detail includes markdown & display_path
+    first = {
+        "key": "pytest-utf8-env",
+        "scope": "dom",
+        "category": "tooling",
+        "cue": "在 Windows 终端跑包含中文输出的 pytest 时",
+        "lesson": "运行前设置 PYTHONUTF8=1 避免 GBK 编码报错。",
+        "evidence": "gbk codec can't encode",
+        "confidence": "high",
+    }
+    res1 = accept_experience_proposal_detail(tmp_path, first)
+    assert res1["ok"] is True
+    assert res1["existed"] is False
+    assert res1["display_path"] == ".codelet/experience/pytest-utf8-env.md"
+    assert "PYTHONUTF8=1" in res1["markdown"]
+    card_path = tmp_path / ".codelet" / "experience" / "pytest-utf8-env.md"
+    assert card_path.is_file()
+
+    # 2. Proposing a near-identical card is deduplicated (returns None)
+    dup_payload = json.dumps({"worth_saving": True, **first}, ensure_ascii=False)
+    dup = asyncio.run(propose_experience_card(
+        client=_Phase4StubClient(dup_payload),
+        config=cfg,
+        telemetry=None,
+        user_text="帮我修下中文编码报错",
+        assistant_text="已加 PYTHONUTF8=1",
+        tool_calls_count=3,
+        workspace=tmp_path,
+    ))
+    assert dup is None
+
+    # 3. Updating the same key records previous_markdown, and undo restores it cleanly
+    updated = {**first, "lesson": "运行前设置 PYTHONUTF8=1 并避开 conda run 转发中文。"}
+    res2 = accept_experience_proposal_detail(tmp_path, updated)
+    assert res2["ok"] is True and res2["existed"] is True
+    assert res2["previous_markdown"] == res1["markdown"]
+    ok_u1, _ = undo_experience_proposal(tmp_path, key="pytest-utf8-env", scope="dom", previous_markdown=res2["previous_markdown"])
+    assert ok_u1 is True
+    assert card_path.read_text(encoding="utf-8") == res1["markdown"]
+
+    # 4. Undoing a brand-new card deletes it from disk
+    ok_u2, _ = undo_experience_proposal(tmp_path, key="pytest-utf8-env", scope="dom", previous_markdown=None)
+    assert ok_u2 is True
+    assert not card_path.exists()

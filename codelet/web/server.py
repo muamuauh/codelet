@@ -1356,8 +1356,20 @@ class Connection:
             edited_files=edited_files,
             tool_calls_count=tool_calls_count,
             audit_summary=audit_obj.summary() if audit_obj is not None else None,
+            workspace=run_agent.workspace,
         )
         if proposal and self.agent is run_agent and (self.store is None or self.store.id == session_id):
+            pid = f"ref-{uuid.uuid4().hex[:10]}"
+            proposal = {
+                **proposal,
+                "id": pid,
+                "session_id": session_id,
+                "created_at": time.time(),
+            }
+            store_list = getattr(self, "_pending_reflections", None)
+            if isinstance(store_list, list):
+                store_list[:] = [x for x in store_list if x.get("key") != proposal.get("key")][-11:]
+                store_list.append(dict(proposal))
             self.send({"type": "reflect_proposal", "session_id": session_id, "proposal": proposal})
 
     @property
@@ -3275,6 +3287,7 @@ def create_app(
         get_client=_watcher_get_client,
         on_usage=_record_watcher_usage,
     )
+    pending_reflections: list[dict[str, Any]] = []
 
     def _plugin_enabled_in(name: str, ws_path: Path) -> bool:
         lst = _load_workspace_state(str(ws_path)).get("plugins_enabled")
@@ -3855,6 +3868,7 @@ def create_app(
             "pending_approvals": pending_approvals,
             "goals": goal_mgr.list_goals()[:12],
             "watcher_alerts": list(reversed(watcher_mgr.alerts[-20:])),
+            "reflections": list(reversed(pending_reflections[-12:])),
             "checkpoints": CheckpointManager().list_checkpoints(ws)[:8],
         }
 
@@ -3970,7 +3984,7 @@ def create_app(
 
     @app.post("/api/autonomy/reflect/accept")
     async def api_accept_reflect_proposal(request: Request) -> Any:
-        from ..autonomy import accept_experience_proposal
+        from ..autonomy import accept_experience_proposal_detail
         try:
             body = await request.json()
         except Exception:
@@ -3978,8 +3992,46 @@ def create_app(
         if not isinstance(body, dict):
             return JSONResponse({"ok": False, "error": "Body must be an object"}, status_code=400)
         proposal = body.get("proposal") if isinstance(body.get("proposal"), dict) else body
+        ws = str(body.get("workspace") or proposal.get("workspace") or "").strip() or _active_workspace_for_api()
+        res = await asyncio.to_thread(accept_experience_proposal_detail, ws, proposal)
+        if res.get("ok"):
+            pid = str(proposal.get("id") or body.get("id") or "")
+            if pid:
+                pending_reflections[:] = [x for x in pending_reflections if str(x.get("id") or "") != pid]
+        return JSONResponse(res, status_code=200 if res.get("ok") else 400)
+
+    @app.post("/api/autonomy/reflect/dismiss")
+    async def api_dismiss_reflect_proposal(request: Request) -> Any:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        pid = str((body or {}).get("id") or "").strip()
+        key = str((body or {}).get("key") or "").strip()
+        if pid:
+            pending_reflections[:] = [x for x in pending_reflections if str(x.get("id") or "") != pid]
+        elif key:
+            pending_reflections[:] = [x for x in pending_reflections if str(x.get("key") or "") != key]
+        return {"ok": True}
+
+    @app.post("/api/autonomy/reflect/undo")
+    async def api_undo_reflect_proposal(request: Request) -> Any:
+        from ..autonomy import undo_experience_proposal
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "Body must be an object"}, status_code=400)
         ws = str(body.get("workspace") or "").strip() or _active_workspace_for_api()
-        ok, msg = await asyncio.to_thread(accept_experience_proposal, ws, proposal)
+        key = str(body.get("key") or "").strip()
+        scope = str(body.get("scope") or "dom").strip()
+        prev_md = body.get("previous_markdown")
+        if prev_md is not None and not isinstance(prev_md, str):
+            prev_md = None
+        ok, msg = await asyncio.to_thread(
+            undo_experience_proposal, ws, key=key, scope=scope, previous_markdown=prev_md
+        )
         return JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
 
     @app.get("/api/autonomy/watchers")
@@ -5264,6 +5316,7 @@ def create_app(
             on_persist_domains=_persist_sandbox_domains,
         )
         conn.receipts = receipts
+        conn._pending_reflections = pending_reflections
         connections.add(conn)
         conn.send({"type": "profile", **conn._profile_data()})
         conn.send({"type": "workspace", **conn._workspace_data()})

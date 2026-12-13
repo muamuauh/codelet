@@ -21,11 +21,13 @@ from ..config import Config
 _NEXT_STEPS_SYSTEM = """\
 You are a concise, practical engineering co-pilot.
 Given the user's last request, the assistant's reply summary, and files touched,
-propose 2 to 3 concrete, high-value next actions the user can click to execute right now.
+propose 2 to 3 concrete, high-value next actions the user can click to populate into the composer.
 Rules:
-1. Keep each `label` ultra-short (<= 14 Chinese chars or <= 4 English words).
-2. Make each `prompt` specific and directly actionable in this workspace.
-3. Reply with ONLY a JSON array, no markdown fences, no prose:
+1. Match the user's conversation language for both `label` and `prompt` (Simplified Chinese when the user speaks Chinese).
+2. Keep each `label` ultra-short (<= 12 Chinese chars or <= 4 English words).
+3. Make each `prompt` specific, self-contained, and directly actionable in this workspace.
+4. Do NOT suggest actions already completed in this turn or actions blocked by permissions.
+5. Reply with ONLY a JSON array, no markdown fences, no prose:
 [{"label": "运行回归测试", "prompt": "运行相关 pytest 测试验证本次改动是否全部通过"}]
 """
 

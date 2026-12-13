@@ -19,7 +19,12 @@ from .advisor import (
 )
 from .verifier import VerifyResult, detect_verify_command, run_verification
 from .goals import GoalRunManager
-from .reflector import accept_experience_proposal, propose_experience_card
+from .reflector import (
+    accept_experience_proposal,
+    accept_experience_proposal_detail,
+    propose_experience_card,
+    undo_experience_proposal,
+)
 from .watchers import WatcherManager, normalize_watcher_rule
 
 __all__ = [
@@ -33,6 +38,7 @@ __all__ = [
     "VerifyResult",
     "WatcherManager",
     "accept_experience_proposal",
+    "accept_experience_proposal_detail",
     "build_workspace_pulse",
     "check_hard_invariant",
     "collect_inline_nudges",
@@ -41,4 +47,5 @@ __all__ = [
     "normalize_watcher_rule",
     "propose_experience_card",
     "run_verification",
+    "undo_experience_proposal",
 ]

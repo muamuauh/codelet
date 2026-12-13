@@ -22,22 +22,27 @@ from ..harness_surface import contains_secret
 
 
 _REFLECT_SYSTEM = """\
-You are a concise post-turn reflection extractor for a personal coding agent (codelet).
+You are a strict, high-signal post-turn reflection extractor for a personal coding agent (codelet).
 Decide whether this completed turn uncovered ONE genuinely reusable engineering lesson
-worth saving as an experience card (INV = general cross-repo habit, DOM = project-specific convention/pitfall).
+worth saving as an experience card:
+- `inv` (user-level, ~/.codelet/experience/): general cross-repo workflow/tooling habits.
+- `dom` (project-level, <repo>/.codelet/experience/): conventions, pitfalls, or constraints specific to THIS repository.
 
 Rules:
-1. If the turn was trivial or contains no reusable lesson, return: {"worth_saving": false}
-2. NEVER include secrets, API keys, passwords, tokens, or personal credentials.
-3. Reply with ONLY a compact JSON object, no markdown fences:
+1. Be selective: if the turn was routine Q&A, a trivial edit, or had no real pitfall/new constraint, return: {"worth_saving": false}
+2. NEVER extract meta-discussions about codelet's own experience library, slash commands, or settings into a project's `dom` library.
+3. Check the existing cards list provided in the prompt: NEVER propose a duplicate of an existing card unless this turn uncovered a genuinely new, concrete update.
+4. Match the user's conversation language for `cue`, `lesson`, and `evidence` (e.g. write Simplified Chinese when the user speaks Chinese). Only `key` stays lowercase ASCII kebab-case.
+5. NEVER include secrets, API keys, passwords, tokens, or personal credentials.
+6. Reply with ONLY a compact JSON object, no markdown fences:
 {
   "worth_saving": true,
   "key": "kebab-case-short-key",
   "scope": "inv" | "dom",
   "category": "tooling" | "pitfall" | "workflow",
-  "cue": "When <concrete situation>",
-  "lesson": "<clear, actionable rule>",
-  "evidence": "<brief concrete evidence from this turn>",
+  "cue": "<concrete trigger situation in user's language>",
+  "lesson": "<clear, actionable rule in user's language>",
+  "evidence": "<brief concrete evidence from this turn in user's language>",
   "confidence": "medium" | "high"
 }
 """
@@ -64,6 +69,32 @@ def _parse_reflect_json(text: str) -> dict[str, Any] | None:
     return None
 
 
+def _norm_words(text: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9_]+|[\u4e00-\u9fff]{2,}", (text or "").lower()))
+
+
+def _is_near_duplicate(cue: str, lesson: str, existing: ExperienceEntry) -> bool:
+    a = _norm_words(f"{cue} {lesson}")
+    b = _norm_words(f"{existing.cue} {existing.lesson}")
+    if not a or not b:
+        return False
+    overlap = len(a & b) / max(1, min(len(a), len(b)))
+    return overlap >= 0.80
+
+
+def _display_path_for(scope: str, key: str) -> str:
+    if scope == "inv":
+        return f"~/.codelet/experience/{key}.md"
+    return f".codelet/experience/{key}.md"
+
+
+def _build_library(workspace: str | Path | None) -> ExperienceLibrary:
+    if workspace:
+        ws = Path(workspace).expanduser().resolve()
+        return ExperienceLibrary(project_dir=ws / ".codelet" / "experience")
+    return ExperienceLibrary()
+
+
 async def propose_experience_card(
     *,
     client: Any,
@@ -74,6 +105,7 @@ async def propose_experience_card(
     edited_files: list[str] | None = None,
     tool_calls_count: int = 0,
     audit_summary: dict[str, Any] | None = None,
+    workspace: str | Path | None = None,
 ) -> dict[str, Any] | None:
     """Use `aux_model` to distill at most one candidate INV/DOM experience card."""
     auto = config.autonomy.normalized()
@@ -86,10 +118,22 @@ async def propose_experience_card(
     if getattr(client, "provider_name", "abstract") == "abstract" and not getattr(client, "supports_reflect", False):
         return None
 
+    existing_entries: list[ExperienceEntry] = []
+    with contextlib.suppress(Exception):
+        existing_entries = _build_library(workspace).list_entries()
+    existing_lines = "\n".join(
+        f"- [{e.scope.upper()}] {e.key}: {e.cue[:90]}"
+        for e in existing_entries[:30]
+    ) or "(none)"
+
     model = config.aux_model or config.model
+    has_cjk = bool(re.search(r"[\u4e00-\u9fff]", f"{user_text or ''} {assistant_text or ''}"))
+    lang_hint = "Simplified Chinese (简体中文)" if has_cjk else "English"
     prompt = (
+        f"Preferred output language for cue/lesson/evidence: {lang_hint}\n"
         f"Tool calls: {tool_calls_count}, stuck interventions: {stucks}, verify runs: {verifies}\n"
         f"Edited files: {', '.join((edited_files or [])[:10]) or '(none)'}\n"
+        f"Existing experience cards (do NOT duplicate):\n{existing_lines}\n\n"
         f"User request: {(user_text or '')[:600]}\n"
         f"Assistant conclusion: {(assistant_text or '')[:1200]}\n"
     )
@@ -138,6 +182,22 @@ async def propose_experience_card(
     if any(contains_secret(s) for s in (key, cue, lesson, evidence)):
         return None
 
+    existing_match: dict[str, Any] | None = None
+    for ex in existing_entries:
+        if ex.key == key:
+            if _is_near_duplicate(cue, lesson, ex) and ex.scope == scope:
+                return None
+            existing_match = {
+                "key": ex.key,
+                "scope": ex.scope,
+                "cue": ex.cue,
+                "lesson": ex.lesson,
+                "display_path": _display_path_for(ex.scope, ex.key),
+            }
+            break
+        if _is_near_duplicate(cue, lesson, ex):
+            return None
+
     return {
         "key": key,
         "scope": scope,
@@ -146,14 +206,17 @@ async def propose_experience_card(
         "lesson": lesson,
         "evidence": evidence,
         "confidence": confidence,
+        "workspace": str(Path(workspace).expanduser().resolve()) if workspace else "",
+        "display_path": _display_path_for(scope, key),
+        "existing": existing_match,
     }
 
 
-def accept_experience_proposal(
+def accept_experience_proposal_detail(
     workspace: str | Path,
     proposal: dict[str, Any],
-) -> tuple[bool, str]:
-    """Validate and persist an accepted candidate experience card into ExperienceLibrary."""
+) -> dict[str, Any]:
+    """Validate and persist a candidate experience card, returning metadata for view/undo."""
     key = normalize_key(str(proposal.get("key") or ""))
     scope = str(proposal.get("scope") or "dom").strip().lower()
     if scope not in ("inv", "dom"):
@@ -167,12 +230,18 @@ def accept_experience_proposal(
         evidence=str(proposal.get("evidence") or "auto-reflect").strip(),
         confidence=str(proposal.get("confidence") or "medium").strip().lower() or "medium",
     )
-    err = validate_entry(entry)
-    if err:
-        return False, err
+    errs = validate_entry(entry)
+    if errs:
+        msg = "; ".join(errs) if isinstance(errs, list) else str(errs)
+        return {"ok": False, "message": msg}
 
-    ws = Path(workspace).expanduser().resolve()
-    lib = ExperienceLibrary(project_dir=ws / ".codelet" / "experience")
+    lib = _build_library(workspace)
+    prev_entry = lib.view(entry.key, scope=entry.scope)
+    prev_md: str | None = None
+    if prev_entry is not None and prev_entry.path is not None and prev_entry.path.is_file():
+        with contextlib.suppress(OSError):
+            prev_md = prev_entry.path.read_text(encoding="utf-8")
+
     saved = lib.record(
         key=entry.key,
         cue=entry.cue,
@@ -182,5 +251,57 @@ def accept_experience_proposal(
         category=entry.category,
         confidence=entry.confidence,
     )
-    fname = saved.path.name if saved.path is not None else f"{saved.key}.md"
-    return True, f"已入库 {scope.upper()} 经验卡 `{saved.key}` → {fname}"
+    markdown = ""
+    if saved.path is not None and saved.path.is_file():
+        with contextlib.suppress(OSError):
+            markdown = saved.path.read_text(encoding="utf-8")
+    display_path = _display_path_for(saved.scope, saved.key)
+    action_lbl = "已更新" if prev_md is not None else "已入库"
+    return {
+        "ok": True,
+        "message": f"{action_lbl} {saved.scope.upper()} 经验卡 {saved.key}",
+        "key": saved.key,
+        "scope": saved.scope,
+        "path": str(saved.path) if saved.path is not None else "",
+        "display_path": display_path,
+        "markdown": markdown,
+        "existed": prev_md is not None,
+        "previous_markdown": prev_md,
+    }
+
+
+def accept_experience_proposal(
+    workspace: str | Path,
+    proposal: dict[str, Any],
+) -> tuple[bool, str]:
+    """Validate and persist an accepted candidate experience card into ExperienceLibrary."""
+    res = accept_experience_proposal_detail(workspace, proposal)
+    return bool(res.get("ok")), str(res.get("message") or "")
+
+
+def undo_experience_proposal(
+    workspace: str | Path,
+    *,
+    key: str,
+    scope: str = "dom",
+    previous_markdown: str | None = None,
+) -> tuple[bool, str]:
+    """Revert an accepted experience card (delete newly created card or restore prior contents)."""
+    norm_key = normalize_key(str(key or ""))
+    sc = str(scope or "dom").strip().lower()
+    if sc not in ("inv", "dom"):
+        sc = "dom"
+    if not norm_key:
+        return False, "Missing card key"
+    lib = _build_library(workspace)
+    if previous_markdown is not None:
+        base = lib.dir_for(sc)
+        dest = base / f"{norm_key}.md"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(previous_markdown, encoding="utf-8")
+        lib.rebuild_index(sc)
+        return True, f"已恢复原 {sc.upper()} 经验卡 {norm_key}"
+    deleted = lib.delete(norm_key, scope=sc)
+    if not deleted:
+        return False, f"未找到 {sc.upper()} 经验卡 {norm_key}"
+    return True, f"已撤销并移除 {sc.upper()} 经验卡 {norm_key}"
