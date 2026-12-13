@@ -466,6 +466,7 @@ class AgentLoop:
         if turn_source == "continue_text":
             self._turn = TurnPolicy("continue_text", read_only=True, note="Continue the interrupted answer in text only.")
         self._turn_transient_note = ""
+        note_parts: list[str] = []
         if self._turn is not None:
             self._sink.notice(f"turn: {self._turn.label}"
                               + (" (read-only)" if self._turn.read_only else ""), level="dim")
@@ -479,17 +480,20 @@ class AgentLoop:
                         "source": turn_source,
                     })
             if self._turn.note:
-                self._turn_transient_note = f"<turn_note>{self._turn.note}</turn_note>"
-        elif self._prev_turn_read_only:
+                note_parts.append(f"<turn_note>{self._turn.note}</turn_note>")
+        if self._prev_turn_read_only and not (self._turn and self._turn.read_only):
             # Explicitly inform the model that the previous read-only restriction
-            # has ended so it does not refuse tools on a fresh interactive turn.
-            self._turn_transient_note = (
+            # has ended so it does not refuse tools on a fresh interactive turn,
+            # including turns explicitly routed to a writable policy ("edit"/"command").
+            note_parts.append(
                 "<turn_policy_reset>"
                 f"The previous read-only turn policy has ended. This turn (source={turn_source}) "
                 f"runs under the active session permission mode ({self.config.permission_mode.value}); "
                 "you may call available tools normally subject to permission and plugin safety guards."
                 "</turn_policy_reset>"
             )
+        if note_parts:
+            self._turn_transient_note = "\n".join(note_parts)
         self._trace("user_turn", prompt=clip(user_message, TEXT_CAP),
                     turn=self._turn.label if self._turn else None,
                     read_only=bool(self._turn and self._turn.read_only),

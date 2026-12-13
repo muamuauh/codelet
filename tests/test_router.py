@@ -146,3 +146,81 @@ def test_router_is_off_unless_enabled(tmp_path, monkeypatch):
     agent = AgentLoop(config=Config(permission_mode=PermissionMode.AUTO), registry=reg, client=client)
     agent.run("what is this?")
     assert agent._turn is None and (tmp_path / "x.py").exists()
+
+
+@pytest.mark.parametrize("text", [
+    "继续", "继续执行", "继续吧", "开始", "开始吧", "动手吧", "执行吧", "continue", "Continue", "resume", "proceed",
+])
+def test_continue_commands_unlock_edits_after_restricted_or_active_session(text):
+    assert classify(text, after_restricted=True)[0] == "edit"
+    assert classify(text, after_restricted=False, has_context=True)[0] == "edit"
+
+
+def test_continue_beats_unclear_decision_client_and_injects_policy_reset(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.chdir(tmp_path)
+    client = _Scripted([_write("blocked.py")])
+    agent = _agent(client, tmp_path)
+    seen_states: list[str] = []
+
+    class _AlwaysUnclearDC:
+        confidence_threshold = 0.80
+
+        def feature_enabled(self, name: str) -> bool:
+            return name == "intent_router"
+
+        def choose(self, *, state: str, instructions: str, criteria: dict) -> Any:
+            seen_states.append(state)
+            return SimpleNamespace(value="unclear", confidence=0.95)
+
+    agent.decision_client = _AlwaysUnclearDC()
+    agent.todos = [{"content": "Step 0", "status": "in_progress"}]
+
+    # Turn 1: planning / read-only
+    agent.run("给我一个排查方案")
+    assert agent._turn is not None and agent._turn.read_only
+    assert not (tmp_path / "blocked.py").exists()
+
+    # Turn 2: user clicks "继续执行" -> sends "继续"
+    client.script = [_write("fixed.py")]
+    agent.run("继续")
+    assert agent._turn is not None and agent._turn.label == "edit" and not agent._turn.read_only
+    assert (tmp_path / "fixed.py").exists()
+    # Rule matched directly without letting the auxiliary classifier misroute "继续" as unclear.
+    assert seen_states == []
+    # And the model explicitly received <turn_policy_reset> on the writable follow-up turn.
+    sent_turn2 = client.calls[-2]["messages"][-1]["content"]
+    assert "<turn_policy_reset>" in sent_turn2
+
+
+def test_decision_classify_receives_conversation_context_hint(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.chdir(tmp_path)
+    client = _Scripted([LLMResponse(text_blocks=["回复「冲吧」我就开始改。"],
+                                    raw_content=[{"type": "text", "text": "回复「冲吧」我就开始改。"}],
+                                    stop_reason="end_turn")])
+    agent = _agent(client, tmp_path)
+    seen_states: list[str] = []
+
+    class _RecordingDC:
+        confidence_threshold = 0.80
+
+        def feature_enabled(self, name: str) -> bool:
+            return name == "intent_router"
+
+        def choose(self, *, state: str, instructions: str, criteria: dict) -> Any:
+            seen_states.append(state)
+            return SimpleNamespace(value="edit", confidence=0.95)
+
+    agent.decision_client = _RecordingDC()
+    agent.todos = [{"content": "Step 0", "status": "pending"}]
+    agent.run("给我一个排查方案")
+    client.script = [_write("go.py")]
+    agent.run("冲吧")
+    assert len(seen_states) == 1
+    assert "Previous turn was read-only" in seen_states[0]
+    assert "1 unfinished todo item(s)" in seen_states[0]
+    assert "回复「冲吧」我就开始改" in seen_states[0]
+    assert (tmp_path / "go.py").exists()

@@ -37,8 +37,18 @@ RESTRICTED = frozenset({"question", "plan", "unclear"})
 _I = re.IGNORECASE
 # Order of the checks is the policy; see classify().
 _AFFIRM = re.compile(
-    r"^\s*(好|好的|可以|行|嗯|改吧|改吧改吧|就这么改|就这样|按这个改|按你说的(来|改)|确认|是的|对|没问题|"
-    r"yes|yep|ok|okay|sure|go ahead|do it|please do|proceed|sounds good|lgtm)\b[\s。.!！,，]*",
+    r"^\s*(?:好|好的|可以|行|嗯|改吧|改吧改吧|就这么改|就这样|按这个改|按你说的(?:来|改|做|办)|确认|是的|对|没问题|没意见|"
+    r"继续(?:执行|做|吧)?|开始(?:执行|做|吧)?|动手(?:吧)?|执行(?:吧)?|做吧|开干|照做|按上面(?:做|来|改)|"
+    r"(?:yes|yep|yeah|ok|okay|sure|go ahead|do it|please do|proceed|continue|resume|start|sounds good|lgtm)\b)"
+    r"[\s。.!！,，]*",
+    _I)
+# Explicit short continuation/start commands in an ongoing conversation should
+# never fall through to an LLM classifier and get misrouted as "unclear (read-only)".
+_CONTINUE_ONLY = re.compile(
+    r"^\s*(?:请)?(?:继续(?:执行|做|处理|推进|吧)?|开始(?:执行|做|干|吧)?|动手(?:吧)?|执行(?:吧)?|开干(?:吧)?|"
+    r"照做(?:吧)?|按(?:上面|刚才|这个|计划|方案)(?:继续|开始|做|来|改|执行)(?:吧)?|"
+    r"(?:continue|resume|proceed|go ahead|start|do it)(?:\s+(?:please|now))?)"
+    r"[\s。.!！,，]*$",
     _I)
 _VAGUE = re.compile(
     r"优化|完善|整理|弄|搞|处理|修|改|调|看看|看一下|看着办|有点问题|有问题|不对|不行|老样子|那个|"
@@ -103,7 +113,7 @@ _WH_LEAD = re.compile(r"^\s*(what|why|where|which|who|when)\b|^\s*(为什么|为
 _POLITE = re.compile(r"\b(can|could|would) you\b|\bplease\b|能不能|能否|可不可以|麻烦", _I)
 
 
-def classify(text: str, after_restricted: bool = False) -> tuple[str | None, str]:
+def classify(text: str, after_restricted: bool = False, has_context: bool = False) -> tuple[str | None, str]:
     """(label, why). None = no confident call; the turn runs unrouted.
 
     Order matters: a confirmation after a restricted turn wins; then short,
@@ -118,6 +128,8 @@ def classify(text: str, after_restricted: bool = False) -> tuple[str | None, str
         return "edit", "plan approved for implementation"
     if after_restricted and _AFFIRM.match(t) and len(t) <= 40:
         return "edit", "confirmation after a restricted turn"
+    if (after_restricted or has_context) and _CONTINUE_ONLY.match(t) and len(t) <= 32:
+        return "edit", "explicit continuation in active conversation"
     if _PLAN_APPROVE_INLINE.search(t) and not _NO_EDIT.search(t):
         return "edit", "plan approved for implementation"
     if _vague(t):
@@ -189,10 +201,49 @@ _DECISION_CRITERIA = {
 }
 
 
-def decision_classify(dc: Any, text: str) -> str | None:
+def _host_context_hint(host: Any, after_restricted: bool) -> tuple[bool, str]:
+    """Summarize minimal session context so auxiliary classifiers understand short replies."""
+    if host is None:
+        return False, ""
+    msgs = getattr(getattr(host, "context", None), "messages", None) or []
+    todos = getattr(host, "todos", None) or []
+    open_todos = sum(1 for td in todos if isinstance(td, dict) and td.get("status") != "completed")
+    has_ctx = bool(msgs) or open_todos > 0
+    if not has_ctx and not after_restricted:
+        return False, ""
+    parts: list[str] = []
+    if after_restricted:
+        parts.append("Previous turn was read-only (assistant could not edit files and may have asked user to confirm/continue).")
+    if open_todos > 0:
+        parts.append(f"There are {open_todos} unfinished todo item(s) in the active task list.")
+    # Pull the tail of the latest assistant reply so replies like "好的/冲吧/按第一步来" make sense.
+    for m in reversed(msgs):
+        if not isinstance(m, dict) or m.get("role") != "assistant":
+            continue
+        content = m.get("content")
+        tail = ""
+        if isinstance(content, str):
+            tail = content.strip()
+        elif isinstance(content, list):
+            texts = [str(b.get("text") or "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+            tail = "\n".join(t for t in texts if t.strip()).strip()
+        if tail:
+            parts.append("Last assistant message (tail):\n" + tail[-260:])
+            break
+    return has_ctx, "\n".join(parts)
+
+
+def decision_classify(dc: Any, text: str, context_hint: str = "") -> str | None:
+    state = f"User message to coding assistant:\n{text[:1500]}"
+    if context_hint:
+        state = f"Conversation context:\n{context_hint}\n\n{state}"
     res = dc.choose(
-        state=f"User message to coding assistant:\n{text[:1500]}",
-        instructions="Classify the user's intent for this turn.",
+        state=state,
+        instructions=(
+            "Classify the user's intent for this turn. If the user is confirming, approving, "
+            "or telling the assistant to continue/start executing a pending plan or task list, "
+            "classify as 'edit' (never 'unclear')."
+        ),
         criteria=_DECISION_CRITERIA,
     )
     if res is None:
@@ -213,18 +264,24 @@ class RouterPlugin:
         last: dict[str, str | None] = {"label": None}
 
         async def decide(text: str) -> TurnPolicy | None:
-            label, _ = classify(text, after_restricted=last["label"] in RESTRICTED)
+            after_restricted = (
+                last["label"] in RESTRICTED
+                or bool(getattr(host, "_prev_turn_read_only", False))
+            )
+            has_ctx, ctx_hint = _host_context_hint(host, after_restricted)
+            label, _ = classify(text, after_restricted=after_restricted, has_context=has_ctx)
             if label is None and host is not None:
                 dc = getattr(host, "decision_client", None)
                 if dc is not None and dc.feature_enabled("intent_router"):
                     try:
-                        label = await asyncio.to_thread(decision_classify, dc, text)
+                        label = await asyncio.to_thread(decision_classify, dc, text, ctx_hint)
                     except Exception:
                         label = None
             if label is None and use_llm and host is not None:
                 try:
+                    llm_input = f"{ctx_hint}\n\nUser: {text}" if ctx_hint else text
                     label = await asyncio.to_thread(
-                        llm_classify, host.client, host.config.compact_model, text,
+                        llm_classify, host.client, host.config.compact_model, llm_input,
                         getattr(host, "telemetry", None))
                 except Exception:
                     label = None        # a failed classifier leaves the turn unrouted
