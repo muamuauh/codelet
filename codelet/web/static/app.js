@@ -140,7 +140,22 @@ const I18N = {
     "starter.2.prompt": "找出当前项目中的 TODO 注释和潜在的代码隐患，按优先级列出",
     "starter.3.label": "运行测试并汇报",
     "starter.3.prompt": "运行当前项目的测试套，并汇报结果与任何失败原因",
-    "composer.ph": "给 codelet 发消息…  (/ 指令 · /btw 侧栏提问 · 支持粘贴或拖入图片)",
+    "composer.ph": "给 codelet 发消息…  (/ 指令 · 支持粘贴或拖入图片)",
+    "tp.ctx_section": "上下文窗口",
+    "tp.seg_sys": "指令与工具",
+    "tp.seg_conv": "对话内容",
+    "tp.seg_free": "剩余空间",
+    "tp.usage_section": "用量统计",
+    "tp.open_cockpit": "Cockpit →",
+    "tp.grp_session": "当前会话",
+    "tp.cache": "缓存命中率",
+    "tp.session_spend": "会话 Token · 花费",
+    "tp.turn": "本轮 Turn",
+    "tp.grp_account": "近期累计",
+    "tp.today": "今日用量",
+    "tp.week": "近 7 天",
+    "tp.compact": "一键压缩上下文 (/compact)",
+    "model.effort": "思考强度",
     "ck.ctx_title": "上下文窗口",
     "ck.cur_win": "当前窗口",
     "ck.cache_hit": "缓存命中率",
@@ -336,7 +351,22 @@ const I18N = {
     "starter.2.prompt": "Find TODO comments and potential code risks in this repository, ranked by priority",
     "starter.3.label": "Run test suite",
     "starter.3.prompt": "Run this project's test suite and summarize the results and any failures",
-    "composer.ph": "Message codelet…  (/ commands · /btw side ask · Paste or drop images)",
+    "composer.ph": "Message codelet…  (/ commands · paste or drop images)",
+    "tp.ctx_section": "Context Window",
+    "tp.seg_sys": "Instructions and tools",
+    "tp.seg_conv": "Conversation",
+    "tp.seg_free": "Free",
+    "tp.usage_section": "Usage",
+    "tp.open_cockpit": "Cockpit →",
+    "tp.grp_session": "Current Session",
+    "tp.cache": "Prompt Cache Hit",
+    "tp.session_spend": "Session Tokens · Spend",
+    "tp.turn": "This Turn",
+    "tp.grp_account": "Recent Totals",
+    "tp.today": "Today",
+    "tp.week": "Last 7 Days",
+    "tp.compact": "Compact Context (/compact)",
+    "model.effort": "Thinking",
     "ck.ctx_title": "Context Window",
     "ck.cur_win": "Current Window",
     "ck.cache_hit": "Cache Hit Rate",
@@ -1445,6 +1475,7 @@ function render(ev) {
     case "cleared":
       setCompactingState(false);
       transcript.innerHTML = ""; current = null;
+      transcript.classList?.toggle?.("is-bucketed", false);
       saveDraft();
       if (activeSession && attachments.length) stagedFiles.set(activeSession, attachments);
       if (activeSession && btwAttachments.length) stagedBtwFiles.set(activeSession, btwAttachments);
@@ -1452,6 +1483,7 @@ function render(ev) {
       clearBtwUI();
       renderBtwAttachments();
       activeSession = null;
+      if (typeof updateTopSessionTitle === "function") updateTopSessionTitle();
       $("input").value = ""; attachments = [];
       revokeAllBlobUrls();
       if (typeof activeQuestionCards !== "undefined") activeQuestionCards.clear();
@@ -1832,7 +1864,7 @@ function onThinking(on) {
     let row = a.body.querySelector(".thinking");
     if (!row) {
       row = el("div", "thinking");
-      row.appendChild(el("span", "thinking-lbl", currentLang === "en" ? "thinking" : "思考中"));
+      row.appendChild(el("span", "thinking-lbl", "thinking"));
       row.appendChild(el("span", "thinking-stats mono", ""));
       a.body.appendChild(row);
     }
@@ -1856,16 +1888,7 @@ function onTelemetry(ev) {
     _refreshLiveThinkingStats(current);
   }
   const costText = fmtCostWithBasis(s.cost_usd, s.cost_basis);
-  const totSessTok = (s.input_tokens || 0) + (s.output_tokens || 0);
-  // Compact inline numbers in topbar so narrow panes never clip
-  $("tt-in").textContent = fmtCompact(t.input_tokens); $("tt-out").textContent = fmtCompact(t.output_tokens);
-  $("ts-in").textContent = fmtCompact(s.input_tokens); $("ts-out").textContent = fmtCompact(s.output_tokens);
-  $("ts-cost").textContent = costText;
-  $("ts-cost").dataset.baseCost = costText;
-  $("ts-cost").title = costBasisLabel(s.cost_basis, true);
-  if ($("ts-short-tok")) $("ts-short-tok").textContent = fmtCompact(totSessTok);
-  if ($("ts-short-cost")) $("ts-short-cost").textContent = costText;
-  // Compact K/M numbers in the expandable popover (exact comma-formatted value on hover)
+  // Compact K/M numbers in the expandable context & usage popover (exact comma-formatted value on hover)
   const setTpNum = (id, val) => {
     const node = $(id);
     if (!node) return;
@@ -1876,7 +1899,10 @@ function onTelemetry(ev) {
   setTpNum("tp-turn-out", t.output_tokens);
   setTpNum("tp-sess-in", s.input_tokens);
   setTpNum("tp-sess-out", s.output_tokens);
-  if ($("tp-cost")) $("tp-cost").textContent = costText;
+  if ($("tp-cost")) {
+    $("tp-cost").textContent = costText;
+    $("tp-cost").title = costBasisLabel(s.cost_basis, true);
+  }
 }
 function onUiAction(ev) {
   if (ev.open_drawer) openInspector(ev.open_drawer);
@@ -2023,7 +2049,17 @@ function setCompactingState(active, info = null) {
     p.classList.toggle("is-busy", isCompacting);
   });
   const ctxPill = $("ctx-pill");
-  if (ctxPill) ctxPill.classList.toggle("is-compacting", isCompacting);
+  if (ctxPill) {
+    ctxPill.classList.toggle("is-compacting", isCompacting);
+    if (isCompacting) ctxPill.classList.add("show-pct");
+  }
+  const tpCompact = $("tp-compact-btn");
+  if (tpCompact) {
+    tpCompact.disabled = isCompacting || busy || !activeSession;
+    tpCompact.textContent = isCompacting
+      ? (currentLang === "en" ? "Compacting…" : "正在压缩上下文…")
+      : t("tp.compact");
+  }
 
   if (!isCompacting) return;
 
@@ -3273,23 +3309,39 @@ document.addEventListener("click", (e) => {
   if (!e.target.closest(".insp-add-wrap")) closeInspectorAddMenu();
 });
 syncInspectorTabsDOM();
-$("ctx-pill").addEventListener("click", () => openInspector("cockpit"));
-$("btw-quick").addEventListener("click", () => openInspector("btw"));
 
-// Topbar collapsible telemetry popover
+// Composer context ring + consolidated usage & compact popover
 function closeTelPopover() {
   $("tel-popover")?.classList.add("hidden");
-  $("tel-pill")?.setAttribute("aria-expanded", "false");
+  $("ctx-pill")?.setAttribute("aria-expanded", "false");
 }
-$("tel-pill")?.addEventListener("click", (e) => {
+$("ctx-pill")?.addEventListener("click", (e) => {
   e.stopPropagation();
+  closeModeMenu();
   const pop = $("tel-popover");
   if (!pop) return;
   const open = pop.classList.toggle("hidden") === false;
-  $("tel-pill").setAttribute("aria-expanded", open ? "true" : "false");
+  $("ctx-pill").setAttribute("aria-expanded", open ? "true" : "false");
+  const tpCompact = $("tp-compact-btn");
+  if (tpCompact) tpCompact.disabled = isCompacting || busy || !activeSession;
   if (open && ws && ws.readyState === 1) send({ type: "get_cockpit" });
 });
 $("tp-open-cockpit")?.addEventListener("click", () => { closeTelPopover(); openInspector("cockpit"); });
+$("tp-refresh-btn")?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  const btn = $("tp-refresh-btn");
+  if (btn) {
+    btn.classList.add("spinning");
+    setTimeout(() => btn.classList.remove("spinning"), 700);
+  }
+  if (ws && ws.readyState === 1) send({ type: "get_cockpit" });
+});
+$("tp-compact-btn")?.addEventListener("click", () => {
+  if (isCompacting || busy || !activeSession) return;
+  closeTelPopover();
+  if (typeof runCommand === "function") runCommand("/compact");
+  else send({ type: "message", text: "/compact", attachments: [] });
+});
 document.addEventListener("click", (e) => {
   const wrap = $("tel-wrap");
   if (wrap && !wrap.contains(e.target)) closeTelPopover();
@@ -3358,22 +3410,125 @@ function onCockpit(ev, { fromHistory = false, forceRender = false } = {}) {
   const pct = Math.max(0, Math.min(100, Number(ctx.pct || 0)));
   const color = gaugeColor(pct);
 
-  // Topbar mini context ring
-  $("topCtxPct").textContent = Math.round(pct) + "%";
+  // Composer mini context ring + Antigravity-style Context Window & Usage popover
+  const pctRounded = Math.round(pct);
+  const ctxPill = $("ctx-pill");
+  if ($("topCtxPct")) $("topCtxPct").textContent = pctRounded + "%";
   const mrFg = $("topRingFg");
-  mrFg.style.strokeDashoffset = String(56.55 * (1 - pct / 100));
-  mrFg.style.stroke = color;
+  if (mrFg) {
+    mrFg.style.strokeDashoffset = String(56.55 * (1 - pct / 100));
+    mrFg.style.stroke = color;
+  }
   const hitPct = Number(cache.cumulative_hit_pct || 0);
   const cacheTag = hitPct > 0 ? ` · ${Math.round(hitPct)}% cache` : "";
-  $("ctx-pill").title = `Context: ${fmtCompact(ctx.used)} / ${fmtCompact(ctx.limit)} (${pct}%)${cacheTag} — click for Cockpit`;
-  if ($("tp-ctx")) $("tp-ctx").textContent = `${fmtCompact(ctx.used)} / ${fmtCompact(ctx.limit)} (${pct}%)${cacheTag}`;
-  const costEl = $("ts-cost");
-  if (costEl && !fromHistory) {
-    const baseCost = costEl.dataset.baseCost || costEl.textContent.split(" · ")[0];
-    costEl.dataset.baseCost = baseCost;
-    costEl.textContent = hitPct > 0 ? `${baseCost} · ${Math.round(hitPct)}%` : baseCost;
-    const title = costEl.title.split("Prompt cache hit")[0].replace(/\s*·\s*$/, "");
-    costEl.title = hitPct > 0 ? [title, `Prompt cache hit ${hitPct}%`].filter(Boolean).join(" · ") : title;
+  if (ctxPill) {
+    ctxPill.classList.toggle("show-pct", pct >= 70 || isCompacting);
+    ctxPill.classList.toggle("is-warn", pct >= 70 && pct < 85);
+    ctxPill.classList.toggle("is-err", pct >= 85);
+    ctxPill.title = currentLang === "en"
+      ? `Context: ${fmtCompact(ctx.used)} / ${fmtCompact(ctx.limit)} (${pctRounded}%)${cacheTag} — click for details`
+      : `上下文：${fmtCompact(ctx.used)} / ${fmtCompact(ctx.limit)} (${pctRounded}%)${cacheTag} — 点击查看明细`;
+  }
+
+  const limitNum = Math.max(1, Number(ctx.limit || 200000));
+  const seg = ctx.segments || {};
+  const sysTok = Number(seg.system || 0) + Number(seg.tools || 0);
+  const convTok = Number(seg.assistant || 0) + Number(seg.user || 0);
+  const usedTok = Number(ctx.used || (sysTok + convTok));
+  const freeTok = seg.free != null ? Math.max(0, Number(seg.free)) : Math.max(0, limitNum - usedTok);
+  const sysPct = Math.min(100, (sysTok / limitNum) * 100);
+  const convPct = Math.min(Math.max(0, 100 - sysPct), (convTok / limitNum) * 100);
+
+  if ($("tp-ctx-used-pct")) {
+    $("tp-ctx-used-pct").textContent = currentLang === "en" ? `${pctRounded}% used` : `${pctRounded}% 已用`;
+  }
+  if ($("tp-ctx")) {
+    $("tp-ctx").textContent = currentLang === "en"
+      ? `${fmtCompact(usedTok)} of ${fmtCompact(limitNum)} tokens`
+      : `${fmtCompact(usedTok)} / ${fmtCompact(limitNum)} tokens`;
+  }
+  if ($("tp-seg-sys")) $("tp-seg-sys").style.width = `${sysPct > 0 ? Math.max(1.2, sysPct) : 0}%`;
+  if ($("tp-seg-conv")) $("tp-seg-conv").style.width = `${convPct > 0 ? Math.max(1.2, convPct) : 0}%`;
+  if ($("tp-seg-sys-val")) $("tp-seg-sys-val").textContent = fmtCompact(sysTok);
+  if ($("tp-seg-conv-val")) $("tp-seg-conv-val").textContent = fmtCompact(convTok);
+  if ($("tp-seg-free-val")) $("tp-seg-free-val").textContent = fmtCompact(freeTok);
+  if ($("tp-bd-sys-row")) {
+    $("tp-bd-sys-row").title = currentLang === "en"
+      ? `System ${fmtCompact(seg.system || 0)} · Tools ${fmtCompact(seg.tools || 0)}`
+      : `系统提示 ${fmtCompact(seg.system || 0)} · 工具与输出 ${fmtCompact(seg.tools || 0)}`;
+  }
+  if ($("tp-bd-conv-row")) {
+    $("tp-bd-conv-row").title = currentLang === "en"
+      ? `User ${fmtCompact(seg.user || 0)} · Assistant ${fmtCompact(seg.assistant || 0)}`
+      : `用户消息 ${fmtCompact(seg.user || 0)} · 助手回复 ${fmtCompact(seg.assistant || 0)}`;
+  }
+
+  // Usage section inside popover (cache ring + session/today/7d + optional local budget rings)
+  const _setMiniRing = (fgId, ratioPct, strokeColor) => {
+    const fg = $(fgId);
+    if (!fg) return;
+    const clamped = Math.max(0, Math.min(100, Number(ratioPct || 0)));
+    fg.style.strokeDashoffset = String(56.55 * (1 - clamped / 100));
+    fg.style.stroke = strokeColor;
+  };
+  if ($("tp-cache")) {
+    const hasHit = cache.cumulative_hit_pct != null;
+    $("tp-cache").textContent = hasHit ? `${Math.round(hitPct)}%` : "—";
+    _setMiniRing("tp-cache-ring", hasHit ? hitPct : 0, hitPct >= 50 ? "var(--ok)" : (hitPct >= 20 ? "var(--warn)" : "var(--faint)"));
+  }
+  if ($("tp-cache-sub")) {
+    const calls = Number(cache.total_calls || 0);
+    const readTok = fmtCompact(cache.total_cache_read || 0);
+    $("tp-cache-sub").textContent = calls > 0
+      ? (currentLang === "en" ? `${readTok} cached · ${calls} calls` : `${readTok} 命中 · ${calls} 次调用`)
+      : (currentLang === "en" ? "No calls yet" : "暂无调用");
+  }
+
+  let budgetPrefs = {};
+  try { budgetPrefs = JSON.parse(localStorage.getItem("codelet_budget_v1") || "{}") || {}; } catch (_) {}
+  const sessLimit = Number(budgetPrefs.sessionCost || 0);
+  const sessCost = Number(ev.session?.session?.cost_usd || 0);
+  if ($("tp-sess-ring-wrap")) {
+    if (sessLimit > 0) {
+      const leftPct = Math.max(0, Math.min(100, Math.round((1 - sessCost / sessLimit) * 100)));
+      $("tp-sess-ring-wrap").classList.remove("hidden");
+      _setMiniRing("tp-sess-ring", leftPct, leftPct <= 15 ? "var(--err)" : (leftPct <= 35 ? "var(--warn)" : "var(--ok)"));
+      $("tp-sess-ring-wrap").title = currentLang === "en" ? `${leftPct}% of $${sessLimit} session limit left` : `会话预算 $${sessLimit} 剩余 ${leftPct}%`;
+    } else {
+      $("tp-sess-ring-wrap").classList.add("hidden");
+    }
+  }
+
+  const todayU = usage.today || {};
+  const todayCost = Number(todayU.cost_usd || 0);
+  const todayLimit = Number(budgetPrefs.todayCost || 0);
+  if ($("tp-today-val")) {
+    if (todayLimit > 0) {
+      const leftPct = Math.max(0, Math.min(100, Math.round((1 - todayCost / todayLimit) * 100)));
+      $("tp-today-val").textContent = currentLang === "en" ? `${leftPct}% left` : `剩 ${leftPct}%`;
+      $("tp-today-ring-wrap")?.classList.remove("hidden");
+      _setMiniRing("tp-today-ring", leftPct, leftPct <= 15 ? "var(--err)" : (leftPct <= 35 ? "var(--warn)" : "var(--ok)"));
+    } else {
+      $("tp-today-val").textContent = fmtUsd(todayCost);
+      $("tp-today-ring-wrap")?.classList.add("hidden");
+    }
+  }
+  if ($("tp-today-sub")) {
+    const tTok = fmtCompact((todayU.input_tokens || 0) + (todayU.output_tokens || 0));
+    $("tp-today-sub").textContent = todayLimit > 0
+      ? `${fmtUsd(todayCost)} / $${todayLimit} · ${todayU.calls || 0} calls`
+      : `${todayU.calls || 0} calls · ${tTok} tok`;
+  }
+
+  const weekU = usage.last_7d || {};
+  if ($("tp-week-val")) $("tp-week-val").textContent = fmtUsd(Number(weekU.cost_usd || 0));
+  if ($("tp-week-sub")) {
+    const wTok = fmtCompact((weekU.input_tokens || 0) + (weekU.output_tokens || 0));
+    $("tp-week-sub").textContent = `${weekU.calls || 0} calls · ${wTok} tok`;
+  }
+
+  if ($("tp-compact-btn")) {
+    $("tp-compact-btn").disabled = isCompacting || busy || !activeSession;
   }
 
   // Idle sleep: skip heavy SVG charts / spend bars DOM redraws when Cockpit tab
@@ -4241,20 +4396,27 @@ function updateEffortUI(effort) {
   if (!EFFORT_DESC[effort]) return;
   activeEffort = effort;
   const effortNames = { auto: "Auto", off: "Off", low: "Low", medium: "Med", high: "High" };
-  $("effort-label").textContent = effortNames[effort] || effort;
-  $("effort-chip").dataset.effort = effort;
-  $("effort-chip").title = `Thinking: ${effort}${EFFORT_DESC[effort] ? " — " + EFFORT_DESC[effort] : ""}`;
-  [...$("effort-menu").querySelectorAll(".pop-item")].forEach((b) => {
-    const on = b.dataset.effort === effort;
-    b.classList.toggle("active", on);
-    b.setAttribute("aria-selected", on ? "true" : "false");
-  });
+  const tag = $("model-effort-tag");
+  if (tag) {
+    const show = effort !== "auto";
+    tag.classList.toggle("hidden", !show);
+    tag.textContent = show ? (effortNames[effort] || effort) : "";
+    tag.dataset.effort = effort;
+  }
+  const desc = $("model-effort-desc");
+  if (desc) desc.textContent = EFFORT_DESC[effort] || "";
+  const menu = $("effort-menu");
+  if (menu) {
+    [...menu.querySelectorAll("[data-effort]")].forEach((b) => {
+      const on = b.dataset.effort === effort;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-checked", on ? "true" : "false");
+    });
+  }
+  updateModelChip();
   syncCockpitEffort(effort);
 }
-function closeEffortMenu() {
-  $("effort-menu").classList.add("hidden");
-  $("effort-chip").setAttribute("aria-expanded", "false");
-}
+function closeEffortMenu() {}
 function onProfile(ev) {
   if (ev.user) {
     $("user").textContent = ev.user;
@@ -4367,20 +4529,42 @@ function modelMetaText() {
   if (modelsMeta.fetched_at) parts.push("updated " + fmtAge(modelsMeta.fetched_at));
   return parts.join(" · ");
 }
+function shortModelName(displayName, modelId) {
+  let raw = String(displayName || modelId || "").trim();
+  if (!raw) return "—";
+  // Strip org/ prefix on bare slash-delimited IDs (e.g. "moonshotai/kimi-k3" -> "kimi-k3")
+  if (!/\s/.test(raw) && raw.includes("/")) {
+    raw = raw.split("/").pop() || raw;
+  }
+  // Strip leading "Vendor: " prefix from aggregator display names (e.g. "DeepSeek: DeepSeek V4.1" -> "DeepSeek V4.1")
+  const colonIdx = raw.indexOf(":");
+  if (colonIdx > 0 && colonIdx < 28) {
+    const after = raw.slice(colonIdx + 1).trim();
+    if (after.length >= 4 && !/^(free|beta|preview|latest|nitro|extended)$/i.test(after)) {
+      raw = after;
+    }
+  }
+  // Drop noisy trailing YYYYMMDD date stamps or ":free" suffixes in the compact chip
+  raw = raw
+    .replace(/-(?:20\d{6}|20\d{2}-\d{2}-\d{2})$/, "")
+    .replace(/\s*\(free\)\s*$/i, "")
+    .replace(/:free$/i, "")
+    .trim();
+  return raw || String(modelId || "—");
+}
 function updateModelChip() {
   const entry = modelCatalog.find((m) => m.id === activeModel);
-  const label = (entry && entry.display_name) ? entry.display_name : activeModel;
-  $("model-name").textContent = label || "—";
-  const idHint = (entry && entry.display_name && entry.display_name !== activeModel) ? `${entry.display_name} (${activeModel})` : activeModel;
-  $("model-chip").title = (idHint ? idHint + " — " : "") + modelMetaText();
-  $("model-refresh").title = "Refresh models (" + modelMetaText() + ")";
+  const fullLabel = (entry && entry.display_name) ? entry.display_name : activeModel;
+  const compact = shortModelName(entry?.display_name, activeModel);
+  if ($("model-name")) $("model-name").textContent = compact || "—";
+  const idHint = (entry && entry.display_name && entry.display_name !== activeModel) ? `${entry.display_name} (${activeModel})` : fullLabel;
+  const effortHint = activeEffort && activeEffort !== "auto" ? ` · Thinking: ${activeEffort}` : "";
+  if ($("model-chip")) $("model-chip").title = (idHint ? idHint + effortHint + " — " : "") + modelMetaText();
   const metaEl = $("model-meta");
   if (metaEl) metaEl.textContent = modelMetaText();
 }
 function setRefreshing(on) {
   refreshingModels = on;
-  $("model-refresh").classList.toggle("spinning", on);
-  $("model-refresh").disabled = on;
   const btn = $("model-modal-refresh");
   if (btn) {
     btn.disabled = on; btn.classList.toggle("spinning", on);
@@ -4403,6 +4587,8 @@ function selectModel(id) {
 }
 function openModelModal() {
   closeModeMenu();
+  closeTelPopover();
+  updateEffortUI(activeEffort || "auto");
   $("model-modal").classList.remove("hidden");
   $("model-search").value = "";
   renderModelPicker();
@@ -4824,12 +5010,17 @@ function appendTransientNote(node) {
 function renderHistoryModeBar({ bucketCount = null } = {}) {
   const host = typeof $ === "function" ? $("hist-mode-bar") : null;
   if (!host) return;
-  if (!activeSession || (historySessionMeta.totalMessages <= 0 && !historySessionMeta.isManaged)) {
+  const total = historySessionMeta.totalMessages || 0;
+  const isBucketed = historyViewMode === "day" || historyViewMode === "week";
+  if (
+    !activeSession
+    || (total <= 0 && !historySessionMeta.isManaged)
+    || (!historySessionMeta.isManaged && !isBucketed && !historySessionMeta.multiDay && total <= 20)
+  ) {
     host.classList.add("hidden");
     return;
   }
 
-  const total = historySessionMeta.totalMessages || 0;
   let infoText = "";
   if (historyViewMode === "day" && bucketCount != null) {
     infoText = currentLang === "en"
@@ -4843,7 +5034,6 @@ function renderHistoryModeBar({ bucketCount = null } = {}) {
     infoText = currentLang === "en" ? `${total} items` : `共 ${total} 条记录`;
   }
 
-  const isBucketed = historyViewMode === "day" || historyViewMode === "week";
   host.classList.remove("hidden");
 
   let inner = host.querySelector(".hist-mode-inner");
@@ -4922,6 +5112,7 @@ async function setHistoryViewMode(mode) {
     const data = await safe(`/api/sessions/${encodeURIComponent(sid)}/messages?limit=25`);
     if (!data || activeSession !== sid || gen !== historyBucketsGen) return;
     transcript.innerHTML = "";
+    transcript.classList?.toggle?.("is-bucketed", false);
     current = null;
     historyLoadedStart = Number(data.loaded_start || 0);
     historyHasOlder = Boolean(data.has_older && historyLoadedStart > 0);
@@ -4955,6 +5146,7 @@ async function loadBucketedHistory(sid, gran, { tailMessages = null, tailStart =
   historySessionMeta.totalMessages = Number(data.total_messages || 0);
   historySessionMeta.isManaged = Boolean(data.is_managed || historySessionMeta.isManaged);
   transcript.innerHTML = "";
+  transcript.classList?.toggle?.("is-bucketed", true);
   current = null;
   historyLoadedStart = 0;
   historyHasOlder = false;
@@ -5126,6 +5318,7 @@ function onResumed(ev) {
   setCompactingState(false);
   resetHistoryDays();
   transcript.innerHTML = ""; current = null;
+  transcript.classList?.toggle?.("is-bucketed", false);
   if (typeof activeQuestionCards !== "undefined") activeQuestionCards.clear();
   revokeAllBlobUrls();
   historyBucketsGen += 1;
@@ -5505,6 +5698,8 @@ function setBusy(b) {
   if (b && typeof hidePlanOverlays === "function") hidePlanOverlays();
   if (typeof refreshAllPlanCardsI18n === "function") refreshAllPlanCardsI18n();
   if (typeof updateQueueSendBtn === "function") updateQueueSendBtn();
+  const tpCompact = $("tp-compact-btn");
+  if (tpCompact) tpCompact.disabled = isCompacting || b || !activeSession;
   if (b) {
     dismissedTabsThisTurn.clear();
   }
@@ -5980,6 +6175,7 @@ function selectConversation(id, workspace, fresh = false) {
   if (input.value) input.style.height = Math.min(input.scrollHeight, 220) + "px";
   renderAttachments();
   renderQueueTray();
+  if (typeof updateTopSessionTitle === "function") updateTopSessionTitle();
 }
 window.addEventListener("pagehide", saveDraft);
 function currentQueueKey() { return activeSession || "__new__"; }
@@ -6214,21 +6410,14 @@ $("mode-chip").addEventListener("click", (e) => {
     if (m && m !== activeMode) { updateModeUI(m); send({ type: "set_mode", mode: m }); }
   });
 });
-$("effort-chip").addEventListener("click", (e) => {
-  e.stopPropagation();
-  closeModeMenu();
-  const open = $("effort-menu").classList.toggle("hidden") === false;
-  $("effort-chip").setAttribute("aria-expanded", open ? "true" : "false");
-});
-[...$("effort-menu").querySelectorAll(".pop-item")].forEach((b) => {
+[...($("effort-menu")?.querySelectorAll("[data-effort]") || [])].forEach((b) => {
   b.addEventListener("click", () => {
-    const ef = b.dataset.effort; closeEffortMenu();
+    const ef = b.dataset.effort;
     if (ef && ef !== activeEffort) { updateEffortUI(ef); send({ type: "set_effort", effort: ef }); }
   });
 });
 document.addEventListener("click", (e) => {
   if (!$("mode-wrap").contains(e.target)) closeModeMenu();
-  if (!$("effort-wrap").contains(e.target)) closeEffortMenu();
   if (!$("composer").contains(e.target)) hideSlashMenu();
 });
 document.addEventListener("keydown", (e) => {
@@ -6322,8 +6511,7 @@ document.addEventListener("keydown", (e) => {
     if (typeof hidePlanOverlays === "function") hidePlanOverlays();
   }
 });
-$("model-chip").addEventListener("click", openModelModal);
-$("model-refresh").addEventListener("click", triggerModelRefresh);
+$("model-chip").addEventListener("click", () => { closeTelPopover(); openModelModal(); });
 $("model-modal-refresh").addEventListener("click", triggerModelRefresh);
 $("model-close").addEventListener("click", () => $("model-modal").classList.add("hidden"));
 $("model-modal").addEventListener("click", (e) => { if (e.target === $("model-modal")) $("model-modal").classList.add("hidden"); });
@@ -6627,6 +6815,43 @@ document.querySelector(".insp-tabs")?.addEventListener("wheel", (e) => {
   }
 }, { passive: false });
 
+function updateTopSessionTitle() {
+  const node = $("top-session-title");
+  if (!node) return;
+  if (!activeSession) {
+    node.textContent = "";
+    node.title = "";
+    node.classList.add("hidden");
+    node.classList.remove("is-renamable");
+    return;
+  }
+  const activeLi = [...($("sessions")?.querySelectorAll("li.session") || [])].find((li) => li._id === activeSession);
+  const titleText = activeLi?.querySelector(".title")?.textContent?.trim()
+    || managedSessions.get(activeSession)?.title
+    || "";
+  if (!titleText) {
+    node.classList.add("hidden");
+    node.classList.remove("is-renamable");
+    return;
+  }
+  node.textContent = titleText;
+  const isManaged = managedSessions.has(activeSession);
+  node.classList.toggle("is-renamable", Boolean(activeLi && !isManaged));
+  node.title = isManaged
+    ? titleText
+    : `${titleText}${currentLang === "en" ? " — click to rename" : " — 点击重命名"}`;
+  node.classList.remove("hidden");
+}
+$("top-session-title")?.addEventListener("click", () => {
+  if (!activeSession || managedSessions.has(activeSession)) return;
+  const activeLi = [...($("sessions")?.querySelectorAll("li.session") || [])].find((li) => li._id === activeSession);
+  const renBtn = activeLi?.querySelector('.s-acts button:not(.danger)');
+  if (renBtn) {
+    if ($("app")?.classList.contains("side-collapsed")) $("toggle-sidebar")?.click();
+    renBtn.click();
+  }
+});
+
 function highlight() {
   $("sessions").querySelectorAll("li.session").forEach((li) => {
     li.classList.toggle("active", li._id === activeSession);
@@ -6655,6 +6880,7 @@ function highlight() {
     det.classList.toggle("grp-unread", anyUnread);
     det.classList.toggle("grp-running", anyRun);
   });
+  updateTopSessionTitle();
   applySessionFilter();
 }
 

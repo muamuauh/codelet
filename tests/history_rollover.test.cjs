@@ -206,3 +206,14 @@ test('appendTransientNote does not create a fake today bucket on past-day sessio
   assert.equal(ctx.historyDays.get('2026-12-03').totals.count, 1);
 });
 
+test('shortModelName strips vendor prefixes, org paths and noisy suffixes', () => {
+  const ctx = vm.createContext({});
+  vm.runInContext(app.slice(app.indexOf('function shortModelName('), app.indexOf('function updateModelChip(')), ctx);
+  assert.equal(ctx.shortModelName('DeepSeek: DeepSeek V4.1', 'deepseek/deepseek-v4.1'), 'DeepSeek V4.1');
+  assert.equal(ctx.shortModelName('Anthropic: Claude Sonnet 4.6', 'anthropic/claude-sonnet-4-6'), 'Claude Sonnet 4.6');
+  assert.equal(ctx.shortModelName('', 'moonshotai/kimi-k3'), 'kimi-k3');
+  assert.equal(ctx.shortModelName('', 'claude-sonnet-4-5-20250929'), 'claude-sonnet-4-5');
+  assert.equal(ctx.shortModelName('OpenAI: GPT-5 (free)', 'openai/gpt-5:free'), 'GPT-5');
+});
+
+
