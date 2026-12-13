@@ -216,4 +216,23 @@ test('shortModelName strips vendor prefixes, org paths and noisy suffixes', () =
   assert.equal(ctx.shortModelName('OpenAI: GPT-5 (free)', 'openai/gpt-5:free'), 'GPT-5');
 });
 
+test('fmtMs formats durations across ms, s, m s, h m and d h without rollover glitches', () => {
+  const ctx = vm.createContext({});
+  vm.runInContext(app.slice(app.indexOf('function fmtMs('), app.indexOf('const fmtUsd =')), ctx);
+  assert.equal(ctx.fmtMs(null), '—');
+  assert.equal(ctx.fmtMs(0), '0ms');
+  assert.equal(ctx.fmtMs(420), '420ms');
+  assert.equal(ctx.fmtMs(999.6), '1.0s');
+  assert.equal(ctx.fmtMs(5534), '5.5s');
+  assert.equal(ctx.fmtMs(13563), '13.6s');
+  assert.equal(ctx.fmtMs(59950), '1m 00s');
+  assert.equal(ctx.fmtMs(80406), '1m 20s');
+  assert.equal(ctx.fmtMs(241953), '4m 02s');
+  assert.equal(ctx.fmtMs(3599500), '1h 00m');
+  assert.equal(ctx.fmtMs(5400000), '1h 30m');
+  assert.equal(ctx.fmtMs(86370000), '1d 00h');
+  assert.equal(ctx.fmtMs(90000000), '1d 01h');
+});
+
+
 

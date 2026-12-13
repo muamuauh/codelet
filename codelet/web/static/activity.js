@@ -19,7 +19,21 @@ const Activity = (() => {
   };
   const formatTime = ts => ts ? new Date(ts * 1000).toLocaleString() : "—";
   const pct = ratio => ratio == null ? "—" : Math.round(ratio * 100) + "%";
-  const ms = value => value == null ? "—" : Math.round(value) + " ms";
+  const ms = value => {
+    if (typeof fmtMs === "function") return fmtMs(value);
+    if (value == null) return "—";
+    const v = Math.max(0, Number(value));
+    if (!Number.isFinite(v)) return "—";
+    if (Math.round(v) < 1000) return Math.round(v) + "ms";
+    const s = v / 1000;
+    if (s < 59.95) return s.toFixed(1) + "s";
+    const ts = Math.round(s);
+    if (ts < 3600) return `${Math.floor(ts / 60)}m ${String(ts % 60).padStart(2, "0")}s`;
+    const tm = Math.round(ts / 60);
+    if (tm < 1440) return `${Math.floor(tm / 60)}h ${String(tm % 60).padStart(2, "0")}m`;
+    const th = Math.round(tm / 60);
+    return `${Math.floor(th / 24)}d ${String(th % 24).padStart(2, "0")}h`;
+  };
   const money = (cost, source) => cost == null || source === "none" ? tr("未知","Unknown") :
     fmtCostWithBasis(cost, source) + " " + costBasisLabel(source || "estimate");
   const note = text => el("p", "ac-note", text);

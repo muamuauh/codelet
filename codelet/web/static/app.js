@@ -614,10 +614,31 @@ const fmtCompact = (n) => {
   if (n >= 1e3) return (n / 1e3).toFixed(n >= 1e5 ? 0 : 1) + "K";
   return String(Math.round(n));
 };
-const fmtMs = (ms) => {
+function fmtMs(ms) {
   if (ms == null) return "—";
-  return ms >= 1000 ? (ms / 1000).toFixed(2) + "s" : Math.round(ms) + "ms";
-};
+  const v = Number(ms);
+  if (!Number.isFinite(v)) return "—";
+  const clamped = Math.max(0, v);
+  if (Math.round(clamped) < 1000) return Math.round(clamped) + "ms";
+  const sec = clamped / 1000;
+  if (sec < 59.95) return sec.toFixed(1) + "s";
+  const totalSec = Math.round(sec);
+  if (totalSec < 3600) {
+    const m = Math.floor(totalSec / 60);
+    const s = totalSec % 60;
+    return `${m}m ${String(s).padStart(2, "0")}s`;
+  }
+  const totalMin = Math.round(totalSec / 60);
+  if (totalMin < 1440) {
+    const h = Math.floor(totalMin / 60);
+    const m = totalMin % 60;
+    return `${h}h ${String(m).padStart(2, "0")}m`;
+  }
+  const totalHours = Math.round(totalMin / 60);
+  const d = Math.floor(totalHours / 24);
+  const h = totalHours % 24;
+  return `${d}d ${String(h).padStart(2, "0")}h`;
+}
 const fmtUsd = (v) => (v == null ? "n/a" : "$" + Number(v).toFixed(v >= 1 ? 2 : 4));
 const atBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 24;
 let autoFollow = true;
@@ -3652,8 +3673,9 @@ function renderTrendChart(series) {
   const vals = series.map((d) => Number(d[key] || 0));
   const maxV = Math.max(1, ...vals);
   const lastV = vals[vals.length - 1];
-  $("ckChartMax").textContent = `max ${maxV.toFixed(1)} ${unit}`;
-  $("ckChartSum").textContent = `latest ${lastV.toFixed(1)} ${unit}`;
+  const fmtChartVal = (v) => cockpitChartTab === "latency" ? fmtMs(v * 1000) : `${v.toFixed(1)} ${unit}`;
+  $("ckChartMax").textContent = `max ${fmtChartVal(maxV)}`;
+  $("ckChartSum").textContent = `latest ${fmtChartVal(lastV)}`;
 
   const W = 320, H = 96, padT = 22, padB = 8, padX = 8;
   const stepX = vals.length > 1 ? (W - padX * 2) / (vals.length - 1) : 0;
@@ -4482,16 +4504,22 @@ function fmtClockTime(raw) {
   return sameDay ? hms : `${_pad2(d.getMonth() + 1)}-${_pad2(d.getDate())} ${hms}`;
 }
 function fmtDurationMs(ms, live = false) {
-  const sec = Math.max(0, ms / 1000);
+  if (!live) return fmtMs(ms);
+  const sec = Math.max(0, Math.floor(Number(ms || 0) / 1000));
+  if (sec >= 86400) {
+    const d = Math.floor(sec / 86400);
+    const h = Math.floor((sec % 86400) / 3600);
+    return `${d}d ${_pad2(h)}h`;
+  }
   if (sec >= 3600) {
     const h = Math.floor(sec / 3600);
     const m = Math.floor((sec % 3600) / 60);
     return `${h}h ${_pad2(m)}m`;
   }
   if (sec >= 60) {
-    return `${Math.floor(sec / 60)}m ${_pad2(Math.floor(sec % 60))}s`;
+    return `${Math.floor(sec / 60)}m ${_pad2(sec % 60)}s`;
   }
-  return live ? `${Math.floor(sec)}s` : `${Math.max(0.1, sec).toFixed(1)}s`;
+  return `${sec}s`;
 }
 function fmtLiveElapsed(startedMs) {
   if (!startedMs) return currentLang === "en" ? "running" : "运行中";
@@ -8459,7 +8487,7 @@ $("st-jev-test")?.addEventListener("click", async () => {
     });
     const out = await res.json();
     if (out && out.ok) {
-      setJevFeedback(`连接成功 · 协议 ${out.protocol} · 延迟 ${out.latency_ms} ms（判定：${out.value}，置信度 ${Math.round((out.confidence || 0) * 100)}%）`, "ok");
+      setJevFeedback(`连接成功 · 协议 ${out.protocol} · 延迟 ${fmtMs(out.latency_ms)}（判定：${out.value}，置信度 ${Math.round((out.confidence || 0) * 100)}%）`, "ok");
     } else {
       setJevFeedback((out && out.error) || "连接失败，请检查配置。", "err");
     }

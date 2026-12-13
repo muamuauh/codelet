@@ -137,6 +137,26 @@ class RichSink:
         pass
 
 
+def _fmt_duration_ms(ms: float | int | None) -> str:
+    """Format a millisecond duration into human-readable ms / s / m s / h m / d h."""
+    if ms is None:
+        return "—"
+    v = max(0.0, float(ms))
+    if round(v) < 1000:
+        return f"{round(v)}ms"
+    sec = v / 1000.0
+    if sec < 59.95:
+        return f"{sec:.1f}s"
+    total_sec = round(sec)
+    if total_sec < 3600:
+        return f"{total_sec // 60}m {total_sec % 60:02d}s"
+    total_min = round(total_sec / 60.0)
+    if total_min < 1440:
+        return f"{total_min // 60}h {total_min % 60:02d}m"
+    total_hours = round(total_min / 60.0)
+    return f"{total_hours // 24}d {total_hours % 24:02d}h"
+
+
 class PromptBlocked(RuntimeError):
     """Raised when a UserPromptSubmit hook rejects the input."""
 
@@ -619,6 +639,7 @@ class AgentLoop:
                             self.last_ran_tests = True
                             if self.report:
                                 self.report.verify("verify", vres.ok, redact(vres.output or ""), vres.duration_ms)
+                            dur_text = _fmt_duration_ms(vres.duration_ms)
                             self.autonomy_audit.record(
                                 kind="verify",
                                 tool="verify",
@@ -626,11 +647,11 @@ class AgentLoop:
                                 risk="low",
                                 source="verify_before_finish",
                                 reason=f"{'通过' if vres.ok else f'失败 (rc={vres.exit_code})'}: {vcmd}",
-                                detail=f"{vres.duration_ms}ms",
+                                detail=dur_text,
                             )
                             if vres.ok:
                                 verify_passed = True
-                                self._sink.notice(f"✅ 验收通过（{vcmd} · {vres.duration_ms}ms）", level="dim")
+                                self._sink.notice(f"✅ 验收通过（{vcmd} · {dur_text}）", level="dim")
                                 break
                             if verify_retries < auto_cfg.verify_max_retries:
                                 cur_turn_cost = max(0.0, float(getattr(self.telemetry.cumulative, "cost_usd", 0.0) or 0.0) - turn_cost_start)
