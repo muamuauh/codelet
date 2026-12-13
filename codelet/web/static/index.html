@@ -1155,7 +1155,7 @@
             <details class="st-sec st-sec-collapsible" data-st-sec="subagent" open>
               <summary class="st-sec-title st-sec-sum">
                 <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
-                <span data-i18n="st.gen.subagent_sec">子代理 (SubAgent) 运行参数</span>
+                <span data-i18n="st.gen.subagent_sec">子代理运行参数</span>
               </summary>
               <div class="st-sec-body">
               <div class="st-grid">
@@ -1188,7 +1188,7 @@
             <details class="st-sec st-sec-collapsible" data-st-sec="cost" open>
               <summary class="st-sec-title st-sec-sum">
                 <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
-                <span data-i18n="st.gen.cost_sec">花费与模型路由 (Cost &amp; Model Routing)</span>
+                <span data-i18n="st.gen.cost_sec">花费与模型路由</span>
               </summary>
               <div class="st-sec-body">
               <datalist id="st-model-datalist"></datalist>
@@ -1217,7 +1217,7 @@
             <details class="st-sec st-sec-collapsible" data-st-sec="sandbox" open>
               <summary class="st-sec-title st-sec-sum">
                 <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
-                <span>安全与沙盒 (OS Sandbox · 免 Docker)</span>
+                <span>安全与沙盒</span>
               </summary>
               <div class="st-sec-body">
               <div class="st-grid">
@@ -1230,7 +1230,7 @@
                   </div>
                 </div>
                 <div class="st-field">
-                  <label class="st-lbl" for="st-sbx-backend">执行后端 (Backend)</label>
+                  <label class="st-lbl" for="st-sbx-backend">执行后端</label>
                   <select id="st-sbx-backend" class="st-input">
                     <option value="auto">自动选择（推荐 · 优先本机原生）</option>
                     <option value="native">本机原生（Windows 受限令牌 / Linux bwrap / macOS）</option>
@@ -1276,8 +1276,7 @@
             <details class="st-sec st-sec-collapsible" data-st-sec="ws-profile">
               <summary class="st-sec-title st-sec-sum">
                 <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
-                <span>当前工作区安全与环境轮廓（Workspace Profile）</span>
-                <span id="st-wsp-name" class="ck-src-pill mono" style="margin-left:auto;"></span>
+                <span>当前工作区安全与环境轮廓</span>
               </summary>
               <div class="st-sec-body">
                 <div class="st-hint">针对当前工作区覆盖专属 Python 解释器、验收命令、沙盒模式、额外放行域名与 AI 审批上限；切换工作区自动生效。</div>
@@ -1582,7 +1581,7 @@
             <details class="st-sec st-sec-collapsible" data-st-sec="auto-supervisor" open>
               <summary class="st-sec-title st-sec-sum">
                 <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
-                <span>小模型智能审批官（AI Supervisor）</span>
+                <span>小模型智能审批官</span>
               </summary>
               <div class="st-sec-body">
                 <div class="st-opt-row">
@@ -1635,7 +1634,7 @@
             <details class="st-sec st-sec-collapsible" data-st-sec="auto-checkpoint" open>
               <summary class="st-sec-title st-sec-sum">
                 <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
-                <span>自动检查点与一键回滚（Auto-Checkpoint）</span>
+                <span>自动检查点与一键回滚</span>
               </summary>
               <div class="st-sec-body">
                 <div class="st-opt-row">
@@ -1652,7 +1651,7 @@
             <details class="st-sec st-sec-collapsible" data-st-sec="auto-proactive">
               <summary class="st-sec-title st-sec-sum">
                 <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
-                <span>主动建议与过程自检（Proactive Advisor）</span>
+                <span>主动建议与过程自检</span>
               </summary>
               <div class="st-sec-body">
                 <div class="st-opt-row">
@@ -1691,7 +1690,7 @@
               </summary>
               <div class="st-sec-body">
                 <div class="st-opt-row">
-                  <div class="st-opt-info"><b>完成前强制验收闭环（Verify-Before-Finish）</b><small>本轮修改过代码后，在结束前自动执行验收命令，失败则自动进入自修循环</small></div>
+                  <div class="st-opt-info"><b>完成前强制验收闭环</b><small>本轮修改过代码后，在结束前自动执行验收命令，失败则自动进入自修循环</small></div>
                   <label class="toggle-switch"><input id="st-auto-verify-on" type="checkbox" /><span class="toggle-track"></span></label>
                 </div>
                 <div class="st-row">
@@ -1705,7 +1704,7 @@
                   </label>
                 </div>
                 <div class="st-opt-row">
-                  <div class="st-opt-info"><b>后台自主目标任务（Goal Runs）</b><small>允许下发带费用/轮次预算的后台自主目标任务，推进到底或在需拍板时通知你</small></div>
+                  <div class="st-opt-info"><b>后台自主目标任务</b><small>允许下发带费用/轮次预算的后台自主目标任务，推进到底或在需拍板时通知你</small></div>
                   <label class="toggle-switch"><input id="st-auto-goals-on" type="checkbox" /><span class="toggle-track"></span></label>
                 </div>
                 <div class="st-row">
@@ -1723,15 +1722,15 @@
                   <label class="toggle-switch"><input id="st-auto-audit-on" type="checkbox" checked /><span class="toggle-track"></span></label>
                 </div>
                 <div class="st-opt-row">
-                  <div class="st-opt-info"><b>会话后静默复盘（Auto-Reflect）</b><small>复杂任务或踩坑解决后由小模型异步提炼候选经验卡 / 偏好记忆，一键确认入库</small></div>
+                  <div class="st-opt-info"><b>会话后静默复盘</b><small>复杂任务或踩坑解决后由小模型异步提炼候选经验卡 / 偏好记忆，一键确认入库</small></div>
                   <label class="toggle-switch"><input id="st-auto-reflect-on" type="checkbox" /><span class="toggle-track"></span></label>
                 </div>
                 <div class="st-opt-row">
-                  <div class="st-opt-info"><b>事件驱动观察器与静默预研（Watchers）</b><small>监听指定日志文件报错或分支变动，先在后台只读预研并推送带操作按钮的诊断卡</small></div>
+                  <div class="st-opt-info"><b>事件驱动观察器与静默预研</b><small>监听指定日志文件报错或分支变动，先在后台只读预研并推送带操作按钮的诊断卡</small></div>
                   <label class="toggle-switch"><input id="st-auto-watch-on" type="checkbox" /><span class="toggle-track"></span></label>
                 </div>
                 <div id="st-auto-watchers-box" class="st-auto-subbox">
-                  <div class="st-auto-subhead"><span>观察器规则（Phase 4 可视化管理）</span><button id="st-auto-watch-add" class="btn ghost sm" type="button">+ 添加观察器</button></div>
+                  <div class="st-auto-subhead"><span>观察器规则</span><button id="st-auto-watch-add" class="btn ghost sm" type="button">+ 添加观察器</button></div>
                   <div id="st-auto-watch-form" class="sched-form hidden">
                     <input id="st-w-name" class="st-input" type="text" placeholder="观察器名称（如：应用报错监控）" />
                     <div class="st-row">

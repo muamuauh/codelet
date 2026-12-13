@@ -227,7 +227,7 @@ const I18N = {
     "st.gen.max_ctx_msgs": "上下文消息条数上限 (max_context_messages)",
     "st.gen.cache_ttl": "模型目录缓存时间（秒）",
     "st.gen.auto_refresh": "启动及缓存过期后自动从接口拉取模型列表 (models_auto_refresh)",
-    "st.gen.subagent_sec": "子代理 (SubAgent) 运行参数",
+    "st.gen.subagent_sec": "子代理运行参数",
     "st.gen.sub_turns": "子代理最大工具步数 (subagent_max_turns)",
     "st.gen.sub_depth": "子代理最大嵌套深度 (subagent_max_depth)",
     "st.gen.sub_summary": "子代理返回摘要上限字符数 (subagent_max_summary_chars)",
@@ -323,7 +323,7 @@ const I18N = {
     "st.gen.effort_low": "Low（推荐，省花费）",
     "st.gen.effort_off": "Off（关闭思考）",
     "st.gen.effort_auto": "Auto（模型默认）",
-    "st.gen.cost_sec": "花费与模型路由 (Cost & Model Routing)",
+    "st.gen.cost_sec": "花费与模型路由",
     "st.gen.compact_model": "压缩摘要模型 (compact_model)",
     "st.gen.sub_model": "子代理模型 (subagent_model)",
     "st.gen.aux_model": "辅助轻量模型 (aux_model)",
@@ -8286,6 +8286,7 @@ async function openSettingsModal(initialTab = null, pluginName = null) {
   setSettingsFeedback("");
   setGeneralFeedback("");
   setPluginFeedback("");
+  if (typeof loadWorkspaceProfileSettings === "function") loadWorkspaceProfileSettings();
   const api = desktopApi();
   const note = $("st-security-note");
   if (api && typeof api.getVaultInfo === "function") {
@@ -11579,7 +11580,6 @@ async function loadWorkspaceProfileSettings() {
   try {
     const r = await (await workspaceFetch("/api/workspace/profile")).json();
     if (!r || !r.ok) return;
-    if ($("st-wsp-name")) $("st-wsp-name").textContent = r.workspace_name || "";
     const p = r.profile || {};
     if ($("st-wsp-python")) $("st-wsp-python").value = p.python_path || "";
     if ($("st-wsp-verify")) $("st-wsp-verify").value = p.verify_command || "";
@@ -11608,8 +11608,7 @@ $("st-wsp-save")?.addEventListener("click", async () => {
     if (fb) fb.textContent = "✕ 保存失败: " + err.message;
   }
 });
-// Load workspace profile whenever Settings Center opens & pull inbox badge on boot
-$("settings-btn")?.addEventListener("click", () => { loadWorkspaceProfileSettings(); });
+// Pull inbox badge on boot
 setTimeout(() => refreshAutonomyInbox({ silent: true }), 1200);
 
 Activity.init();
