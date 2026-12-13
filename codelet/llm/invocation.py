@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import random
 import threading
 import time
@@ -60,8 +61,14 @@ async def invoke_model(
             if streaming and sink.wants_stream:
                 response, printed = await _stream(chat, sink, wait_first)
             else:
+                control = StreamControl()
                 try:
-                    response, printed = await asyncio.to_thread(chat), False
+                    response, printed = await asyncio.to_thread(control.run, chat), False
+                except asyncio.CancelledError:
+                    control.stopped.set()
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(control.stop)
+                    raise
                 except Exception as exc:
                     raise ModelFailure(exc) from exc
             break
@@ -91,7 +98,12 @@ async def _stream(
         while not slots.acquire(timeout=0.05):
             control.check()
         control.check()
-        loop.call_soon_threadsafe(queue.put_nowait, (kind, delta))
+        if loop.is_closed():
+            raise asyncio.CancelledError
+        try:
+            loop.call_soon_threadsafe(queue.put_nowait, (kind, delta))
+        except RuntimeError:
+            raise asyncio.CancelledError from None
 
     def on_text(delta: str) -> None:
         publish("text", delta)
@@ -103,13 +115,16 @@ async def _stream(
         try:
             return await asyncio.to_thread(control.run, chat, on_text, on_reasoning)
         finally:
-            loop.call_soon_threadsafe(queue.put_nowait, None)  # end sentinel
+            if not loop.is_closed():
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(queue.put_nowait, None)  # end sentinel
 
     task = asyncio.create_task(call())
+    printed_text = False
+    stream_ended = False
 
     try:
         first = await wait_first(queue)
-        printed_text = False
         parts: list[str] = []
         emit_reasoning = getattr(sink, "reasoning_delta", None)
 
@@ -141,16 +156,24 @@ async def _stream(
                     await asyncio.sleep(0)
         if printed_text:
             sink.stream_end()
+            stream_ended = True
 
         try:
             response = await task
         except Exception as exc:
             raise ModelFailure(exc, "".join(parts), emitted=first is not None) from exc
     finally:
+        if printed_text and not stream_ended:
+            with contextlib.suppress(Exception):
+                sink.stream_end()
+            stream_ended = True
         if not task.done():
             control.stopped.set()
             # Closing a synchronous SDK stream may block on transport cleanup.
             closer = asyncio.create_task(asyncio.to_thread(control.stop))
             task.cancel()
             await asyncio.gather(task, closer, return_exceptions=True)
+        elif not task.cancelled():
+            with contextlib.suppress(Exception):
+                task.exception()
     return response, printed_text

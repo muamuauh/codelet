@@ -62,8 +62,22 @@ class FileWriteTool(Tool):
         except (OSError, UnicodeError):
             old = None
         try:
+            import os
+            import tempfile
+            from ..persistence.session import replace_with_retry
+
             filepath.parent.mkdir(parents=True, exist_ok=True)
-            filepath.write_text(content, encoding="utf-8")
+            fd, tmp = tempfile.mkstemp(prefix=f".{filepath.name}.", suffix=".tmp", dir=str(filepath.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+                replace_with_retry(tmp, filepath)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
             return ToolResult(output=f"Wrote {len(content)} chars to {filepath}",
                               line_changes=count_line_changes(old, content) if old is not None else None)
         except Exception as exc:

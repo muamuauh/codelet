@@ -383,10 +383,23 @@ class AgentLoop:
                 return result
         except asyncio.CancelledError:
             status = "cancelled"
+            self.last_stop_reason = "cancelled"
+            raise
+        except Exception:
+            status = "error"
+            self.last_stop_reason = "error"
             raise
         finally:
             _ws.reset(token)
             report.finish(self, status)
+            if status in ("cancelled", "error"):
+                # Keep `last_turn_cost_usd` / transient fields consistent with TurnReport
+                # when a multi-step turn aborts mid-loop.
+                if report.data.get("cost_usd") is not None:
+                    self.last_turn_cost_usd = round(max(0.0, float(report.data["cost_usd"])), 6)
+                self._turn_transient_note = ""
+                self._turn_todo_reminder = None
+                self._turn_user_idx = None
             self.reports.append(report.data)
             del self.reports[:-TURN_LIMIT]
             self.report = None
@@ -940,6 +953,7 @@ class AgentLoop:
         self.rebuild_system_prompt()
         return True, f"enabled plugin '{name}'"
 
+    @_in_workspace
     def unmount_plugin(self, name: str) -> list[str]:
         """Hot-unmount a plugin in place via its reversible `PluginHandle.dispose()`,
         cascade-unmounting any active plugins that depend on it."""
@@ -1201,6 +1215,7 @@ class AgentLoop:
             for p in self._applied_plugins.panels.values()
         ]
 
+    @_in_workspace
     def render_panel(self, panel_id: str, params: dict[str, Any] | None = None) -> dict[str, Any] | None:
         """Invoke a plugin panel's `render()` callback and return its payload.
 
@@ -1270,6 +1285,7 @@ class AgentLoop:
                 return decision
         return None
 
+    @_in_workspace
     def run_command(self, name: str, args: str = "") -> str | None:
         """Run a plugin-registered slash command; returns its status string, or
         None if no such command. The result is shown to the user, not the model."""
@@ -1493,11 +1509,20 @@ class AgentLoop:
         else:
             msgs.append({"role": "user", "content": question})
 
+        from .llm.cancellation import StreamControl
+
         loop = asyncio.get_running_loop()
         queue: "asyncio.Queue[str | None]" = asyncio.Queue()
+        control = StreamControl()
 
         def _delta(d: str) -> None:
-            loop.call_soon_threadsafe(queue.put_nowait, d)
+            control.check()
+            if loop.is_closed():
+                raise asyncio.CancelledError
+            try:
+                loop.call_soon_threadsafe(queue.put_nowait, d)
+            except RuntimeError:
+                raise asyncio.CancelledError from None
 
         btw_model = (str(getattr(self.config, "aux_model", "") or "").strip() if not images else "") or self.config.model
 
@@ -1524,26 +1549,44 @@ class AgentLoop:
             return resp
 
         if on_text is None:
-            response = await asyncio.to_thread(_call)
+            try:
+                response = await asyncio.to_thread(control.run, _call)
+            except asyncio.CancelledError:
+                control.stopped.set()
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(control.stop)
+                raise
             if response.usage:
                 self.telemetry.record_aux(btw_model, response.usage, "btw")
             return "\n".join(response.text_blocks).strip()
 
         def _call_wrapped() -> LLMResponse:
             try:
-                return _call()
+                return control.run(_call)
             finally:
-                loop.call_soon_threadsafe(queue.put_nowait, None)
+                if not loop.is_closed():
+                    with contextlib.suppress(RuntimeError):
+                        loop.call_soon_threadsafe(queue.put_nowait, None)
 
         task = asyncio.create_task(asyncio.to_thread(_call_wrapped))
         got_any = False
-        while True:
-            item = await queue.get()
-            if item is None:
-                break
-            got_any = True
-            on_text(item)
-        response = await task
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                got_any = True
+                on_text(item)
+            response = await task
+        finally:
+            if not task.done():
+                control.stopped.set()
+                closer = asyncio.create_task(asyncio.to_thread(control.stop))
+                task.cancel()
+                await asyncio.gather(task, closer, return_exceptions=True)
+            elif not task.cancelled():
+                with contextlib.suppress(Exception):
+                    task.exception()
         text = "\n".join(response.text_blocks).strip()
         if not got_any and text:
             on_text(text)
@@ -1648,39 +1691,46 @@ class AgentLoop:
     async def _exec_with_middleware(self, name: str, tool: Any, tool_input: dict[str, Any], *, call_id: str = "") -> ToolResult:
         """Run tool.aexecute through the plugin `wrap_tool` middleware chain."""
         async def base() -> ToolResult:
+            pre_st = None
             if name == "read_file":
                 key = self._read_cache_key(tool_input)
+                if key is not None:
+                    try:
+                        pre_st = Path(key[0]).stat()
+                    except OSError:
+                        pre_st = None
                 if key is not None and key in self._read_file_cache:
                     cached_mtime, cached_size, previous_id, digest = self._read_file_cache[key]
-                    try:
-                        st = Path(key[0]).stat()
-                        if (
-                            st.st_mtime_ns == cached_mtime
-                            and st.st_size == cached_size
-                            and self._is_read_still_in_context(previous_id, digest)
-                        ):
-                            return ToolResult(
-                                output=(
-                                    f"[unchanged since earlier read in this session — "
-                                    f"content of `{tool_input.get('path')}` (offset={key[1]}, limit={key[2] or 'default'}) "
-                                    "is already in context above]"
-                                )
+                    if (
+                        pre_st is not None
+                        and pre_st.st_mtime_ns == cached_mtime
+                        and pre_st.st_size == cached_size
+                        and self._is_read_still_in_context(previous_id, digest)
+                    ):
+                        return ToolResult(
+                            output=(
+                                f"[unchanged since earlier read in this session — "
+                                f"content of `{tool_input.get('path')}` (offset={key[1]}, limit={key[2] or 'default'}) "
+                                "is already in context above]"
                             )
-                    except OSError:
+                        )
+                    if pre_st is None:
                         self._read_file_cache.pop(key, None)
 
             res = await tool.aexecute(tool_input)
 
             if name == "read_file" and not res.is_error:
                 key = self._read_cache_key(tool_input)
-                if call_id and key is not None and len(res.output or "") >= 200:
+                if call_id and key is not None and pre_st is not None and len(res.output or "") >= 200:
                     try:
-                        st = Path(key[0]).stat()
-                        digest = hashlib.sha256(res.output.encode()).digest()
-                        self._read_file_cache[key] = (st.st_mtime_ns, st.st_size, call_id, digest)
-                        if len(self._read_file_cache) > 128:
-                            oldest = next(iter(self._read_file_cache))
-                            self._read_file_cache.pop(oldest, None)
+                        post_st = Path(key[0]).stat()
+                        # Only cache when the file did not change during the read (prevents stale cache poisoning).
+                        if post_st.st_mtime_ns == pre_st.st_mtime_ns and post_st.st_size == pre_st.st_size:
+                            digest = hashlib.sha256(res.output.encode()).digest()
+                            self._read_file_cache[key] = (post_st.st_mtime_ns, post_st.st_size, call_id, digest)
+                            if len(self._read_file_cache) > 128:
+                                oldest = next(iter(self._read_file_cache))
+                                self._read_file_cache.pop(oldest, None)
                     except OSError:
                         pass
             elif name in ("write_file", "edit_file") and not res.is_error:
@@ -1699,9 +1749,32 @@ class AgentLoop:
         return _c
 
     async def _call_llm(self) -> tuple[LLMResponse, bool]:
+        if "_chat_blocking" in self.__dict__:
+            # Preserve test stubs that replace `agent._chat_blocking` on bare instances.
+            response, streamed = await invoke_model(
+                self._chat_blocking, self._sink, streaming=self._stream, wait_first=self._spin_until_first_token,
+            )
+            self._record_usage(response)
+            return response, streamed
+
+        # Prepare request & mutate loop/context state on the event-loop thread so
+        # worker threads only perform pure network I/O.
+        req_kwargs, meta = self._prepare_chat_request()
+
+        def _pure_chat(
+            on_text: "Callable[[str], None] | None" = None,
+            on_reasoning: "Callable[[str], None] | None" = None,
+        ) -> LLMResponse:
+            kw = dict(req_kwargs)
+            kw["on_text"] = on_text
+            if on_reasoning is not None and meta["accepts_reasoning"]:
+                kw["on_reasoning"] = on_reasoning
+            return self.client.chat(**kw)
+
         response, streamed = await invoke_model(
-            self._chat_blocking, self._sink, streaming=self._stream, wait_first=self._spin_until_first_token,
+            _pure_chat, self._sink, streaming=self._stream, wait_first=self._spin_until_first_token,
         )
+        self._finalize_chat_response(response, meta)
         self._record_usage(response)
         return response, streamed
 
@@ -1836,11 +1909,8 @@ class AgentLoop:
             return api_messages
         return self._inject_ephemeral_at(api_messages, self._ephemeral_user_idx(api_messages), note)
 
-    def _chat_blocking(
-        self,
-        on_text: "Callable[[str], None] | None" = None,
-        on_reasoning: "Callable[[str], None] | None" = None,
-    ) -> LLMResponse:
+    def _prepare_chat_request(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Build provider kwargs and cache-shape metadata on the event-loop thread."""
         schemas = sorted(
             (s for s in self.registry.api_schemas()
              if s.get("name") not in self._disabled_tools),
@@ -1859,14 +1929,14 @@ class AgentLoop:
             "tools": schemas,
             "model": self.config.model,
             "max_tokens": self.config.max_tokens,
-            "on_text": on_text,
+            "on_text": None,
         }
+        accepts_reasoning = False
         # Only pass optional kwargs when the client accepts them (keeps test stubs compatible).
         try:
             sig = inspect.signature(self.client.chat)
             has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-            if on_reasoning is not None and ("on_reasoning" in sig.parameters or has_varkw):
-                kwargs["on_reasoning"] = on_reasoning
+            accepts_reasoning = "on_reasoning" in sig.parameters or has_varkw
             effort = self._turn_effort_override or getattr(self.config, "reasoning_effort", "auto")
             if effort and effort != "auto" and ("reasoning_effort" in sig.parameters or has_varkw):
                 kwargs["reasoning_effort"] = effort
@@ -1879,9 +1949,21 @@ class AgentLoop:
         shape = (self.context.compactions, self.context.cleared_results,
                  hash(kwargs["system"]), hash(json.dumps(schemas, ensure_ascii=False, default=str)))
         prev = self.telemetry.turns[-1] if self.telemetry.turns else None
-        last_shape = self._last_cache_shape
-        gap = time.time() - prev.ts if prev and prev.ts else 0
-        response = self.client.chat(**kwargs)
+        meta = {
+            "shape": shape,
+            "prev": prev,
+            "last_shape": self._last_cache_shape,
+            "gap": time.time() - prev.ts if prev and prev.ts else 0,
+            "model": kwargs["model"],
+            "accepts_reasoning": accepts_reasoning,
+        }
+        return kwargs, meta
+
+    def _finalize_chat_response(self, response: LLMResponse, meta: dict[str, Any]) -> None:
+        shape = meta["shape"]
+        last_shape = meta["last_shape"]
+        prev = meta["prev"]
+        gap = meta["gap"]
         self._last_cache_shape = shape
         if response.usage:
             changes = ("history", "results", "system", "tools")
@@ -1892,7 +1974,7 @@ class AgentLoop:
         if response.usage and response.usage.get("cache_read_tokens") == 0:
             if prev is None:
                 hint = "first_call"
-            elif prev.model and prev.model != kwargs["model"]:
+            elif prev.model and prev.model != meta["model"]:
                 hint = "model_changed"
             elif last_shape is None:
                 hint = "resumed"
@@ -1907,6 +1989,18 @@ class AgentLoop:
             else:
                 hint = "unknown"
             response.usage["cache_hint"] = hint
+
+    def _chat_blocking(
+        self,
+        on_text: "Callable[[str], None] | None" = None,
+        on_reasoning: "Callable[[str], None] | None" = None,
+    ) -> LLMResponse:
+        kwargs, meta = self._prepare_chat_request()
+        kwargs["on_text"] = on_text
+        if on_reasoning is not None and meta["accepts_reasoning"]:
+            kwargs["on_reasoning"] = on_reasoning
+        response = self.client.chat(**kwargs)
+        self._finalize_chat_response(response, meta)
         return response
 
     def _trace(self, kind: str, **fields: Any) -> None:
@@ -1984,7 +2078,8 @@ class AgentLoop:
             self.report.event(kind, tool_use_id=tool_use_id, name=args[0],
                               failed=bool(args[2]) if kind == "tool_result" else False)
         # Preserve third-party sinks that predate correlated tool events.
-        if "tool_use_id" in inspect.signature(callback).parameters:
+        sig_params = inspect.signature(callback).parameters
+        if "tool_use_id" in sig_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()):
             callback(*args, tool_use_id=tool_use_id)
         else:
             callback(*args)

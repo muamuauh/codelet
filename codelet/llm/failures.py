@@ -27,8 +27,9 @@ class ModelFailure(RuntimeError):
         self.retry_delay = None
         if emitted or partial or not (unsent or status == 429):
             return
-        headers = getattr(getattr(exc, "response", None), "headers", {})
-        if headers.get("x-should-retry") == "false" or getattr(exc, "code", "") == "insufficient_quota":
+        raw_headers = getattr(getattr(exc, "response", None), "headers", None) or {}
+        headers = {str(k).lower(): str(v) for k, v in raw_headers.items()} if hasattr(raw_headers, "items") else {}
+        if headers.get("x-should-retry", "").strip().lower() == "false" or getattr(exc, "code", "") == "insufficient_quota":
             return
         try:
             delay = float(headers.get("retry-after", 1))

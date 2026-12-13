@@ -33,12 +33,16 @@ class TurnReport:
         events.append({"kind": kind, "ms": self.elapsed(), **fields})
 
     def edit(self, path: str, lines: tuple[int, int] | None) -> None:
+        norm = str(path or "").replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        norm = norm or str(path or "")
         files = self.data["files"]
         for check in self.data["checks"]:
             check["before_edit"] = True
-        counts = files.setdefault(path, [0, 0])
+        counts = files.setdefault(norm, [0, 0])
         if counts is None or lines is None:
-            files[path] = None
+            files[norm] = None
         else:
             counts[0] += lines[0]
             counts[1] += lines[1]

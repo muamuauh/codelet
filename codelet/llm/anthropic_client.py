@@ -6,7 +6,7 @@ from typing import Any, Callable
 
 import anthropic
 
-from .cancellation import stream_items
+from .cancellation import check_cancelled, stream_items
 from .base import LLMClient, LLMResponse, ToolCall
 
 
@@ -223,11 +223,14 @@ class AnthropicClient(LLMClient):
         was_emitted: "Callable[[], bool] | None" = None,
     ) -> LLMResponse:
         try:
+            check_cancelled()
             return run_stream(cached_kwargs)
         except Exception as exc:
+            check_cancelled()
             if (was_emitted and was_emitted()) or not self._is_bad_request(exc):
                 raise
             if "thinking" in cached_kwargs:
+                check_cancelled()
                 fb_cached = {k: v for k, v in cached_kwargs.items() if k != "thinking"}
                 fb_cached["max_tokens"] = max_tokens
                 try:
@@ -235,18 +238,22 @@ class AnthropicClient(LLMClient):
                     self._thinking_unsupported.add(str(cached_kwargs.get("model") or ""))
                     return res
                 except Exception as exc_t:
+                    check_cancelled()
                     if (was_emitted and was_emitted()) or not self._is_bad_request(exc_t):
                         raise
             if cached_kwargs is not plain_kwargs:
+                check_cancelled()
                 try:
                     res = run_stream(plain_kwargs)
                     self._cache_control_unsupported = True
                     return res
                 except Exception as exc2:
+                    check_cancelled()
                     if (was_emitted and was_emitted()) or not self._is_bad_request(exc2) or "thinking" not in plain_kwargs:
                         raise
             elif "thinking" not in plain_kwargs:
                 raise
+            check_cancelled()
             fb = {k: v for k, v in plain_kwargs.items() if k != "thinking"}
             fb["max_tokens"] = max_tokens
             res = run_stream(fb)

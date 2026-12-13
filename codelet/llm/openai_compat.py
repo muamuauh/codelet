@@ -36,7 +36,7 @@ import json
 import time
 from typing import Any, Callable
 
-from .cancellation import stream_items
+from .cancellation import check_cancelled, stream_items
 from .base import LLMClient, LLMResponse, ToolCall
 
 
@@ -210,9 +210,12 @@ class OpenAICompatClient(LLMClient):
 
             r_cb = _tracked_reasoning if on_reasoning is not None else None
             use_stream_opts = not self._stream_options_unsupported
+            fallback_kw = kwargs
             try:
+                check_cancelled()
                 return self._chat_streaming(kwargs, _tracked_text, on_reasoning=r_cb, include_usage=use_stream_opts)
             except Exception as first_exc:
+                check_cancelled()
                 # If partial text/reasoning already streamed to the UI, or this is
                 # a transient network/5xx/429 error rather than a 400 param error,
                 # do NOT silently strip cache hints or duplicate output.
@@ -222,9 +225,11 @@ class OpenAICompatClient(LLMClient):
                 # If only the usage extension is rejected, preserve the exact
                 # cacheable request instead of spending retries stripping hints.
                 if use_stream_opts and "stream_options" in str(first_exc).lower():
+                    check_cancelled()
                     try:
                         res = self._chat_streaming(kwargs, _tracked_text, on_reasoning=r_cb, include_usage=False)
                     except Exception as retry_error:
+                        check_cancelled()
                         if emitted_any or not self._is_bad_request(retry_error):
                             raise
                         use_stream_opts = False
@@ -233,6 +238,7 @@ class OpenAICompatClient(LLMClient):
                         return res
                 # 1) Retry without `reasoning_effort` first while KEEPING cache hints intact.
                 if "reasoning_effort" in cur_kw:
+                    check_cancelled()
                     rejected_eff = str(cur_kw["reasoning_effort"])
                     no_eff_kw = _strip_optional(cur_kw, drop_cache_key=False, drop_cache_control=False, drop_effort=True)
                     try:
@@ -240,30 +246,36 @@ class OpenAICompatClient(LLMClient):
                         self._unsupported_efforts.add((model, rejected_eff))
                         return res
                     except Exception as exc_eff:
+                        check_cancelled()
                         if emitted_any or not self._is_bad_request(exc_eff):
                             raise
                 # 2) Independently strip prompt_cache_key (never poison Claude/Gemini cache_control).
                 if "prompt_cache_key" in cur_kw:
+                    check_cancelled()
                     cur_kw = _strip_optional(cur_kw, drop_cache_key=True, drop_cache_control=False, drop_effort=False)
                     try:
                         res = self._chat_streaming(cur_kw, _tracked_text, on_reasoning=r_cb, include_usage=use_stream_opts)
                         self._prompt_cache_key_unsupported = True
                         return res
                     except Exception as exc2:
+                        check_cancelled()
                         if emitted_any or not self._is_bad_request(exc2):
                             raise
                 # 3) Independently strip cache_control if still rejected.
                 if use_cc:
+                    check_cancelled()
                     cur_kw = _strip_optional(cur_kw, drop_cache_key=True, drop_cache_control=True, drop_effort=False)
                     try:
                         res = self._chat_streaming(cur_kw, _tracked_text, on_reasoning=r_cb, include_usage=use_stream_opts)
                         self._cache_control_unsupported = True
                         return res
                     except Exception as exc3:
+                        check_cancelled()
                         if emitted_any or not self._is_bad_request(exc3):
                             raise
                 # 4) Strip both cache hints and reasoning_effort together.
                 if "reasoning_effort" in cur_kw:
+                    check_cancelled()
                     rejected_eff = str(cur_kw["reasoning_effort"])
                     cur_kw = _strip_optional(cur_kw, drop_cache_key=True, drop_cache_control=True, drop_effort=True)
                     try:
@@ -271,27 +283,34 @@ class OpenAICompatClient(LLMClient):
                         self._unsupported_efforts.add((model, rejected_eff))
                         return res
                     except Exception as exc4:
+                        check_cancelled()
                         if emitted_any or not self._is_bad_request(exc4):
                             raise
-                # 4) Retry streaming without `stream_options` before dropping to non-streaming.
+                # 5) Retry streaming without `stream_options` before dropping to non-streaming.
                 if use_stream_opts:
+                    check_cancelled()
                     try:
                         res = self._chat_streaming(cur_kw, _tracked_text, on_reasoning=r_cb, include_usage=False)
                         self._stream_options_unsupported = True
                         return res
                     except Exception as exc5:
+                        check_cancelled()
                         if emitted_any or not self._is_bad_request(exc5):
                             raise
-                # Final fallback: non-streaming call when upstream truly forbids streaming.
-                pass
+                # Final fallback: non-streaming call using already-stripped kwargs.
+                fallback_kw = cur_kw
+        else:
+            fallback_kw = kwargs
 
+        check_cancelled()
         started = time.perf_counter()
         try:
-            response = self._client.chat.completions.create(**kwargs)
+            response = self._client.chat.completions.create(**fallback_kw)
         except Exception as first_exc:
+            check_cancelled()
             if not self._is_bad_request(first_exc):
                 raise
-            cur_kw = dict(kwargs)
+            cur_kw = dict(fallback_kw)
             response = None
             if "reasoning_effort" in cur_kw:
                 rejected_eff = str(cur_kw["reasoning_effort"])
@@ -363,7 +382,9 @@ class OpenAICompatClient(LLMClient):
         usage: dict[str, Any] = {}
         finish = ""
 
-        for chunk in stream_items(self._client.chat.completions.create(**stream_kwargs)):
+        check_cancelled()
+        stream = self._client.chat.completions.create(**stream_kwargs)
+        for chunk in stream_items(stream):
             usage_obj = getattr(chunk, "usage", None)
             if usage_obj is not None:
                 usage = self._extract_usage(usage_obj)

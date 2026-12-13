@@ -187,7 +187,21 @@ class FileEditTool(Tool):
             return ToolResult(output=err + (" No changes were written." if len(edits) > 1 else ""), is_error=True)
 
         try:
-            filepath.write_text(new_content, encoding="utf-8")
+            import os
+            import tempfile
+            from ..persistence.session import replace_with_retry
+
+            fd, tmp = tempfile.mkstemp(prefix=f".{filepath.name}.", suffix=".tmp", dir=str(filepath.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(new_content)
+                replace_with_retry(tmp, filepath)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
         except Exception as exc:
             return ToolResult(output=f"Error writing file: {exc}", is_error=True)
 
