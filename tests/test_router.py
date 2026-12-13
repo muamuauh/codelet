@@ -36,6 +36,8 @@ from codelet.tools.file_write import FileWriteTool
     ("方案已批准，请开始按计划实施，并在实现时落实以下补充意见：\n1. 针对片段：「先别改」\n评论：这里也要改", "edit"),
     ("Plan approved. Please proceed with implementing the plan step by step.", "edit"),
     ("按上述方案开始实施吧", "edit"),
+    ("帮我复盘最近的对话并自进化", "edit"),
+    ("复盘并沉淀经验卡", "edit"),
     ("优化一下", "unclear"),
     ("fix it", "unclear"),
     ("hello there", None),                                   # no signal: unrouted

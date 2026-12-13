@@ -132,7 +132,17 @@ PROMPT_SECTION = (
     "reference. Do not go looking for codelet's Python source -- the desktop build "
     "ships only compiled code, so that skill is the source of truth. To check the running "
     "codelet (API version, a plugin's effective config, what got registered), call the "
-    "read-only `plugin_info` tool instead of writing probe plugins."
+    "read-only `plugin_info` tool instead of writing probe plugins.\n\n"
+    "### Conversational review & self-evolution (`evolve_audit`)\n\n"
+    "When the user asks in natural language to review/audit recent conversations, reflect on "
+    "failures, or self-evolve (e.g. \"复盘最近的对话并自进化\", \"audit recent sessions\"), "
+    "**call the read-only `evolve_audit` tool directly** (`action='reflect'` for a full "
+    "reflection brief with error evidence + existing cards/tools, `'audit'` for metrics only, "
+    "or `'status'` for current evolved tools & experience cards). NEVER ask the user to "
+    "manually run `/evolve audit` or `/evolve reflect` in chat. After analyzing the evidence, "
+    "if the user asked to evolve and the current turn allows writes, directly record "
+    "high-signal, non-duplicate INV/DOM lessons via `experience(action='record', ...)` (or "
+    "build a reusable tool via `create_tool` when warranted) and summarize what changed."
 )
 
 
@@ -801,6 +811,106 @@ class ExperienceTool(Tool):
         return ToolResult(output=f"Error: unknown action {action!r}.", is_error=True)
 
 
+class EvolveAuditTool(Tool):
+    """Read-only tool allowing the agent to run `/evolve audit`, `/evolve reflect`,
+    and `/evolve` status inspection directly from natural-language conversation."""
+
+    read_only = True
+
+    def __init__(self, evolved_dir: Path, library: ExperienceLibrary) -> None:
+        self._dir = evolved_dir
+        self._lib = library
+
+    @property
+    def name(self) -> str:
+        return "evolve_audit"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Run session audit and self-evolution reflection directly (equivalent to "
+            "`/evolve audit`, `/evolve reflect`, and `/evolve` status). Use this whenever "
+            "the user asks to review/reflect on recent conversations or self-evolve — do "
+            "NOT ask the user to manually type `/evolve` commands. Read-only."
+        )
+
+    @property
+    def input_schema(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["reflect", "audit", "status"],
+                    "description": (
+                        "'reflect' (default): full audit + error samples + existing cards/tools "
+                        "brief for self-evolution; 'audit': metrics & error summary markdown; "
+                        "'status': list currently evolved tools and experience cards."
+                    ),
+                },
+                "recent": {
+                    "type": "integer",
+                    "description": "Number of most-recent sessions to inspect (1..100, default 10).",
+                },
+                "session_id": {
+                    "type": "string",
+                    "description": "Optional specific session ID to audit instead of recent N.",
+                },
+            },
+        }
+
+    def execute(self, params: dict[str, Any]) -> ToolResult:
+        action = str(params.get("action") or "reflect").strip().lower()
+        if action not in ("reflect", "audit", "status"):
+            return ToolResult(
+                output=f"Error: unknown action {action!r} (expected 'reflect', 'audit', or 'status').",
+                is_error=True,
+            )
+
+        files = (
+            [f for f in sorted(self._dir.glob("*.py")) if not f.name.startswith("_")]
+            if self._dir.is_dir()
+            else []
+        )
+        entries = self._lib.list_entries()
+
+        if action == "status":
+            tool_names = ", ".join(f.stem for f in files) or "(none)"
+            lines = [
+                f"Evolved tools ({len(files)}, dir={self._dir}): {tool_names}",
+                f"Experience cards ({len(entries)}):",
+            ]
+            if entries:
+                lines.extend(e.index_line() for e in entries)
+            else:
+                lines.append("(none)")
+            return ToolResult(output="\n".join(lines))
+
+        from ...session_audit import audit_recent_sessions, format_audit_markdown, format_reflect_prompt
+
+        raw_recent = params.get("recent", 10)
+        try:
+            recent = max(1, min(100, int(raw_recent)))
+        except (TypeError, ValueError):
+            recent = 10
+        session_id = str(params.get("session_id") or "").strip() or None
+
+        report = audit_recent_sessions(recent=recent, session_id=session_id)
+        if action == "audit":
+            return ToolResult(output=format_audit_markdown(report))
+
+        brief = format_reflect_prompt(report)
+        tool_names = ", ".join(f.stem for f in files) or "(none)"
+        exp_lines = "\n".join(e.index_line() for e in entries[:40]) if entries else "- (none)"
+        inventory = (
+            "\n\n---\n"
+            "### Current Self-Evolution Inventory (avoid duplicates)\n"
+            f"- **Evolved tools ({len(files)})**: {tool_names}\n"
+            f"- **Existing experience cards ({len(entries)})**:\n{exp_lines}"
+        )
+        return ToolResult(output=brief + inventory)
+
+
 class EvolvePlugin:
     name = "evolve"
 
@@ -816,6 +926,7 @@ class EvolvePlugin:
         ctx.register_tool(CreateToolTool(ctx.host, evolved_dir))
         ctx.register_tool(CreatePluginPackTool(ctx.host, plugins_dir))
         ctx.register_tool(ExperienceTool(library))
+        ctx.register_tool(EvolveAuditTool(evolved_dir, library))
         ctx.add_system_prompt_section(PROMPT_SECTION)
         exp_section = library.render_prompt_section(max_chars=min(3200, index_max // 3))
         if exp_section:

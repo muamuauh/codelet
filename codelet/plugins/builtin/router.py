@@ -99,10 +99,11 @@ _EDIT = re.compile(
     r"改成|改为|改一下|修改|修复|修一下|修掉|加上|加个|加一个|添加|增加|删除|删掉|去掉|移除|重命名|改名|实现|创建|新建|"
     r"写一个|写个|写一段|重构|替换|更新|升级|补上|补充|迁移|提交|格式化|"
     r"调大|调小|调成|改大|改小|设成|设为|设置成|改得|改掉|改进|拆一下|拆成|拆分|拆开|"
+    r"自进化|进化工具|沉淀经验|记录经验|写入经验|入库经验|复盘并(?:自)?进化|复盘并沉淀|"
     r"把.{0,30}(改|换|删|加|拆|移|调)|让.{0,20}支持|"
     r"\badd\b|\bfix\b|\bchange\b|\bupdate\b|\brename\b|\bremove\b|\bdelete\b|\bimplement\b|\bcreate\b|"
     r"\bwrite\b|\brefactor\b|\breplace\b|\brewrite\b|\bmove\b|\bconvert\b|\bbump\b|\bupgrade\b|"
-    r"\bformat\b|\bcommit\b|\bgenerate\b", _I)
+    r"\bformat\b|\bcommit\b|\bgenerate\b|\bself[- ]?evolve\b", _I)
 _QUESTION = re.compile(
     r"[?？]\s*$|^\s*(为什么|为啥|怎么|如何|什么|哪|是否|有没有|是不是|解释|说明|介绍|讲讲|讲一下|说说)|"
     r"是做什么的|是干什么的|什么意思|什么作用|有什么区别|的区别|原理|是多少|指什么|说一下|理解一下|是什么|原因|"

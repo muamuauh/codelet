@@ -232,3 +232,49 @@ def test_create_plugin_pack_validates_skills_and_rolls_back_on_bad_mount(tmp_pat
     assert bad_mount.is_error
     assert "rolled back" in bad_mount.output.lower()
     assert not (tmp_path / "plugins" / "broken-pack").exists()
+
+
+def test_evolve_audit_tool_supports_conversational_reflect_audit_and_status(tmp_path, monkeypatch):
+    agent = _agent(tmp_path)
+    tool = agent.registry.get("evolve_audit")
+    assert tool is not None
+    assert tool.is_read_only({"action": "reflect"}) is True
+    assert tool.is_read_only({"action": "audit"}) is True
+    assert tool.is_read_only({"action": "status"}) is True
+    assert "evolve_audit" in agent.context.system_prompt
+
+    # Seed one experience card so status/reflect inventory picks it up
+    exp = agent.registry.get("experience")
+    assert exp is not None
+    exp.execute({
+        "action": "record",
+        "key": "demo-lesson",
+        "scope": "dom",
+        "category": "workflow",
+        "cue": "when running demo audit",
+        "lesson": "always check inventory first",
+        "evidence": "unit test seed",
+    })
+
+    st = tool.execute({"action": "status"})
+    assert not st.is_error
+    assert "demo-lesson" in st.output
+
+    # Stub session_audit so test is isolated from real user ~/.codelet/sessions
+    fake_report = {
+        "sessions": [{"id": "sess-1", "messages": 6, "tools": 3, "errors": 1, "error_samples": [{"tool": "bash", "error": "rc=1"}]}],
+        "totals": {"sessions": 1, "messages": 6, "tool_calls": 3, "tool_errors": 1},
+        "tool_errors_log": {"recent_samples": []},
+    }
+    monkeypatch.setattr("codelet.session_audit.audit_recent_sessions", lambda **kw: fake_report)
+    monkeypatch.setattr("codelet.session_audit.format_audit_markdown", lambda rep: "## Audit Summary\nsess-1")
+
+    au = tool.execute({"action": "audit", "recent": 5})
+    assert not au.is_error
+    assert "Audit Summary" in au.output
+
+    rf = tool.execute({"action": "reflect", "recent": 5})
+    assert not rf.is_error
+    assert "Self-Evolution Reflection Brief" in rf.output
+    assert "Current Self-Evolution Inventory" in rf.output
+    assert "demo-lesson" in rf.output
