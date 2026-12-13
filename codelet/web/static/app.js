@@ -1497,6 +1497,7 @@ function render(ev) {
       setCompactingState(false);
       transcript.innerHTML = ""; current = null;
       transcript.classList?.toggle?.("is-bucketed", false);
+      if (typeof clearNextStepSuggestions === "function") clearNextStepSuggestions();
       saveDraft();
       if (activeSession && attachments.length) stagedFiles.set(activeSession, attachments);
       if (activeSession && btwAttachments.length) stagedBtwFiles.set(activeSession, btwAttachments);
@@ -6203,6 +6204,7 @@ function selectConversation(id, workspace, fresh = false) {
   if (input.value) input.style.height = Math.min(input.scrollHeight, 220) + "px";
   renderAttachments();
   renderQueueTray();
+  if (typeof clearNextStepSuggestions === "function") clearNextStepSuggestions();
   if (typeof updateTopSessionTitle === "function") updateTopSessionTitle();
 }
 window.addEventListener("pagehide", saveDraft);
@@ -6334,6 +6336,7 @@ function submit({ modeOverride = null, fromStopButton = false } = {}) {
     return;
   }
   hideSlashMenu();
+  if (typeof clearNextStepSuggestions === "function") clearNextStepSuggestions();
 
   if (!ws || ws.readyState !== 1) {
     showToast(
@@ -10924,26 +10927,53 @@ function triggerProactivePrompt(promptText, slashCmd = "", fillOnly = false) {
   submit({ fromStopButton: false });
 }
 
+function clearNextStepSuggestions() {
+  const dock = $("next-steps-dock");
+  if (!dock) return;
+  dock.innerHTML = "";
+  dock.classList.add("hidden");
+}
+
 function renderNextStepSuggestions(items) {
-  document.querySelectorAll(".next-steps-bar").forEach((n) => n.remove());
-  if (!Array.isArray(items) || !items.length) return;
-  const bar = el("div", "next-steps-bar");
-  bar.appendChild(el("span", "ns-lbl", "💡 下一步建议"));
+  const dock = $("next-steps-dock");
+  if (!dock) return;
+  dock.innerHTML = "";
+  if (!Array.isArray(items) || !items.length) {
+    dock.classList.add("hidden");
+    return;
+  }
+  dock.appendChild(el("span", "ns-lbl", currentLang === "en" ? "Next:" : "下一步："));
   items.slice(0, 3).forEach((item) => {
-    const btn = el("button", "next-step-chip", item.label || "继续");
+    const btn = el("button", "next-step-chip", item.label || (currentLang === "en" ? "Continue" : "继续"));
     btn.type = "button";
-    btn.title = (item.prompt || "") + "（点击发送，Shift+点击填入输入框）";
-    btn.addEventListener("click", (e) => triggerProactivePrompt(item.prompt, "", e.shiftKey));
-    bar.appendChild(btn);
+    const fullPrompt = String(item.prompt || "");
+    btn.title = fullPrompt + (currentLang === "en"
+      ? "\n(Click to fill composer · Shift+Click to send immediately)"
+      : "\n（点击填入输入框微调 · Shift+点击直接发送）");
+    btn.addEventListener("click", (e) => {
+      clearNextStepSuggestions();
+      const sendNow = Boolean(e.shiftKey || e.ctrlKey || e.metaKey);
+      triggerProactivePrompt(fullPrompt, "", !sendNow);
+      if (!sendNow) {
+        const inp = $("input");
+        if (inp) {
+          inp.focus();
+          inp.setSelectionRange(inp.value.length, inp.value.length);
+        }
+      }
+    });
+    dock.appendChild(btn);
   });
   const dismiss = el("button", "ns-dismiss", "×");
   dismiss.type = "button";
-  dismiss.title = "关闭建议";
-  dismiss.addEventListener("click", () => bar.remove());
-  bar.appendChild(dismiss);
-  transcript.appendChild(bar);
-  if (atBottom()) scroll();
+  dismiss.title = currentLang === "en" ? "Dismiss suggestions" : "收起建议";
+  dismiss.addEventListener("click", clearNextStepSuggestions);
+  dock.appendChild(dismiss);
+  dock.classList.remove("hidden");
 }
+$("input")?.addEventListener("input", () => {
+  if (($("input")?.value || "").trim()) clearNextStepSuggestions();
+});
 
 function renderInlineNudges(items) {
   document.querySelectorAll(".inline-nudges-bar").forEach((n) => n.remove());
@@ -11049,47 +11079,228 @@ function renderCockpitAutonomyAudit(audit) {
 }
 
 // ---------- Phase 4: Auto-Reflect Proposal & Watcher Alert Cards ----------
+function _reflectTargetPath(scope, key) {
+  const safeKey = String(key || "lesson").trim() || "lesson";
+  return scope === "inv" ? `~/.codelet/experience/${safeKey}.md` : `.codelet/experience/${safeKey}.md`;
+}
+
 function renderReflectProposal(proposal) {
   if (!proposal || !proposal.key) return;
-  const card = el("div", "proactive-card reflect-card");
-  const head = el("div", "pc-head");
-  head.appendChild(el("span", "pc-title", `🧠 静默复盘提炼出 1 条经验建议（${String(proposal.scope || "dom").toUpperCase()}）`));
-  head.appendChild(el("code", "mono pc-key", proposal.key));
-  card.appendChild(head);
-  card.appendChild(el("div", "pc-line", `触发场景：${proposal.cue || ""}`));
-  card.appendChild(el("div", "pc-line", `经验规则：${proposal.lesson || ""}`));
-  const acts = el("div", "pc-acts");
-  const okBtn = el("button", "btn primary sm", "采纳并入库");
-  okBtn.type = "button";
-  okBtn.addEventListener("click", async () => {
-    okBtn.disabled = true;
+  const state = {
+    id: proposal.id || "",
+    key: String(proposal.key || ""),
+    scope: String(proposal.scope || "dom").toLowerCase() === "inv" ? "inv" : "dom",
+    category: String(proposal.category || "workflow"),
+    cue: String(proposal.cue || ""),
+    lesson: String(proposal.lesson || ""),
+    evidence: String(proposal.evidence || "auto-reflect"),
+    confidence: String(proposal.confidence || "medium"),
+    workspace: String(proposal.workspace || ""),
+    existing: proposal.existing || null,
+  };
+  let expanded = false;
+  let editing = false;
+
+  const pill = el("div", "reflect-pill");
+  const bar = el("div", "reflect-bar");
+  const scopeBadge = el("span", "rf-scope-badge" + (state.scope === "inv" ? " inv" : ""), state.scope.toUpperCase());
+  const keyEl = el("code", "rf-key", state.key);
+  const prevEl = el("span", "rf-preview", state.lesson || state.cue);
+  prevEl.title = `${state.cue}\n${state.lesson}`;
+
+  const barActs = el("div", "rf-bar-acts");
+  const toggleBtn = el("button", "rf-mini-btn", "展开");
+  toggleBtn.type = "button";
+  const quickAcceptBtn = el("button", "rf-mini-btn primary", state.existing ? "更新入库" : "入库");
+  quickAcceptBtn.type = "button";
+  const dismissBtn = el("button", "ns-dismiss", "×");
+  dismissBtn.type = "button";
+  dismissBtn.title = "忽略此建议";
+  barActs.append(toggleBtn, quickAcceptBtn, dismissBtn);
+  bar.append(el("span", null, "🧠"), scopeBadge, keyEl, prevEl, barActs);
+  pill.appendChild(bar);
+
+  const detail = el("div", "reflect-detail hidden");
+  pill.appendChild(detail);
+
+  const syncHeader = () => {
+    scopeBadge.textContent = state.scope.toUpperCase();
+    scopeBadge.classList.toggle("inv", state.scope === "inv");
+    keyEl.textContent = state.key;
+    prevEl.textContent = state.lesson || state.cue;
+    toggleBtn.textContent = expanded ? "收起" : "展开";
+  };
+
+  const renderDone = (res) => {
+    pill.innerHTML = "";
+    const row = el("div", "reflect-done-row");
+    row.appendChild(el("span", "rf-ok", "✓"));
+    row.appendChild(el("span", null, `${res.existed ? "已更新" : "已入库"} ${String(res.scope || state.scope).toUpperCase()}`));
+    row.appendChild(el("code", null, res.key || state.key));
+    row.appendChild(el("span", "rf-done-path mono", `→ ${res.display_path || _reflectTargetPath(res.scope || state.scope, res.key || state.key)}`));
+
+    const viewBtn = el("button", "rf-mini-btn", "查看");
+    viewBtn.type = "button";
+    viewBtn.onclick = () => {
+      openMarkdownReader({
+        title: `${String(res.scope || state.scope).toUpperCase()} 经验卡 · ${res.key || state.key}`,
+        subtitle: res.display_path || res.path || "",
+        markdown: res.markdown || `**触发场景**：${state.cue}\n\n**经验规则**：${state.lesson}`,
+        filename: `${res.key || state.key}.md`,
+      });
+    };
+
+    const undoBtn = el("button", "rf-mini-btn", "撤销");
+    undoBtn.type = "button";
+    undoBtn.onclick = async () => {
+      undoBtn.disabled = true;
+      try {
+        const u = await (await workspaceFetch("/api/autonomy/reflect/undo", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            workspace: state.workspace || activeWorkspace,
+            key: res.key || state.key,
+            scope: res.scope || state.scope,
+            previous_markdown: res.previous_markdown ?? null,
+          }),
+        })).json();
+        if (u.ok) {
+          showToast(u.message || "已撤销入库", { level: "info" });
+          pill.remove();
+        } else {
+          undoBtn.disabled = false;
+          showToast("撤销失败: " + (u.message || u.error || ""), { level: "warn" });
+        }
+      } catch (err) {
+        undoBtn.disabled = false;
+        showToast("撤销失败: " + err.message, { level: "warn" });
+      }
+    };
+    row.append(viewBtn, undoBtn);
+    pill.appendChild(row);
+    refreshAutonomyInbox({ silent: true });
+  };
+
+  const doAccept = async (triggerBtn) => {
+    if (triggerBtn) triggerBtn.disabled = true;
+    quickAcceptBtn.disabled = true;
     try {
       const r = await (await workspaceFetch("/api/autonomy/reflect/accept", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ proposal }),
+        body: JSON.stringify({ proposal: state, workspace: state.workspace || activeWorkspace }),
       })).json();
       if (r.ok) {
-        card.innerHTML = "";
-        card.appendChild(el("div", "pc-done", `✓ ${r.message || "经验卡已入库"}`));
+        renderDone(r);
       } else {
-        okBtn.disabled = false;
+        if (triggerBtn) triggerBtn.disabled = false;
+        quickAcceptBtn.disabled = false;
         showToast("入库失败: " + (r.message || r.error || ""), { level: "warn" });
       }
     } catch (err) {
-      okBtn.disabled = false;
+      if (triggerBtn) triggerBtn.disabled = false;
+      quickAcceptBtn.disabled = false;
       showToast("入库失败: " + err.message, { level: "warn" });
     }
-  });
-  const skipBtn = el("button", "btn ghost sm", "忽略");
-  skipBtn.type = "button";
-  skipBtn.addEventListener("click", () => card.remove());
-  acts.appendChild(okBtn);
-  acts.appendChild(skipBtn);
-  card.appendChild(acts);
-  transcript.appendChild(card);
+  };
+
+  const doDismiss = () => {
+    pill.remove();
+    workspaceFetch("/api/autonomy/reflect/dismiss", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: state.id, key: state.key }),
+    }).then(() => refreshAutonomyInbox({ silent: true })).catch(() => {});
+  };
+
+  const renderDetail = () => {
+    detail.innerHTML = "";
+    const metaRow = el("div", "rf-meta-row");
+    const seg = el("div", "rf-scope-seg");
+    [["dom", "DOM · 项目级"], ["inv", "INV · 跨项目"]].forEach(([sc, lbl]) => {
+      const b = el("button", "rf-scope-opt" + (state.scope === sc ? " active" : ""), lbl);
+      b.type = "button";
+      b.onclick = () => {
+        state.scope = sc;
+        syncHeader();
+        renderDetail();
+      };
+      seg.appendChild(b);
+    });
+    const pathEl = el("span", "rf-path mono", `写入：${_reflectTargetPath(state.scope, state.key)}`);
+    metaRow.append(seg, pathEl);
+    detail.appendChild(metaRow);
+
+    if (state.existing) {
+      detail.appendChild(el("div", "rf-warn", `注意：已存在同名卡片 (${String(state.existing.scope || "").toUpperCase()} · ${state.existing.display_path || ""})，采纳将覆盖更新。`));
+    }
+
+    if (editing) {
+      const form = el("div", "rf-edit-form");
+      const kLbl = document.createElement("label");
+      kLbl.appendChild(document.createTextNode("卡片标识 (kebab-case)"));
+      const kIn = document.createElement("input");
+      kIn.className = "mono";
+      kIn.value = state.key;
+      kIn.oninput = () => {
+        state.key = kIn.value.trim();
+        pathEl.textContent = `写入：${_reflectTargetPath(state.scope, state.key)}`;
+        syncHeader();
+      };
+      kLbl.appendChild(kIn);
+
+      const cLbl = document.createElement("label");
+      cLbl.appendChild(document.createTextNode("触发场景"));
+      const cIn = document.createElement("input");
+      cIn.value = state.cue;
+      cIn.oninput = () => { state.cue = cIn.value; };
+      cLbl.appendChild(cIn);
+
+      const lLbl = document.createElement("label");
+      lLbl.appendChild(document.createTextNode("经验规则"));
+      const lIn = document.createElement("textarea");
+      lIn.value = state.lesson;
+      lIn.oninput = () => { state.lesson = lIn.value; syncHeader(); };
+      lLbl.appendChild(lIn);
+
+      form.append(kLbl, cLbl, lLbl);
+      detail.appendChild(form);
+    } else {
+      const cueLine = el("div", "rf-field-line");
+      cueLine.append(el("b", null, "触发场景："), document.createTextNode(state.cue));
+      const lesLine = el("div", "rf-field-line");
+      lesLine.append(el("b", null, "经验规则："), document.createTextNode(state.lesson));
+      detail.append(cueLine, lesLine);
+    }
+
+    const acts = el("div", "pc-acts");
+    const editBtn = el("button", "rf-mini-btn", editing ? "完成编辑" : "编辑");
+    editBtn.type = "button";
+    editBtn.onclick = () => { editing = !editing; renderDetail(); };
+    const okBtn = el("button", "rf-mini-btn primary", state.existing ? "更新并入库" : "采纳并入库");
+    okBtn.type = "button";
+    okBtn.onclick = () => doAccept(okBtn);
+    const skipBtn = el("button", "rf-mini-btn", "忽略");
+    skipBtn.type = "button";
+    skipBtn.onclick = doDismiss;
+    acts.append(editBtn, okBtn, skipBtn);
+    detail.appendChild(acts);
+  };
+
+  toggleBtn.onclick = () => {
+    expanded = !expanded;
+    detail.classList.toggle("hidden", !expanded);
+    if (expanded) renderDetail();
+    syncHeader();
+  };
+  quickAcceptBtn.onclick = () => doAccept(quickAcceptBtn);
+  dismissBtn.onclick = doDismiss;
+
+  transcript.appendChild(pill);
   toggleEmpty();
   if (atBottom()) scroll();
+  refreshAutonomyInbox({ silent: true });
 }
 
 function renderWatcherAlert(alert) {
@@ -11453,7 +11664,8 @@ async function refreshAutonomyInbox({ silent = false } = {}) {
     const approvals = [...mergedApprovals.values()];
     const runningGoals = (r.goals || []).filter((g) => g.status === "running");
     const alerts = Array.isArray(r.watcher_alerts) ? r.watcher_alerts : [];
-    const totalCount = approvals.length + runningGoals.length + alerts.length;
+    const reflections = Array.isArray(r.reflections) ? r.reflections : [];
+    const totalCount = approvals.length + runningGoals.length + alerts.length + reflections.length;
     const badge = $("inbox-badge");
     if (badge) {
       badge.textContent = String(totalCount);
@@ -11552,8 +11764,51 @@ async function refreshAutonomyInbox({ silent = false } = {}) {
       body.appendChild(sec);
     }
 
+    if (reflections.length) {
+      const sec = el("div", "inbox-sec");
+      sec.appendChild(el("div", "inbox-sec-title", `待审阅经验建议 (${reflections.length})`));
+      reflections.slice(0, 6).forEach((prop) => {
+        const item = el("div", "inbox-item");
+        const sc = String(prop.scope || "dom").toUpperCase();
+        item.appendChild(el("div", "inbox-item-head", `[${sc}] ${prop.key || ""}`));
+        item.appendChild(el("div", "inbox-item-sub", prop.lesson || prop.cue || ""));
+        const acts = el("div", "inbox-item-acts");
+        const okBtn = el("button", "btn primary sm", "采纳入库");
+        okBtn.type = "button";
+        okBtn.onclick = async () => {
+          okBtn.disabled = true;
+          try {
+            const res = await (await workspaceFetch("/api/autonomy/reflect/accept", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ proposal: prop, workspace: prop.workspace || activeWorkspace }),
+            })).json();
+            showToast(res.ok ? (res.message || "经验卡已入库") : ("入库失败: " + (res.message || "")), { level: res.ok ? "info" : "warn" });
+            refreshAutonomyInbox({ silent: false });
+          } catch (err) {
+            okBtn.disabled = false;
+            showToast("入库失败: " + err.message, { level: "warn" });
+          }
+        };
+        const skipBtn = el("button", "btn ghost sm", "忽略");
+        skipBtn.type = "button";
+        skipBtn.onclick = async () => {
+          await workspaceFetch("/api/autonomy/reflect/dismiss", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: prop.id, key: prop.key }),
+          }).catch(() => {});
+          refreshAutonomyInbox({ silent: false });
+        };
+        acts.append(okBtn, skipBtn);
+        item.appendChild(acts);
+        sec.appendChild(item);
+      });
+      body.appendChild(sec);
+    }
+
     if (!body.children.length) {
-      body.appendChild(el("div", "muted", "暂无待处理审批、运行中目标或告警"));
+      body.appendChild(el("div", "muted", "暂无待处理审批、经验建议、运行中目标或告警"));
     }
   } catch (_) {}
 }
