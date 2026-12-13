@@ -714,9 +714,14 @@ function renderInline(src) {
     codes.push(`<code>${c}</code>`);
     return `\x00C${codes.length - 1}\x00`;
   });
-  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) => {
-    const href = safeHref(url);
-    return href ? `<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>` : label;
+  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, escapedUrl) => {
+    // `src` was already HTML-escaped above, so decode `&amp;` before checking/encoding the href
+    // and stash the `<a>` tag as a placeholder so bold/strike regexes never corrupt URLs.
+    const rawUrl = escapedUrl.replace(/&amp;/g, "&");
+    const href = safeHref(rawUrl);
+    if (!href) return label;
+    codes.push(`<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+    return `\x00C${codes.length - 1}\x00`;
   });
   s = s.replace(/\*\*((?:[^*]|\*(?!\*))+)\*\*/g, "<strong>$1</strong>");
   s = s.replace(/~~([^~]+)~~/g, "<del>$1</del>");
@@ -1380,7 +1385,17 @@ function appendMsgCostBadge(a, turnCost) {
 function finalizeAssistantTurn(a, { cancelled = false, mode = "", turnCost = 0 } = {}) {
   if (!a || a.finalized) return;
   a.finalized = true;
-  if (a._md?.fence) a._md.tailEl.innerHTML = renderMarkdown(a.text.slice(a._md.stable));
+  if (a._md) {
+    if (a._md.fence) a._md.tailEl.innerHTML = renderMarkdown(a.text.slice(a._md.stable));
+    // Unwrap streaming `.md-stable` / `.md-tail` containers so collapsed code blocks
+    // and `.md > :first-child` / `:last-child` spacing match reloaded history exactly.
+    for (const wrapper of [a._md.stableEl, a._md.tailEl]) {
+      if (wrapper && wrapper.parentNode === a.bubble) {
+        while (wrapper.firstChild) a.bubble.insertBefore(wrapper.firstChild, wrapper);
+        wrapper.remove();
+      }
+    }
+  }
   a._md = null;
   for (const card of a._openTools?.cards() || []) {
     card.classList.remove("is-running");
@@ -1410,8 +1425,19 @@ function finalizeAssistantTurn(a, { cancelled = false, mode = "", turnCost = 0 }
   }
 }
 
+globalThis._bucketBuffer = null; // { sid, gen, events: [] } while async loadBucketedHistory awaits /buckets
+const _LIVE_STREAM_TYPES = new Set([
+  "text_delta", "stream_end", "text_block", "reasoning_delta",
+  "tool_start", "tool_result", "phase", "turn_done", "turn_cancelled",
+  "turn_policy", "checkpoint", "external_prompt", "plan", "error",
+]);
+
 // ---------- incoming WS frames ----------
 function render(ev) {
+  if (globalThis._bucketBuffer && globalThis._bucketBuffer.sid === activeSession && _LIVE_STREAM_TYPES.has(ev?.type)) {
+    globalThis._bucketBuffer.events.push(ev);
+    return;
+  }
   switch (ev.type) {
     case "profile": return onProfile(ev);
     case "sandbox_status": return updateSandboxUI(ev);
@@ -1690,9 +1716,20 @@ function render(ev) {
     case "phase":
       setTurnPhase(ev.name);
       return;
-    case "resume_finished":
-      if (resumingId === ev.target) resumingId = "";
+    case "resume_finished": {
+      const wasTarget = resumingId === ev.target;
+      if (wasTarget) resumingId = "";
+      // If resume failed (e.g. unsaved or deleted session), the backend stayed on `ev.session_id`.
+      // Re-sync `activeSession` so subsequent WS prompts and `/api/*` calls never deadlock on 409.
+      if (ev.session_id && ev.session_id !== activeSession) {
+        selectConversation(ev.session_id, activeWorkspace);
+        if (ev.target && ev.target !== ev.session_id) unsavedChat = true;
+        renderQueueTray();
+        highlight();
+        renderCockpitToolbar();
+      }
       return;
+    }
     case "resumed": return onResumed(ev);
     case "error": {
       resumingId = "";
@@ -4902,7 +4939,16 @@ async function setHistoryViewMode(mode) {
 
 async function loadBucketedHistory(sid, gran, { tailMessages = null, tailStart = 0, isLiveBusy = false, liveEvents = null } = {}) {
   const gen = ++historyBucketsGen;
-  const data = await safe(`/api/sessions/${encodeURIComponent(sid)}/buckets?granularity=${encodeURIComponent(gran)}`);
+  const buf = isLiveBusy ? { sid, gen, events: [] } : null;
+  if (buf) globalThis._bucketBuffer = buf;
+  let data = null;
+  try {
+    data = await safe(`/api/sessions/${encodeURIComponent(sid)}/buckets?granularity=${encodeURIComponent(gran)}`);
+  } finally {
+    if (globalThis._bucketBuffer === buf && (!data || activeSession !== sid || gen !== historyBucketsGen)) {
+      globalThis._bucketBuffer = null;
+    }
+  }
   if (!data || activeSession !== sid || gen !== historyBucketsGen) return;
 
   const buckets = Array.isArray(data.buckets) ? data.buckets : [];
@@ -4936,6 +4982,7 @@ async function loadBucketedHistory(sid, gran, { tailMessages = null, tailStart =
 
     let cursor = b.end_idx;
     let loading = false;
+    let openGen = 0;
     const older = el("button", "btn hist-earlier", "");
     older.type = "button";
     older.hidden = true;
@@ -4944,10 +4991,10 @@ async function loadBucketedHistory(sid, gran, { tailMessages = null, tailStart =
     const hydrate = async () => {
       if (loading || cursor <= b.start_idx) return;
       loading = true;
+      const myOpenGen = openGen;
       older.disabled = true;
       const start = Math.max(b.start_idx, cursor - 60);
       const key = [sid, gran, start, cursor].join(":");
-      const previousHeight = scroller.scrollHeight;
       const prepend = cursor < b.end_idx;
       try {
         let items = historyBucketCache.get(key);
@@ -4956,10 +5003,10 @@ async function loadBucketedHistory(sid, gran, { tailMessages = null, tailStart =
         }
         if (!items) {
           loadingNode = el("div", "hist-bucket-loading", currentLang === "en" ? "Loading…" : "正在按需加载…");
-          body.insertBefore(loadingNode, boundary);
+          body.insertBefore(loadingNode, older.nextSibling || boundary);
           const url = "/api/sessions/" + encodeURIComponent(sid) + "/messages?start=" + start + "&end=" + cursor;
           items = (await safe(url))?.messages;
-          if (activeSession !== sid || gen !== historyBucketsGen || !det.open) return;
+          if (activeSession !== sid || gen !== historyBucketsGen || !det.open || myOpenGen !== openGen) return;
         }
         if (!Array.isArray(items)) {
           older.hidden = false;
@@ -4973,6 +5020,9 @@ async function loadBucketedHistory(sid, gran, { tailMessages = null, tailStart =
           if (isLatest && !prepend && cand) lastPlanCandidate = cand;
         }
         loadingNode?.remove();
+        loadingNode = null;
+        // Measure right before inserting `frag` so concurrent streaming growth below does not skew scrollTop.
+        const previousHeight = prepend ? scroller.scrollHeight : 0;
         body.insertBefore(frag, older.nextSibling || boundary);
         cursor = start;
         older.hidden = start <= b.start_idx;
@@ -4989,6 +5039,7 @@ async function loadBucketedHistory(sid, gran, { tailMessages = null, tailStart =
       if (det.open) {
         if (cursor === b.end_idx) hydrate();
       } else {
+        openGen += 1;
         // Keep live events after the boundary, release only the persisted DOM.
         while (older.nextSibling && older.nextSibling !== boundary) older.nextSibling.remove();
         cursor = b.end_idx;
@@ -5001,10 +5052,15 @@ async function loadBucketedHistory(sid, gran, { tailMessages = null, tailStart =
   if (rollover) syncHistoryDay();
   renderHistoryModeBar({ bucketCount: buckets.length });
   if (hydrateTasks.length) await Promise.all(hydrateTasks);
+  const bufferedEvents = (globalThis._bucketBuffer === buf && buf) ? buf.events.slice() : [];
+  if (globalThis._bucketBuffer === buf) globalThis._bucketBuffer = null;
   if (activeSession !== sid || gen !== historyBucketsGen) return;
 
-  if (isLiveBusy && Array.isArray(liveEvents) && liveEvents.length) {
-    liveEvents.forEach((liveEv) => {
+  const replayList = [];
+  if (isLiveBusy && Array.isArray(liveEvents) && liveEvents.length) replayList.push(...liveEvents);
+  if (bufferedEvents.length) replayList.push(...bufferedEvents);
+  if (replayList.length) {
+    replayList.forEach((liveEv) => {
       if (liveEv && liveEv.type && liveEv.type !== "resumed" && liveEv.type !== "cleared") {
         render(liveEv);
       }
@@ -5034,9 +5090,11 @@ function renderLoadOlderBar() {
     btn.disabled = true;
     btn.textContent = currentLang === "en" ? "Loading…" : "正在加载…";
     const targetSid = activeSession;
+    const gen = historyBucketsGen;
+    let succeeded = false;
     try {
       const data = await safe(`/api/sessions/${encodeURIComponent(targetSid)}/messages?before=${historyLoadedStart}&limit=25`);
-      if (!data || activeSession !== targetSid) return;
+      if (!data || activeSession !== targetSid || gen !== historyBucketsGen || historyViewMode !== "flat" || !bar.isConnected) return;
       const scrollEl = $("chat-scroll") || transcript.parentElement;
       const prevHeight = scrollEl ? scrollEl.scrollHeight : 0;
       const frag = document.createDocumentFragment();
@@ -5044,6 +5102,7 @@ function renderLoadOlderBar() {
       historyLoadedStart = Number(data.loaded_start || 0);
       historyHasOlder = Boolean(data.has_older && historyLoadedStart > 0);
       bar.after(frag);
+      succeeded = true;
       renderLoadOlderBar();
       renderHistoryModeBar();
       if (scrollEl) {
@@ -5052,6 +5111,9 @@ function renderLoadOlderBar() {
       }
     } finally {
       historyLoadingOlder = false;
+      if (!succeeded && activeSession === targetSid && gen === historyBucketsGen && historyViewMode === "flat" && bar.isConnected) {
+        renderLoadOlderBar();
+      }
     }
   };
   bar.appendChild(btn);
@@ -5401,6 +5463,8 @@ function connect() {
       ? "Connection fell behind. Reconnecting to restore the conversation…"
       : "消息积压，正在重新连接并恢复对话…", "warn");
     connectionId = "";
+    resumingId = "";
+    globalThis._bucketBuffer = null;
     stopPluginPanelRefresh();
     setConnState("wait");
     if (wsPingTimer) { clearInterval(wsPingTimer); wsPingTimer = null; }
@@ -5420,7 +5484,9 @@ function connect() {
 function _dismissStaleApprovalModal() {
   const m = $("modal");
   if (m && !m.classList.contains("hidden")) m.classList.add("hidden");
-  if (typeof _approvalActive !== "undefined") _approvalActive = false;
+  if (typeof _approvalActive !== "undefined") _approvalActive = null;
+  if (typeof _approvalQueue !== "undefined") _approvalQueue.length = 0;
+  if (typeof approvalFocus !== "undefined") approvalFocus = null;
 }
 function toolBadge(running, failed) {
   if (currentLang === "en") return running ? "Running" : failed ? "Error" : "Done";
@@ -5947,7 +6013,7 @@ function updateQueueSendBtn() {
 }
 function renderQueueTray() {
   const sid = currentQueueKey();
-  drawQueueTray($("queue-tray"), delivery.queue(sid), currentLang, el, {
+  drawQueueTray($("queue-tray"), delivery.peek(sid), currentLang, el, {
     clear() {
       discardUploads(delivery.clear(sid).flatMap(item => item.attachments));
       renderQueueTray();
@@ -6789,8 +6855,14 @@ async function scanStorage() {
         const prompt = action === "purge"
           ? (en ? "Permanently delete these uploads? This cannot be undone." : "永久删除这些附件副本？此操作无法撤销。")
           : button.textContent + "？";
-        if (!window.confirm([prompt, data.workspace, ids.length + (en ? " files" : " 个文件"),
-              fmtBytes(action === "recycle" ? data.available : data.trash)].join("\n"))) return;
+        const ok = await askConfirm({
+          title: action === "purge" ? (en ? "Permanently delete uploads" : "永久删除附件副本") : button.textContent,
+          message: [prompt, data.workspace, ids.length + (en ? " files" : " 个文件"),
+            fmtBytes(action === "recycle" ? data.available : data.trash)].join("\n"),
+          okText: action === "purge" ? (en ? "Delete permanently" : "确认永久删除") : (en ? "Confirm" : "确认"),
+          danger: action === "purge",
+        });
+        if (!ok) return;
         actions.forEach(a => { $("storage-" + a).disabled = true; });
         try {
           const count = await storageAction(action, ids);

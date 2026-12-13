@@ -49,9 +49,12 @@ const phaseLabels = {
 };
 function renderTurnPhase(label, phase, lang) {
   if (phase && !Object.hasOwn(phaseLabels, phase)) return;
-  if ((label.dataset.phase === "stopping" && phase) || label.dataset.phase === phase) return;
+  const effLang = lang === "en" ? "en" : "zh";
+  if (label.dataset.phase === "stopping" && phase && phase !== "stopping") return;
+  if (label.dataset.phase === phase && label.dataset.lang === effLang) return;
   label.hidden = !phase;
   label.dataset.phase = phase;
-  label.textContent = phase ? phaseLabels[phase][lang === "en" ? 1 : 0] : "";
+  label.dataset.lang = effLang;
+  label.textContent = phase ? phaseLabels[phase][effLang === "en" ? 1 : 0] : "";
 }
 if (typeof module !== "undefined") module.exports = { OpenTools, turnOutcome, renderTurnPhase };

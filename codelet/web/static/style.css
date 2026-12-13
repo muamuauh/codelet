@@ -882,7 +882,7 @@ details.note.compact-summary-card > .compaction-body { padding: 8px 16px 12px; m
 .code-wrap:hover { color: var(--text); background: var(--bg-hover); }
 .code-wrap.active { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, transparent); background: var(--accent-weak); }
 .code-block.wrapped pre { white-space: pre-wrap; word-break: break-word; }
-.md-tail .code-block pre { max-height: 360px; overflow: auto; }
+.md-tail .code-block:not(.expanded) pre { max-height: 360px; overflow: auto; }
 .code-block.collapsible:not(.expanded) pre { max-height: 360px; overflow: hidden; position: relative; }
 .code-block.collapsible:not(.expanded) pre::after {
   content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 48px; pointer-events: none;
@@ -2829,7 +2829,7 @@ details.st-sec-collapsible[open] > .st-sec-sum .st-sec-chev { transform: rotate(
 .tool .badge.just-done { animation: result-in .14s ease-out; }
 .turn-trace.running .trace-dot, .thinking-lbl::after, .tool .badge.run::before { animation: none; }
 .thinking-lbl::after { content: ""; }
-.tool .thead:focus-visible, #drawer-shade:focus-visible { outline: 2px solid var(--accent); }
+.tool .head:focus-visible, #drawer-shade:focus-visible { outline: 2px solid var(--accent); }
 html.page-hidden *, html.page-hidden *::before, html.page-hidden *::after { animation-play-state: paused !important; }
 @container composer (max-width: 600px) {
   #btw-quick span, #model-refresh, .cb-sep { display: none; }

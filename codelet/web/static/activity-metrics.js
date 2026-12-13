@@ -16,7 +16,7 @@ const ActivityMetrics = (() => {
     }
     return [...groups.values()].map(({model, band, calls}) => {
       const ok = calls.filter(r => r.kind !== "model_error");
-      const priced = ok.filter(r => Number.isFinite(r.cost_usd));
+      const priced = ok.filter(r => r.cost_source !== "none" && Number.isFinite(r.cost_usd));
       const sources = new Set(priced.map(r => r.cost_source || "estimate"));
       const known = ok.filter(r => r.cache_reported && r.input_tokens > 0);
       const sum = (list,k) => list.reduce((n,r) => n + (r[k] || 0), 0);

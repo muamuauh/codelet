@@ -7,6 +7,10 @@ class SessionDelivery {
     this.interrupts = new Map();
   }
 
+  peek(sid) {
+    return this.queues.get(sid) || [];
+  }
+
   queue(sid) {
     if (!this.queues.has(sid)) this.queues.set(sid, []);
     return this.queues.get(sid);

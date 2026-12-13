@@ -55,7 +55,11 @@ const Activity = (() => {
   }
   async function fetchData(path) {
     const r = await workspaceFetch("/api/activity" + path);
-    if (!r.ok) throw new Error(tr("会话已变化，请重新打开","Session changed. Reopen this view."));
+    if (!r.ok) {
+      if (r.status === 409) throw new Error(tr("会话已变化，请重新打开","Session changed. Reopen this view."));
+      if (r.status === 403) throw new Error(tr("认证已失效，请刷新页面","Authentication expired. Reload the page."));
+      throw new Error(tr(`加载失败 (HTTP ${r.status})`, `Failed to load (HTTP ${r.status})`));
+    }
     return r.json();
   }
   async function open(tab="history", selected="") {
@@ -77,7 +81,7 @@ const Activity = (() => {
     try {
       const data = await fetchData(tab === "tasks" || tab === "branches" ? "/" + tab : "");
       if (!modal.open || currentGeneration !== generation) return;
-      if (sid !== activeSession || (data.id && data.id !== sid)) { modal.close(); return; }
+      if (sid !== activeSession || (sid && data.id && data.id !== sid)) { modal.close(); return; }
       body.replaceChildren();
       body.scrollTop = 0;
       if (tab === "tasks") tasks(data);

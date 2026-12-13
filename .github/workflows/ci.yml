@@ -45,6 +45,19 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev,web]"
 
+      - name: Check JS syntax and Node contract tests
+        shell: pwsh
+        # pwsh steps only fail on the LAST command's exit code, so check each file explicitly.
+        run: |
+          $nodeTests = (Get-ChildItem -Path tests -Filter "*.test.cjs").FullName
+          node --test $nodeTests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $files = @(Get-ChildItem -Path "codelet/web/static" -Filter "*.js" -File | ForEach-Object { $_.FullName }) + (@("main", "preload", "backend", "secrets", "tray", "updater") | ForEach-Object { "desktop/$_.js" })
+          foreach ($f in $files) {
+            node --check $f
+            if ($LASTEXITCODE -ne 0) { Write-Error "syntax error in $f"; exit 1 }
+          }
+
       - name: Run Python test suite
         shell: pwsh
         env:
@@ -63,16 +76,3 @@ jobs:
           name: workbench-ui
           path: ui-results/
           if-no-files-found: ignore
-
-      - name: Check JS syntax
-        shell: pwsh
-        # pwsh steps only fail on the LAST command's exit code, so check each file explicitly.
-        run: |
-          $nodeTests = (Get-ChildItem -Path tests -Filter "*.test.cjs").FullName
-          node --test $nodeTests
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $files = @(Get-ChildItem -Path "codelet/web/static" -Filter "*.js" -File | ForEach-Object { $_.FullName }) + (@("main", "preload", "backend", "secrets", "tray", "updater") | ForEach-Object { "desktop/$_.js" })
-          foreach ($f in $files) {
-            node --check $f
-            if ($LASTEXITCODE -ne 0) { Write-Error "syntax error in $f"; exit 1 }
-          }

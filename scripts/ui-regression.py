@@ -89,6 +89,17 @@ def backend():
             if isinstance(prompt, str) and "partial-demo" in prompt:
                 on_text("interrupted")
                 raise ConnectionResetError("stream ended")
+            if isinstance(prompt, str) and "long-code-demo" in prompt:
+                body = "Intro paragraph with " + ("detail " * 40) + "\n\n```python\n" + "\n".join(
+                    f"line_{i} = {i}" for i in range(32)
+                ) + "\n```"
+                for i in range(0, len(body), 64):
+                    time.sleep(.01)
+                    if on_text:
+                        on_text(body[i:i + 64])
+                return LLMResponse(text_blocks=[body], raw_content=[dict(type="text", text=body)],
+                                   usage={"input_tokens": 2000, "cache_read_tokens": 1000,
+                                          "output_tokens": 120, "ttft_ms": 20}, stop_reason="end_turn")
             if isinstance(prompt, str) and "write-demo" in prompt:
                 tool = ToolCall("w1", "write_file", {"path": "demo.txt", "content": "approved\n"})
                 return LLMResponse(tool_calls=[tool], stop_reason="tool_use",
@@ -209,6 +220,14 @@ def exercise(tab, url):
     assert js("!!document.querySelector('.ac-branch')")
     js("document.querySelector('#activity-body .ac-row button').click()")
     wait("!resumingId && activeSession===parentId && $('input').value==='draft'")
+    # Verify incremental streaming Markdown (>400 chars with trailing >25-line code block)
+    # unwraps `.md-tail` on turn_done and expands beyond 360px when clicked.
+    js("window.nDone=framesSeen.filter(t=>t==='turn_done').length; $('input').value='long-code-demo'; submit()")
+    wait("!busy && framesSeen.filter(t=>t==='turn_done').length>nDone")
+    assert js("document.querySelectorAll('.md-tail').length===0")
+    assert js("!!document.querySelector('.code-block.collapsible .code-expand-btn')")
+    js("document.querySelector('.code-block.collapsible .code-expand-btn').click()")
+    assert js("document.querySelector('.code-block.expanded pre').getBoundingClientRect().height > 400")
     assert not second.js("errors")
     assert not js("errors"), js("errors")
     print("PASS layout, keyboard, approval reconnect, queue, budgets, text continuation, six views, independent tabs", flush=True)
@@ -275,6 +294,7 @@ def electron_args(tmp, env):
     env.pop("ELECTRON_RUN_AS_NODE", None)
     desktop = ROOT / "desktop"
     env.update(TRAY_ICON=str(desktop / "assets/tray.png"), PRELOAD=str(desktop / "preload.js"),
+               PID_FILE=str((tmp / "renderer.pid").resolve()),
                APPDATA=str(tmp), LOCALAPPDATA=str(tmp))
     runner = tmp / "probe.cjs"
     runner.write_text("""
@@ -289,13 +309,54 @@ def electron_args(tmp, env):
         win = new BrowserWindow({show:false, webPreferences:{preload:process.env.PRELOAD,
           contextIsolation:true, nodeIntegration:false, sandbox:true, backgroundThrottling:false}});
         win.webContents.on("did-finish-load",()=>{
-          fs.writeFileSync("../renderer.pid",String(win.webContents.getOSProcessId()));
+          if (win.webContents.getURL() !== "about:blank") {
+            fs.writeFileSync(process.env.PID_FILE, String(win.webContents.getOSProcessId()));
+          }
         });
         win.on("closed",()=>app.quit());
         win.loadURL("about:blank");
       });
     """, encoding="utf8")
     return [str(desktop / "node_modules/electron/dist/electron.exe"), str(runner)]
+
+
+def _find_chrome() -> str:
+    for cand in (
+        os.environ.get("CHROME"),
+        shutil.which("google-chrome"),
+        shutil.which("chrome"),
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    ):
+        if cand and Path(cand).is_file():
+            return str(cand)
+    raise FileNotFoundError("Chrome/Edge binary not found (set CHROME env var)")
+
+
+def _wait_devtools_ws(proc: subprocess.Popen, portfile: Path, stderr_lines: list[str], timeout: float = 25.0) -> str:
+    import re
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        for line in list(stderr_lines):
+            m = re.search(r"DevTools listening on (ws://\S+)", line)
+            if m:
+                return m.group(1)
+        if portfile.exists():
+            try:
+                lines = portfile.read_text(encoding="utf8", errors="replace").splitlines()
+                if len(lines) >= 2 and lines[0].strip().isdigit() and lines[1].strip():
+                    return f"ws://127.0.0.1:{lines[0].strip()}{lines[1].strip()}"
+            except OSError:
+                pass
+        if proc.poll() is not None:
+            break
+        time.sleep(.1)
+    tail = "\n".join(stderr_lines[-20:])
+    raise RuntimeError(
+        f"Browser DevTools endpoint not ready (rc={proc.poll()}, portfile={portfile.exists()})\n{tail}"
+    )
 
 
 def run(tmp, artifacts, stress, idle_seconds):
@@ -309,23 +370,35 @@ def run(tmp, artifacts, stress, idle_seconds):
         Path(".codelet").mkdir()
         Path(".codelet/settings.json").write_text('{"plugins":{"enabled":["cockpit"]}}', encoding="utf8")
     server, thread, url = backend()
-    profile = tmp / "browser"
-    chrome = os.environ.get("CHROME") or shutil.which("google-chrome") or r"C:\Program Files\Google\Chrome\Application\chrome.exe"
-    args = [chrome, "--headless=new", "--disable-background-networking", "--no-first-run", "--disable-sync"]
+    profile = (tmp / "browser").resolve()
+    profile.mkdir(parents=True, exist_ok=True)
     if stress:
         args = electron_args(tmp, env)
+    else:
+        chrome = _find_chrome()
+        args = [
+            chrome, "--headless=new", "--disable-gpu", "--disable-software-rasterizer",
+            "--no-sandbox", "--disable-dev-shm-usage", "--disable-extensions",
+            "--disable-background-networking", "--no-first-run", "--no-default-browser-check",
+            "--disable-sync", "--mute-audio", "--remote-allow-origins=*",
+        ]
     args.extend(["--remote-debugging-port=0", "--user-data-dir=" + str(profile)])
     if not stress:
         args.append("about:blank")
-    proc = subprocess.Popen(args, env=env, stderr=subprocess.DEVNULL)
+    proc = subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
+    stderr_lines: list[str] = []
+
+    def _drain_stderr() -> None:
+        assert proc.stderr is not None
+        for line in proc.stderr:
+            stderr_lines.append(line.rstrip())
+            if len(stderr_lines) > 80:
+                del stderr_lines[:20]
+
+    threading.Thread(target=_drain_stderr, daemon=True).start()
     try:
-        portfile = profile / "DevToolsActivePort"
-        for _ in range(150):
-            if portfile.exists() or proc.poll() is not None:
-                break
-            time.sleep(.1)
-        port, path = portfile.read_text().splitlines()[:2]
-        with connect("ws://127.0.0.1:" + port + path, max_size=10_000_000) as ws:
+        ws_url = _wait_devtools_ws(proc, profile / "DevToolsActivePort", stderr_lines)
+        with connect(ws_url, max_size=10_000_000) as ws:
             for _ in range(100):
                 ws.send(json.dumps(dict(id=0, method="Target.getTargets")))
                 items = json.loads(ws.recv(timeout=10))["result"]["targetInfos"]
