@@ -234,5 +234,116 @@ test('fmtMs formats durations across ms, s, m s, h m and d h without rollover gl
   assert.equal(ctx.fmtMs(90000000), '1d 01h');
 });
 
+test('appendTraceThinking renders collapsed <details> by default and keeps trace open when user expands', () => {
+  const mkEl = (tag, cls = '', text = '') => {
+    const classes = new Set(cls ? cls.split(/\s+/).filter(Boolean) : []);
+    const listeners = new Map();
+    const node = {
+      tagName: tag.toUpperCase(),
+      open: false,
+      innerHTML: '',
+      textContent: text || '',
+      scrollHeight: 100,
+      scrollTop: 0,
+      clientHeight: 100,
+      children: [],
+      classList: {
+        add: (...xs) => xs.forEach((x) => classes.add(x)),
+        remove: (...xs) => xs.forEach((x) => classes.delete(x)),
+        contains: (x) => classes.has(x),
+      },
+      get className() { return [...classes].join(' '); },
+      set className(v) {
+        classes.clear();
+        String(v || '').split(/\s+/).filter(Boolean).forEach((x) => classes.add(x));
+      },
+      appendChild(child) {
+        this.children.push(child);
+        if (child && child._isText) this.textContent += child.data;
+        return child;
+      },
+      addEventListener(ev, fn) {
+        listeners.set(ev, fn);
+      },
+      dispatch(ev) {
+        const fn = listeners.get(ev);
+        if (fn) fn();
+      },
+    };
+    return node;
+  };
+
+  let traceUpdates = 0;
+  const ctx = vm.createContext({
+    currentLang: 'zh',
+    SVG_BRAIN: '<svg class="ic"></svg>',
+    document: {
+      createElement: (tag) => mkEl(tag),
+      createTextNode: (data) => ({ _isText: true, data: String(data) }),
+    },
+    el: (tag, cls, text) => mkEl(tag, cls, text),
+    ensureTrace: () => {},
+    updateTraceSummary: () => { traceUpdates += 1; },
+    fmtDurationMs: (ms) => `${Math.round(ms)}ms`,
+    atBottom: () => false,
+    scroll: () => {},
+    performance: { now: () => 1000 },
+    requestAnimationFrame: (fn) => { fn(); return 0; },
+    cancelAnimationFrame: () => {},
+    setTimeout,
+    clearTimeout,
+    Date,
+  });
+
+  vm.runInContext(
+    app.slice(app.indexOf('function formatThinkingPreview('), app.indexOf('function appendToolCard(')),
+    ctx,
+  );
+
+  const a = {
+    finalized: false,
+    traceSteps: mkEl('div', 'trace-steps'),
+    thinkCount: 0,
+    keepTrace: false,
+    activeThinkBox: null,
+    activeThinkBody: null,
+    activeThinkText: '',
+    activeThinkStartedAt: 0,
+  };
+
+  ctx.appendTraceThinking(a, '第一步检查配置\n', { streaming: true });
+  assert.equal(a.traceSteps.children.length, 1);
+  const box = a.traceSteps.children[0];
+  assert.equal(box.tagName, 'DETAILS');
+  assert.equal(box.open, false);
+  assert.equal(box.classList.contains('trace-think'), true);
+  assert.equal(box.classList.contains('is-streaming'), true);
+  assert.equal(box._titleEl.textContent, '正在思考…');
+
+  ctx.appendTraceThinking(a, '第二步定位根因', { streaming: true });
+  ctx.finishActiveThinking(a);
+  assert.equal(box.open, false);
+  assert.equal(box.classList.contains('is-streaming'), false);
+  assert.equal(box._titleEl.textContent, '思考过程');
+  assert.equal(box.children[1].textContent, '第一步检查配置\n第二步定位根因');
+  assert.match(box._previewEl.textContent, /第一步检查配置 第二步定位根因/);
+  assert.match(box._metaEl.textContent, /15 字/);
+  assert.ok(traceUpdates >= 1);
+
+  // User clicks summary to expand -> keepTrace should become true
+  box.open = true;
+  box.dispatch('toggle');
+  assert.equal(a.keepTrace, true);
+
+  // Non-streaming historical thinking block is also collapsed by default
+  ctx.appendTraceThinking(a, '历史思考记录', { streaming: false });
+  const histBox = a.traceSteps.children[1];
+  assert.equal(histBox.tagName, 'DETAILS');
+  assert.equal(histBox.open, false);
+  assert.equal(histBox.classList.contains('is-streaming'), false);
+  assert.equal(histBox._titleEl.textContent, '思考过程');
+});
+
+
 
 

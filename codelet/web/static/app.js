@@ -1033,7 +1033,7 @@ function addMessage(role, { ts = null, container = null } = {}) {
   const entry = {
     msg, body, head, timeEl, bubble: null, text: "", fallbackNotes: [],
     traceEl: null, traceSteps: null, traceLabel: null, traceMeta: null,
-    activeThinkBody: null, activeThinkText: "",
+    activeThinkBox: null, activeThinkBody: null, activeThinkText: "", activeThinkStartedAt: 0,
     toolCount: 0, toolNames: [], errCount: 0, thinkCount: 0,
     startedAt: tsSec > 0 ? tsSec * 1000 : Date.now(), finalized: false,
     isPlan: false, planApproved: false, planComments: [], planUi: null,
@@ -1289,15 +1289,66 @@ function appendTraceEvent(a, text, tsSec = 0) {
   a.traceSteps.appendChild(row);
 }
 
-function flushTraceThinking(a) {
+function formatThinkingPreview(text) {
+  const flat = String(text || "").replace(/\s+/g, " ").trim();
+  if (!flat) return "";
+  return flat.length > 140 ? flat.slice(0, 140) + "…" : flat;
+}
+
+function formatThinkingMeta(text, durationMs = 0) {
+  const len = String(text || "").trim().length;
+  const parts = [];
+  if (durationMs >= 200) parts.push(fmtDurationMs(durationMs));
+  if (len > 0) parts.push(currentLang === "en" ? `${len} chars` : `${len} 字`);
+  return parts.join(" · ");
+}
+
+function _clearThinkFlushHandle(a) {
   if (!a) return;
   if (a._thinkRaf) { cancelAnimationFrame(a._thinkRaf); a._thinkRaf = 0; }
+  if (a._thinkTimeout) { clearTimeout(a._thinkTimeout); a._thinkTimeout = 0; }
+}
+
+function flushTraceThinking(a) {
+  if (!a) return;
+  _clearThinkFlushHandle(a);
   if (a._thinkPending && a.activeThinkBody) {
-    a.activeThinkBody.appendChild(document.createTextNode(a._thinkPending));
+    const body = a.activeThinkBody;
+    const stickBody = a.activeThinkBox && a.activeThinkBox.open
+      && (body.scrollHeight - body.scrollTop - body.clientHeight <= 24);
+    body.appendChild(document.createTextNode(a._thinkPending));
     a._thinkPending = "";
+    if (a.activeThinkBox) {
+      if (a.activeThinkBox._previewEl) {
+        a.activeThinkBox._previewEl.textContent = formatThinkingPreview(a.activeThinkText);
+      }
+      if (a.activeThinkBox._metaEl) {
+        a.activeThinkBox._metaEl.textContent = formatThinkingMeta(a.activeThinkText);
+      }
+    }
+    if (stickBody) body.scrollTop = body.scrollHeight;
     updateTraceSummary(a, { done: false });
     if (atBottom()) scroll();
   }
+}
+
+function finishActiveThinking(a) {
+  if (!a) return;
+  flushTraceThinking(a);
+  const box = a.activeThinkBox;
+  if (box) {
+    box.classList.remove("is-streaming");
+    if (box._titleEl) {
+      box._titleEl.textContent = currentLang === "en" ? "Thought process" : "思考过程";
+    }
+    const durMs = a.activeThinkStartedAt ? Math.max(0, Date.now() - a.activeThinkStartedAt) : 0;
+    if (box._previewEl) box._previewEl.textContent = formatThinkingPreview(a.activeThinkText);
+    if (box._metaEl) box._metaEl.textContent = formatThinkingMeta(a.activeThinkText, durMs);
+  }
+  a.activeThinkBox = null;
+  a.activeThinkBody = null;
+  a.activeThinkText = "";
+  a.activeThinkStartedAt = 0;
 }
 
 function appendTraceThinking(a, text, { streaming = false } = {}) {
@@ -1306,7 +1357,7 @@ function appendTraceThinking(a, text, { streaming = false } = {}) {
     a.activeThinkText += text;
     a._thinkPending = (a._thinkPending || "") + text;
     const now = performance.now();
-    if (!a._thinkRaf) {
+    if (!a._thinkRaf && !a._thinkTimeout) {
       const delay = Math.max(0, 65 - (now - (a._thinkLastFlush || 0)));
       if (delay <= 8) {
         a._thinkRaf = requestAnimationFrame(() => {
@@ -1315,8 +1366,8 @@ function appendTraceThinking(a, text, { streaming = false } = {}) {
           flushTraceThinking(a);
         });
       } else {
-        a._thinkRaf = setTimeout(() => {
-          a._thinkRaf = 0;
+        a._thinkTimeout = setTimeout(() => {
+          a._thinkTimeout = 0;
           a._thinkLastFlush = performance.now();
           flushTraceThinking(a);
         }, delay);
@@ -1324,19 +1375,44 @@ function appendTraceThinking(a, text, { streaming = false } = {}) {
     }
     return;
   }
-  const box = el("div", "trace-think");
-  const head = el("div", "trace-think-head");
-  head.innerHTML = SVG_BRAIN + "<span>思考过程</span>";
+  const box = document.createElement("details");
+  box.className = "trace-think" + (streaming ? " is-streaming" : "");
+  box.open = false;
+  const head = document.createElement("summary");
+  head.className = "trace-think-head";
+  head.innerHTML = '<svg class="ic trace-think-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>'
+    + SVG_BRAIN.replace('class="ic"', 'class="ic trace-think-ic"');
+  const titleEl = el(
+    "span",
+    "trace-think-title",
+    streaming
+      ? (currentLang === "en" ? "Thinking…" : "正在思考…")
+      : (currentLang === "en" ? "Thought process" : "思考过程"),
+  );
+  const previewEl = el("span", "trace-think-preview", formatThinkingPreview(text));
+  const metaEl = el("span", "trace-think-meta mono", formatThinkingMeta(text));
+  head.appendChild(titleEl);
+  head.appendChild(previewEl);
+  head.appendChild(metaEl);
   const body = el("div", "trace-think-body", text || "");
   box.appendChild(head);
   box.appendChild(body);
+  box._titleEl = titleEl;
+  box._previewEl = previewEl;
+  box._metaEl = metaEl;
+  box.addEventListener("toggle", () => {
+    if (box.open) a.keepTrace = true;
+  });
   a.traceSteps.appendChild(box);
   a.thinkCount += 1;
   if (streaming) {
+    a.activeThinkBox = box;
     a.activeThinkBody = body;
     a.activeThinkText = text || "";
+    a.activeThinkStartedAt = Date.now();
     a._thinkPending = "";
     a._thinkLastFlush = performance.now();
+    updateTraceSummary(a, { done: false });
   }
 }
 
@@ -1455,7 +1531,7 @@ function finalizeAssistantTurn(a, { cancelled = false, mode = "", turnCost = 0 }
     badge.textContent = currentLang === "en" ? "Stopped" : "已停止";
   }
   a._openTools?.clear();
-  a.activeThinkBody = null;
+  finishActiveThinking(a);
   clearThinking(a);
   const hasFinalText = Boolean((a.text || "").trim());
   a.bubble.classList.toggle("empty-bubble", !hasFinalText);
@@ -1615,9 +1691,8 @@ function render(ev) {
     case "text_delta": {
       setTurnPhase("writing");
       const a = ensureAssistant(); clearThinking(a);
-      flushTraceThinking(a);
+      finishActiveThinking(a);
       _bumpLiveTokens(a, ev.text || "");
-      a.activeThinkBody = null;
       a.text += ev.text;
       if (a.text === ev.text) countUnreadStep();
       a.bubble.classList.remove("empty-bubble");
@@ -1625,7 +1700,7 @@ function render(ev) {
       return;
     }
     case "stream_end": {
-      if (current) { flushTraceThinking(current); flushAssistantMarkdown(current); }
+      if (current) { finishActiveThinking(current); flushAssistantMarkdown(current); }
       if (atBottom()) scroll();
       return;
     }
@@ -1633,9 +1708,8 @@ function render(ev) {
       countUnreadStep();
       setTurnPhase("tools");
       const a = ensureAssistant(); clearThinking(a);
-      flushTraceThinking(a);
+      finishActiveThinking(a);
       flushAssistantMarkdown(a);
-      a.activeThinkBody = null;
       // Any text emitted before a tool call is intermediate narration -> move it into the trace above the final answer.
       if (a.text.trim()) {
         appendTraceNote(a, a.text);
@@ -4778,8 +4852,10 @@ function attachHistoryTrace(b, steps) {
   // Lazy DOM: compute summary from step metadata without building hidden tool cards
   // until the user actually expands the <details> disclosure.
   steps.forEach((st) => {
-    if (st.type === "thinking" && st.text) b.hasThinking = true;
-    else if (st.type === "tool") {
+    if (st.type === "thinking" && st.text) {
+      b.hasThinking = true;
+      b.thinkCount += 1;
+    } else if (st.type === "tool") {
       b.toolCount += 1;
       b.toolNames.push(st.name || "?");
       if (st.is_error) b.errCount += 1;
@@ -4793,6 +4869,7 @@ function attachHistoryTrace(b, steps) {
     b.toolCount = 0;
     b.toolNames = [];
     b.errCount = 0;
+    b.thinkCount = 0;
     b.hasThinking = false;
     hydrateTraceSteps(b, steps);
     updateTraceSummary(b, { done: true, showDuration: false });
