@@ -2,6 +2,7 @@
 
 | 文档 | 适合谁读 | 内容 |
 |---|---|---|
+| [TODO.md](TODO.md) | 后续迭代与实验计划 | 待办事项清单（含 Agent 评测体系升级与主流 Harness 对标评测等） |
 | [optimization-roadmap.md](optimization-roadmap.md) | 产品和工程迭代 | P0 至 P5 优化路线、拓展优先级与验收方式 |
 | [user-manual.md](user-manual.md) | 所有日常使用者 | 完整使用手册：桌面端 / Web 三栏工作台 / CLI、4 套配色与字号、快捷键、插件/技能/定时任务、自进化经验库与会话审计 |
 | [architecture.md](architecture.md) | 想看整体设计 | 系统组件图、模块职责、扩展点 |
