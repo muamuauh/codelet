@@ -790,29 +790,81 @@ function _splitTableRow(row) {
     c.trim().replace(/\x01PIPE\x01/g, "|").replace(/\x01T(\d+)\x01/g, (_, i) => saved[Number(i)])
   );
 }
+function _matchFenceOpen(line) {
+  const m = /^([ \t]*)(`{3,}|~{3,})(.*)$/.exec(line);
+  if (!m) return null;
+  const fence = m[2];
+  const fenceChar = fence[0];
+  const info = m[3] || "";
+  if (fenceChar === "`" && info.includes("`")) return null;
+  const langMatch = /^\s*([A-Za-z0-9_+#.-]*)/.exec(info);
+  return {
+    indent: m[1].length,
+    fence,
+    fenceChar,
+    fenceLen: fence.length,
+    lang: langMatch ? langMatch[1] : "",
+  };
+}
+function _matchFenceClose(line, fenceChar, fenceLen) {
+  const trimmed = line.replace(/^[ \t]+/, "").replace(/[ \t]+$/, "");
+  if (trimmed.length < fenceLen) return false;
+  for (let k = 0; k < trimmed.length; k++) {
+    if (trimmed[k] !== fenceChar) return false;
+  }
+  return true;
+}
+function _dedentCodeLine(line, maxIndent) {
+  if (!maxIndent || !line) return line;
+  let removed = 0;
+  while (removed < maxIndent && removed < line.length && (line[removed] === " " || line[removed] === "\t")) {
+    removed++;
+  }
+  return removed > 0 ? line.slice(removed) : line;
+}
+function _extractFencedBlocks(md, blocks) {
+  const rawLines = String(md).replace(/\r\n/g, "\n").split("\n");
+  const outLines = [];
+  let i = 0;
+  while (i < rawLines.length) {
+    const open = i + 1 < rawLines.length ? _matchFenceOpen(rawLines[i]) : null;
+    if (!open) {
+      outLines.push(rawLines[i]);
+      i++;
+      continue;
+    }
+    i++;
+    const codeLines = [];
+    while (i < rawLines.length) {
+      if (_matchFenceClose(rawLines[i], open.fenceChar, open.fenceLen)) {
+        i++;
+        break;
+      }
+      codeLines.push(_dedentCodeLine(rawLines[i], open.indent));
+      i++;
+    }
+    const code = codeLines.join("\n");
+    const idx = blocks.length;
+    const lineCount = code ? code.split("\n").length : 0;
+    const isLong = lineCount > 25;
+    blocks.push(
+      `<div class="code-block${isLong ? " collapsible" : ""}"><div class="code-head">` +
+      `<span class="code-lang">${escHtml(open.lang || "text")}${lineCount > 1 ? `<span class="code-lines">${lineCount}L</span>` : ""}</span>` +
+      `<div class="code-head-acts">` +
+      `<button class="code-wrap" type="button" title="切换自动换行">Wrap</button>` +
+      `<button class="code-copy" type="button">${SVG_COPY}<span>Copy</span></button></div></div>` +
+      `<pre><code>${highlightCode(code, open.lang)}</code></pre>` +
+      (isLong ? `<button class="code-expand-btn" type="button" data-lines="${lineCount}">展开全部 (${lineCount} 行)</button>` : "") +
+      `</div>`
+    );
+    outLines.push(`\x00B${idx}\x00`);
+  }
+  return outLines;
+}
 function renderMarkdown(md) {
   if (!md) return "";
   const blocks = [];
-  const text = String(md).replace(/\r\n/g, "\n").replace(
-    /(^|\n)(`{3,})([A-Za-z0-9_+#.-]*)[ \t]*\n([\s\S]*?)(?:(?:\n|(?<=\n))\2[ \t]*(?=\n|$)|$)/g,
-    (_, lead, _fence, lang, code) => {
-      const idx = blocks.length;
-      const lineCount = code ? code.split("\n").length : 0;
-      const isLong = lineCount > 25;
-      blocks.push(
-        `<div class="code-block${isLong ? " collapsible" : ""}"><div class="code-head">` +
-        `<span class="code-lang">${escHtml(lang || "text")}${lineCount > 1 ? `<span class="code-lines">${lineCount}L</span>` : ""}</span>` +
-        `<div class="code-head-acts">` +
-        `<button class="code-wrap" type="button" title="切换自动换行">Wrap</button>` +
-        `<button class="code-copy" type="button">${SVG_COPY}<span>Copy</span></button></div></div>` +
-        `<pre><code>${highlightCode(code, lang)}</code></pre>` +
-        (isLong ? `<button class="code-expand-btn" type="button" data-lines="${lineCount}">展开全部 (${lineCount} 行)</button>` : "") +
-        `</div>`
-      );
-      return `${lead}\x00B${idx}\x00\n`;
-    }
-  );
-  const lines = text.split("\n"), out = [];
+  const lines = _extractFencedBlocks(md, blocks), out = [];
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
@@ -858,9 +910,10 @@ function renderMarkdown(md) {
       continue;
     }
     if (/^\s*\d+\.\s+/.test(line)) {
+      const startNum = Number(line.match(/^\s*(\d+)\.\s+/)[1]);
       const items = [];
       while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) { items.push(`<li>${renderInline(lines[i].replace(/^\s*\d+\.\s+/, ""))}</li>`); i++; }
-      out.push(`<ol>${items.join("")}</ol>`);
+      out.push(startNum !== 1 ? `<ol start="${startNum}">${items.join("")}</ol>` : `<ol>${items.join("")}</ol>`);
       continue;
     }
     const p = [];
@@ -888,14 +941,14 @@ function advanceMarkdown(state, text) {
     const line = text.slice(state.lineStart, end).replace(/\r$/, "");
     state.scanned = state.lineStart = end + 1;
     if (state.fence) {
-      if (line.trimEnd() === state.fence && /^`+[ \t]*$/.test(line)) {
+      if (_matchFenceClose(line, state.fence[0], state.fence.length)) {
         state.fence = "";
         state.stable = end + 1;
       }
     } else {
-      const open = /^(`{3,})[A-Za-z0-9_+#.-]*[ \t]*$/.exec(line);
+      const open = _matchFenceOpen(line);
       if (open) {
-        state.fence = open[1];
+        state.fence = open.fence;
         state.body = end + 1;
       } else if (!line.trim()) {
         state.stable = end + 1;

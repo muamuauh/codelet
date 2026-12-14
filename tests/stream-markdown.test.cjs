@@ -30,6 +30,22 @@ test("arbitrary chunk boundaries match full Markdown, including CRLF and unfinis
     [fence + "\x60md", fence, "", "inner", fence + "\x60", "", "outside"],
     [fence, fence, "after", "", fence + "js", "a", "", "b"],
     [fence + "py", "print(1)", fence, fence + "text", "last", fence],
+    [
+      "1. **给窗口上下限留边距**：",
+      "",
+      "   " + fence + "python",
+      "   span = high - low",
+      "   pad = span * 0.15 if span > 0 else max(abs(high) * 0.01, 1.0)",
+      "   low, high = low - pad, high + pad",
+      "   " + fence,
+      "",
+      "2. **网格改由刻度驱动**：说明。",
+      "",
+      "3. **可选**：",
+      "  ~~~js title=\"demo.js\"",
+      "  const a = 1 * 2;",
+      "  ~~~",
+    ],
   ];
   for (const lines of examples) {
     for (const newline of ["\n", "\r\n"]) {
@@ -51,6 +67,33 @@ test("blank lines inside long code stay in the live preview until the matching f
   ctx.advanceMarkdown(state, closed + "more");
   assert.equal(state.stable, closed.length);
   assert.equal(state.fence, "");
+});
+
+test("indented fenced code blocks dedent cleanly and preserve ordered list numbering", () => {
+  const fence = "\x60".repeat(3);
+  const md = [
+    "1. **给窗口上下限留边距**：",
+    "",
+    "   " + fence + "python",
+    "   span = high - low",
+    "   pad = span * 0.15 if span > 0 else max(abs(high) * 0.01, 1.0)",
+    "   low, high = low - pad, high + pad",
+    "   " + fence,
+    "",
+    "2. **网格改由刻度驱动**：说明。",
+    "",
+    "3. **可选**：这里有行内 " + fence + "code" + fence + " 不应开块。",
+  ].join("\n");
+  const html = ctx.renderMarkdown(md);
+  assert.match(html, /<div class="code-block">.*<span class="code-lang">python<span class="code-lines">3L<\/span><\/span>/);
+  // Asterisks inside code must NOT be turned into <em> tags
+  assert.doesNotMatch(html, /<em>/);
+  assert.match(html, /span = high - low\n/);
+  // Common 3-space indent stripped from code lines
+  assert.doesNotMatch(html, /<pre><code>   span/);
+  // Ordered list items separated by blocks keep their numbers
+  assert.match(html, /<ol start="2"><li><strong>网格改由刻度驱动<\/strong>/);
+  assert.match(html, /<ol start="3"><li><strong>可选<\/strong>/);
 });
 
 test("cockpit distinguishes zero from unknown and explains previous long misses", () => {
