@@ -279,6 +279,7 @@ class WebSocketSink(TurnEventSink):
         self.pending: dict[str, asyncio.Future[bool]] = {}
         self.pending_meta: dict[str, dict[str, Any]] = {}
         self.pending_questions: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self.pending_plan_approvals: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self.attached: bool = True
 
     def _emit(self, frame: dict[str, Any]) -> None:
@@ -628,6 +629,8 @@ class Connection:
             sink=bound_sink,
             confirm_callback=lambda tn, df, _s=bound_sink: self._confirm(tn, df, _s),
             ask_user_callback=lambda qs, _s=bound_sink: self._ask_user(qs, _s),
+            plan_approval_callback=lambda pl, _s=bound_sink: self._approve_plan(pl, _s),
+            on_mode_change=self._on_agent_mode_change,
             skill_index=loaded_skills,
             workspace=self.workspace,
         )
@@ -684,7 +687,8 @@ class Connection:
 
     _CODING_MINIMAL_TOOLS = frozenset({
         "read_file", "write_file", "edit_file", "glob", "grep", "bash",
-        "todo_write", "ask_user", "skill", "memory", "session_search",
+        "todo_write", "ask_user", "ask_user_question", "enter_plan_mode", "exit_plan_mode",
+        "skill", "memory", "session_search",
     })
 
     @classmethod
@@ -703,7 +707,10 @@ class Connection:
             elif preset == "coding-minimal":
                 agent.set_tool_enabled(tname, tname in cls._CODING_MINIMAL_TOOLS)
             elif preset == "read-only":
-                allow = bool(getattr(tool, "read_only", False)) or tname in ("memory", "ask_user", "skill_manage", "experience")
+                allow = bool(getattr(tool, "read_only", False)) or tname in (
+                    "memory", "ask_user", "ask_user_question", "enter_plan_mode", "exit_plan_mode",
+                    "skill_manage", "experience",
+                )
                 agent.set_tool_enabled(tname, allow)
 
     # ---- plugin API v2: host hooks ----
@@ -883,6 +890,77 @@ class Connection:
                     return True
         return False
 
+    async def _approve_plan(
+        self,
+        payload: dict[str, Any],
+        sink: WebSocketSink | None = None,
+    ) -> dict[str, Any]:
+        """Async plan approval: show an interactive plan review card in the browser
+        and await approve / revise / reject within the same turn."""
+        req_id = uuid.uuid4().hex[:8]
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        target_sink = sink or self.sink
+        target_sink.pending_plan_approvals[req_id] = fut
+        target_sink._emit({
+            "type": "plan_approval_request",
+            "id": req_id,
+            "title": str(payload.get("title") or "Implementation Plan"),
+            "plan": str(payload.get("plan") or ""),
+            "summary": str(payload.get("summary") or ""),
+            "version": int(payload.get("version") or 1),
+            "target_mode": str(payload.get("target_mode") or "auto"),
+        })
+        try:
+            return await fut
+        finally:
+            target_sink.pending_plan_approvals.pop(req_id, None)
+            target_sink._emit({
+                "type": "plan_approval_resolved",
+                "id": req_id,
+            })
+
+    def _resolve_plan_approval(self, req_id: str, response: dict[str, Any]) -> bool:
+        """Resolve a pending `exit_plan_mode` approval across this connection,
+        sibling connections, or managed sessions."""
+        if not req_id:
+            return False
+        fut = self.pending_plan_approvals.get(req_id)
+        if fut is None:
+            fut = next(
+                (b.sink.pending_plan_approvals[req_id] for b in self._bg_sessions.values()
+                 if req_id in b.sink.pending_plan_approvals),
+                None,
+            )
+        if fut is not None and not fut.done():
+            fut.set_result(response)
+            return True
+        if self._all_connections is not None:
+            for other in list(self._all_connections):
+                if other is self:
+                    continue
+                ofut = other.pending_plan_approvals.get(req_id)
+                if ofut is not None and not ofut.done():
+                    ofut.set_result(response)
+                    return True
+        if self.managed_mgr is not None:
+            for ms in list(self.managed_mgr.sessions.values()):
+                if ms.resolve(req_id, response):
+                    return True
+        return False
+
+    def _on_agent_mode_change(self, new_mode: str, source: str) -> None:
+        """Keep Connection & workspace preferences synced when tools switch mode."""
+        m = (new_mode or "").strip().lower()
+        if m not in ("normal", "ask", "auto", "plan"):
+            return
+        self.mode = m
+        if self.managed is not None:
+            self.managed.mode = m
+            self.managed.manager.changed()
+        if source != "enter_plan_mode":
+            _save_workspace_state(self.workspace, {"mode": m})
+            _save_workspace_state("__defaults__", {"mode": m})
+
     # ---- outbound pump ----
 
     async def sender(self) -> None:
@@ -1048,6 +1126,16 @@ class Connection:
                 # Never silently leave the client stuck in `running` if the turn was
                 # already cancelled or the WebSocket reconnected while the user was choosing.
                 self.send({"type": "question_expired", "id": req_id})
+        elif kind == "plan_approval_response":
+            req_id = str(frame.get("id") or "")
+            resp = {
+                "decision": str(frame.get("decision") or "reject").strip().lower(),
+                "target_mode": str(frame.get("target_mode") or "").strip().lower(),
+                "feedback": str(frame.get("feedback") or ""),
+            }
+            resolved = self._resolve_plan_approval(req_id, resp)
+            if not resolved:
+                self.send({"type": "plan_approval_expired", "id": req_id})
         elif kind == "set_mode":
             self._set_mode(str(frame.get("mode", "")))
         elif kind == "set_effort":
@@ -1408,6 +1496,10 @@ class Connection:
     @property
     def pending_questions(self):
         return self.sink.pending_questions
+
+    @property
+    def pending_plan_approvals(self):
+        return self.sink.pending_plan_approvals
 
     def _viewer(self, sink: WebSocketSink) -> Connection | None:
         if getattr(self, "sink", None) is sink:
@@ -1782,6 +1874,9 @@ class Connection:
         for fut in list(self.pending_questions.values()):
             if not fut.done():
                 fut.set_result({"skipped": True, "answers": {}})
+        for fut in list(self.pending_plan_approvals.values()):
+            if not fut.done():
+                fut.set_result({"decision": "reject", "feedback": ""})
         if self._active_turn_task is not None and not self._active_turn_task.done():
             self._active_turn_task.cancel()
         for t in list(self._pending_turn_tasks):
@@ -3212,8 +3307,16 @@ def create_app(
         config = _build_config(ns, cfg_settings)
         import io as _io
         quiet = Console(file=_io.StringIO())
+        def _managed_mode_sync(new_mode: str, _source: str, _s=session) -> None:
+            m = (new_mode or "").strip().lower()
+            if m in ("normal", "ask", "auto", "plan"):
+                _s.mode = m
+                _s.manager.changed()
+
         agent = AgentLoop(config=config, console=quiet, sink=sink,
                           confirm_callback=session.confirm, ask_user_callback=session.ask_user,
+                          plan_approval_callback=session.approve_plan,
+                          on_mode_change=_managed_mode_sync,
                           skill_index=load_skills(), workspace=workspace)
         for tname in ws_state.get("disabled_tools") or []:
             if isinstance(tname, str) and tname:
@@ -5393,6 +5496,27 @@ def create_app(
                 return {"ok": True, "resolved": True}
         for ms in list(managed.sessions.values()):
             if ms.resolve(req_id, answer):
+                return {"ok": True, "resolved": True}
+        return JSONResponse({"ok": False, "resolved": False, "expired": True}, status_code=404)
+
+    @app.post("/api/plan-approvals/{req_id}/respond")
+    async def api_respond_plan_approval(req_id: str, request: Request) -> Any:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "Body must be an object"}, status_code=400)
+        resp = {
+            "decision": str(body.get("decision") or "reject").strip().lower(),
+            "target_mode": str(body.get("target_mode") or "").strip().lower(),
+            "feedback": str(body.get("feedback") or ""),
+        }
+        for conn in list(connections):
+            if conn._resolve_plan_approval(req_id, resp):
+                return {"ok": True, "resolved": True}
+        for ms in list(managed.sessions.values()):
+            if ms.resolve(req_id, resp):
                 return {"ok": True, "resolved": True}
         return JSONResponse({"ok": False, "resolved": False, "expired": True}, status_code=404)
 

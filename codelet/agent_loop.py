@@ -200,6 +200,8 @@ class AgentLoop:
         telemetry: Telemetry | None = None,
         confirm_callback: "ConfirmCallback | None" = None,
         ask_user_callback: "Callable[[list[dict[str, Any]]], Any] | None" = None,
+        plan_approval_callback: "Callable[[dict[str, Any]], Any] | None" = None,
+        on_mode_change: "Callable[[str, str], None] | None" = None,
         trajectory: Trajectory | None = None,
         workspace: "str | Path | None" = None,
         _is_subagent: bool = False,
@@ -213,12 +215,14 @@ class AgentLoop:
         _ws_token = _ws.set(self.workspace)
         try:
             self._init(config, registry, client, console, sink, skill_index, todo_store, allowed_tools,
-                       hook_runner, telemetry, confirm_callback, ask_user_callback, trajectory, _is_subagent, _depth)
+                       hook_runner, telemetry, confirm_callback, ask_user_callback,
+                       plan_approval_callback, on_mode_change, trajectory, _is_subagent, _depth)
         finally:
             _ws.reset(_ws_token)
 
     def _init(self, config, registry, client, console, sink, skill_index, todo_store, allowed_tools,  # noqa: PLR0913
-              hook_runner, telemetry, confirm_callback, ask_user_callback, trajectory, _is_subagent, _depth=0) -> None:
+              hook_runner, telemetry, confirm_callback, ask_user_callback,
+              plan_approval_callback, on_mode_change, trajectory, _is_subagent, _depth=0) -> None:
         self.config = config or Config()
         # Per-step record (evals, `--trace`). None = off; every call site is a
         # no-op then. Subagents get a child view from the SubAgent runner.
@@ -261,6 +265,9 @@ class AgentLoop:
         self.todo_store = todo_store or TodoStore()
         # Persisted plan document state (updated in PLAN mode / web Plan tab).
         self.plan_state: dict[str, Any] | None = None
+        # Mode remembered when `enter_plan_mode` temporarily switches into PLAN.
+        self._pre_plan_mode: PermissionMode | None = None
+        self._on_mode_change: Callable[[str, str], None] | None = on_mode_change
         # Per-turn spend & optional budget guard flags.
         self.last_turn_cost_usd: float = 0.0
         self.last_cost_limit_hit: bool = False
@@ -288,6 +295,10 @@ class AgentLoop:
         self._ask_user_callback: Callable[[list[dict[str, Any]]], Any] | None = (
             ask_user_callback if ask_user_callback is not None
             else (None if _is_subagent else self._default_ask_user)
+        )
+        self._plan_approval_callback: Callable[[dict[str, Any]], Any] | None = (
+            plan_approval_callback if plan_approval_callback is not None
+            else (None if _is_subagent else self._default_plan_approval)
         )
 
         # Honor an explicit `allowed_tools` whitelist by stripping anything
@@ -960,8 +971,11 @@ class AgentLoop:
         if self.context.depth == 0:
             from .tools.install_skill import InstallSkillTool
             from .tools.ask_user import AskUserQuestionTool
+            from .tools.plan_mode import EnterPlanModeTool, ExitPlanModeTool
             maybe("install_skill", InstallSkillTool)
             maybe("ask_user_question", lambda: AskUserQuestionTool(self))
+            maybe("enter_plan_mode", lambda: EnterPlanModeTool(self))
+            maybe("exit_plan_mode", lambda: ExitPlanModeTool(self))
             from .tools.plugin_info import PluginInfoTool
             maybe("plugin_info", lambda: PluginInfoTool(self))
             from .tools.schedule_tool import ScheduleTaskTool
@@ -2566,6 +2580,172 @@ class AgentLoop:
                     custom_parts.append(tok)
             answers[q["id"]] = {"selected": selected, "custom": ", ".join(custom_parts)}
         return {"skipped": False, "answers": answers}
+
+    def _emit_mode_changed(self, new_mode: str, prev_mode: str, source: str, reason: str = "") -> None:
+        if self._on_mode_change is not None:
+            with contextlib.suppress(Exception):
+                self._on_mode_change(new_mode, source)
+        emit_fn = getattr(self._sink, "_emit", None)
+        if callable(emit_fn):
+            with contextlib.suppress(Exception):
+                emit_fn({
+                    "type": "mode_changed",
+                    "mode": new_mode,
+                    "previous_mode": prev_mode,
+                    "source": source,
+                    "reason": reason,
+                })
+
+    def enter_plan_mode(self, reason: str = "") -> str:
+        """Voluntarily switch into read-only PLAN mode (Claude Code EnterPlanMode)."""
+        cur = self.config.permission_mode
+        if cur == PermissionMode.PLAN:
+            return (
+                "Already in PLAN mode (read-only). Inspect files, call `ask_user_question` "
+                "if requirements are ambiguous, and call `exit_plan_mode` when your plan is ready."
+            )
+        self._pre_plan_mode = cur
+        self.set_permission_mode(PermissionMode.PLAN)
+        self._sink.notice(
+            f"mode: plan (entered by agent{f' — {reason}' if reason else ''})",
+            level="dim",
+        )
+        self._emit_mode_changed("plan", cur.value, "enter_plan_mode", reason=reason)
+        why = f" Reason: {reason}." if reason else ""
+        return (
+            f"[Entered PLAN mode (read-only); previous mode '{cur.value}' saved]{why} "
+            "Write and mutating shell tools are now blocked. Inspect the codebase with read-only "
+            "tools, call `ask_user_question` if key choices are ambiguous, and then call "
+            "`exit_plan_mode(title, plan, summary)` to present your concrete plan for approval."
+        )
+
+    def _update_plan_state_for_approval(self, title: str, plan: str, status: str) -> dict[str, Any]:
+        prev = self.plan_state if isinstance(self.plan_state, dict) else {}
+        prev_ver = int(prev.get("version") or 0)
+        prev_content = str(prev.get("content") or "")
+        version = prev_ver if (prev_ver > 0 and prev_content == plan) else (prev_ver + 1)
+        state = {
+            **prev,
+            "title": title,
+            "content": plan,
+            "status": status,
+            "version": version,
+            "updated_at": time.time(),
+        }
+        self.plan_state = state
+        emit_fn = getattr(self._sink, "_emit", None)
+        if callable(emit_fn):
+            with contextlib.suppress(Exception):
+                emit_fn({"type": "plan", "plan": state})
+        return state
+
+    def _apply_plan_decision(self, title: str, plan: str, res: dict[str, Any], default_target: PermissionMode) -> str:
+        from .tools.plan_mode import format_plan_approval_result
+
+        decision = str(res.get("decision") or "reject").strip().lower()
+        feedback = str(res.get("feedback") or "").strip()
+        if decision == "approve":
+            raw_target = str(res.get("target_mode") or "").strip().lower()
+            if raw_target in ("auto", "normal", "ask"):
+                target = PermissionMode(raw_target)
+            else:
+                target = default_target
+            prev_val = self.config.permission_mode.value
+            self.set_permission_mode(target)
+            self._pre_plan_mode = None
+            if self._turn is not None and self._turn.read_only:
+                self._turn = TurnPolicy("edit", read_only=False, note="")
+                emit_fn = getattr(self._sink, "_emit", None)
+                if callable(emit_fn):
+                    with contextlib.suppress(Exception):
+                        emit_fn({
+                            "type": "turn_policy",
+                            "label": "edit",
+                            "read_only": False,
+                            "source": "plan_approved",
+                        })
+            self._update_plan_state_for_approval(title, plan, "approved")
+            self._sink.notice(f"plan approved -> switched to {target.value} mode", level="dim")
+            self._emit_mode_changed(target.value, prev_val, "exit_plan_mode")
+            return format_plan_approval_result("approve", target_mode=target.value, feedback=feedback)
+
+        status = "draft"
+        self._update_plan_state_for_approval(title, plan, status)
+        if decision == "revise":
+            return format_plan_approval_result("revise", feedback=feedback)
+        return format_plan_approval_result("reject", feedback=feedback)
+
+    async def exit_plan_mode(self, *, title: str, plan: str, summary: str = "") -> str:
+        """Present a finalized plan for interactive approval and unlock writes on approve."""
+        default_target = (
+            self._pre_plan_mode
+            if (self._pre_plan_mode is not None and self._pre_plan_mode != PermissionMode.PLAN)
+            else PermissionMode.AUTO
+        )
+        state = self._update_plan_state_for_approval(title, plan, "pending_approval")
+        payload = {
+            "title": title,
+            "plan": plan,
+            "summary": summary,
+            "version": state.get("version", 1),
+            "target_mode": default_target.value,
+        }
+        if self._plan_approval_callback is None:
+            res: dict[str, Any] = {"decision": "reject", "feedback": ""}
+        else:
+            raw = self._plan_approval_callback(payload)
+            if inspect.isawaitable(raw):
+                raw = await raw
+            res = dict(raw) if isinstance(raw, dict) else {"decision": "reject", "feedback": ""}
+        return self._apply_plan_decision(title, plan, res, default_target)
+
+    def exit_plan_mode_sync(self, *, title: str, plan: str, summary: str = "") -> str:
+        """Synchronous fallback for `ExitPlanModeTool.execute`."""
+        default_target = (
+            self._pre_plan_mode
+            if (self._pre_plan_mode is not None and self._pre_plan_mode != PermissionMode.PLAN)
+            else PermissionMode.AUTO
+        )
+        state = self._update_plan_state_for_approval(title, plan, "pending_approval")
+        payload = {
+            "title": title,
+            "plan": plan,
+            "summary": summary,
+            "version": state.get("version", 1),
+            "target_mode": default_target.value,
+        }
+        if self._plan_approval_callback is None:
+            res: dict[str, Any] = {"decision": "reject", "feedback": ""}
+        else:
+            raw = self._plan_approval_callback(payload)
+            res = dict(raw) if isinstance(raw, dict) else {"decision": "reject", "feedback": ""}
+        return self._apply_plan_decision(title, plan, res, default_target)
+
+    def _default_plan_approval(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Interactive terminal fallback for `exit_plan_mode` in CLI REPL mode."""
+        title = str(payload.get("title") or "Implementation Plan")
+        plan = str(payload.get("plan") or "")
+        target = str(payload.get("target_mode") or "auto")
+        self.console.print(f"\n[bold cyan]Plan ready for approval:[/bold cyan] [bold]{title}[/bold]")
+        self.console.print(plan)
+        try:
+            raw = self.console.input(
+                f"[bold]Approve plan & switch to {target}?[/bold] [y=approve / r=revise / n=cancel]: "
+            ).strip()
+        except (EOFError, KeyboardInterrupt):
+            return {"decision": "reject", "feedback": ""}
+        low = raw.lower()
+        if low in ("y", "yes", ""):
+            return {"decision": "approve", "target_mode": target, "feedback": ""}
+        if low in ("r", "revise"):
+            try:
+                fb = self.console.input("[bold]Revision feedback:[/bold] ").strip()
+            except (EOFError, KeyboardInterrupt):
+                fb = ""
+            return {"decision": "revise", "feedback": fb}
+        if low in ("n", "no"):
+            return {"decision": "reject", "feedback": ""}
+        return {"decision": "revise", "feedback": raw}
 
     def _default_confirm(self, tool_name: str, diff: str) -> bool:
         """Render a colored diff via Rich and prompt for y/n.

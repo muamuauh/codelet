@@ -311,6 +311,10 @@ class ManagedSession:
         res = await self._wait({"type": "user_question", "questions": questions})
         return res if isinstance(res, dict) else {"skipped": True, "answers": {}}
 
+    async def approve_plan(self, payload: dict[str, Any]) -> dict[str, Any]:
+        res = await self._wait({"type": "plan_approval_request", **payload})
+        return res if isinstance(res, dict) else {"decision": "reject", "feedback": ""}
+
     async def _wait(self, frame: dict[str, Any]) -> Any:
         req_id = uuid.uuid4().hex[:8]
         fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
@@ -327,6 +331,8 @@ class ManagedSession:
                 _report(self._status, "running")
             if frame["type"] == "user_question":
                 self.sink.emit({"type": "user_question_resolved", "id": req_id}, record=False)
+            elif frame["type"] == "plan_approval_request":
+                self.sink.emit({"type": "plan_approval_resolved", "id": req_id}, record=False)
             self.manager.changed()
 
     def resolve(self, req_id: str, value: Any) -> bool:
