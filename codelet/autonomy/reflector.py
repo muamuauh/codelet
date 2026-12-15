@@ -43,8 +43,10 @@ Rules:
   "cue": "<concrete trigger situation in user's language>",
   "lesson": "<clear, actionable rule in user's language>",
   "evidence": "<brief concrete evidence from this turn in user's language>",
-  "confidence": "medium" | "high"
+  "confidence": "medium" | "high",
+  "suggest_skill": {"name": "optional-kebab-skill-name", "reason": "optional short reason if this multi-step workflow also warrants a full SKILL.md"}
 }
+(Omit `suggest_skill` unless this turn established a reusable 3+ step procedural SOP.)
 """
 
 
@@ -198,6 +200,14 @@ async def propose_experience_card(
         if _is_near_duplicate(cue, lesson, ex):
             return None
 
+    suggest_skill: dict[str, str] | None = None
+    raw_sk = parsed.get("suggest_skill")
+    if isinstance(raw_sk, dict):
+        sk_name = normalize_key(str(raw_sk.get("name") or ""))
+        sk_reason = str(raw_sk.get("reason") or "").strip()[:180]
+        if sk_name and sk_reason and not contains_secret(sk_reason):
+            suggest_skill = {"name": sk_name, "reason": sk_reason}
+
     return {
         "key": key,
         "scope": scope,
@@ -209,6 +219,7 @@ async def propose_experience_card(
         "workspace": str(Path(workspace).expanduser().resolve()) if workspace else "",
         "display_path": _display_path_for(scope, key),
         "existing": existing_match,
+        "suggest_skill": suggest_skill,
     }
 
 

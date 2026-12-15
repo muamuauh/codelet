@@ -36,6 +36,7 @@ from ...experience import (
     SCOPES as EXP_SCOPES,
     ExperienceEntry,
     ExperienceLibrary,
+    format_hygiene_markdown,
     normalize_key,
     render_card,
     validate_entry,
@@ -47,6 +48,7 @@ from ...harness_surface import (
     validate_skill_metadata,
 )
 from ...plugins.base import PluginContext
+from ...skills.loader import Skill, parse_skill_file
 from ...tools.base import Tool, ToolResult
 
 DEFAULT_DIR = ".codelet/evolved"
@@ -133,16 +135,21 @@ PROMPT_SECTION = (
     "ships only compiled code, so that skill is the source of truth. To check the running "
     "codelet (API version, a plugin's effective config, what got registered), call the "
     "read-only `plugin_info` tool instead of writing probe plugins.\n\n"
-    "### Conversational review & self-evolution (`evolve_audit`)\n\n"
+    "### Procedural skills (`skill_manage`) & conversational review (`evolve_audit`)\n\n"
+    "Use **`skill_manage`** (`list`/`read`/`create`/`patch`/`delete`) to capture or refine "
+    "reusable multi-step SOP workflows as `SKILL.md` files (project `.codelet/skills/` or user "
+    "`~/.codelet/skills/`) without creating a full plugin. Keep short single-rule lessons in "
+    "`experience` and multi-step procedures in `skill_manage`.\n\n"
     "When the user asks in natural language to review/audit recent conversations, reflect on "
-    "failures, or self-evolve (e.g. \"复盘最近的对话并自进化\", \"audit recent sessions\"), "
-    "**call the read-only `evolve_audit` tool directly** (`action='reflect'` for a full "
-    "reflection brief with error evidence + existing cards/tools, `'audit'` for metrics only, "
-    "or `'status'` for current evolved tools & experience cards). NEVER ask the user to "
-    "manually run `/evolve audit` or `/evolve reflect` in chat. After analyzing the evidence, "
-    "if the user asked to evolve and the current turn allows writes, directly record "
-    "high-signal, non-duplicate INV/DOM lessons via `experience(action='record', ...)` (or "
-    "build a reusable tool via `create_tool` when warranted) and summarize what changed."
+    "failures, check memory/experience bloat, or self-evolve (e.g. \"复盘最近的对话并自进化\", "
+    "\"audit recent sessions\"), **call the read-only `evolve_audit` tool directly** "
+    "(`action='reflect'` for a full reflection brief + hygiene check, `'audit'` for metrics + "
+    "hygiene, `'hygiene'` for memory/experience GC only, or `'status'` for current inventory). "
+    "NEVER ask the user to manually run `/evolve audit` or `/evolve reflect` in chat. After "
+    "analyzing the evidence, if the user asked to evolve and the current turn allows writes, "
+    "directly record high-signal, non-duplicate INV/DOM lessons via `experience(action='record', ...)`, "
+    "archive stale/duplicate cards via `experience(action='archive', ...)`, create/patch SOPs via "
+    "`skill_manage`, or build a reusable tool via `create_tool` when warranted."
 )
 
 
@@ -683,12 +690,12 @@ class ExperienceTool(Tool):
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["index", "view", "record", "delete"],
-                    "description": "Operation to perform.",
+                    "enum": ["index", "view", "record", "archive", "delete"],
+                    "description": "Operation to perform ('archive' moves a stale/duplicate card into _archive/).",
                 },
                 "key": {
                     "type": "string",
-                    "description": "Short kebab/snake identifier (required for view/record/delete).",
+                    "description": "Short kebab/snake identifier (required for view/record/archive/delete).",
                 },
                 "scope": {
                     "type": "string",
@@ -724,17 +731,18 @@ class ExperienceTool(Tool):
 
     def preview_diff(self, params: dict[str, Any]) -> str | None:
         action = str(params.get("action") or "").strip().lower()
-        if action not in ("record", "delete"):
+        if action not in ("record", "archive", "delete"):
             return None
         key = normalize_key(str(params.get("key") or ""))
         scope = str(params.get("scope") or "dom").strip().lower()
         if scope not in EXP_SCOPES:
             scope = "dom"
-        if action == "delete":
+        if action in ("archive", "delete"):
             existing = self._lib.view(key, scope=params.get("scope"))
             if existing is None:
                 return None
-            return f"# Delete experience card: {existing.path}\n{existing.index_line()}"
+            verb = "Archive" if action == "archive" else "Delete"
+            return f"# {verb} experience card: {existing.path}\n{existing.index_line()}"
         candidate = ExperienceEntry(
             key=key,
             scope=scope,
@@ -799,6 +807,15 @@ class ExperienceTool(Tool):
                        f"confidence={saved.confidence}) at {saved.path}. INDEX.md rebuilt."
             )
 
+        if action == "archive":
+            key = str(params.get("key") or "").strip()
+            if not key:
+                return ToolResult(output="Error: 'key' is required for action='archive'.", is_error=True)
+            archived_to = self._lib.archive(key, scope=params.get("scope") or None)
+            if archived_to is None:
+                return ToolResult(output=f"Experience '{key}' not found.", is_error=True)
+            return ToolResult(output=f"Archived experience '{key}' to {archived_to} and rebuilt INDEX.md.")
+
         if action == "delete":
             key = str(params.get("key") or "").strip()
             if not key:
@@ -809,6 +826,335 @@ class ExperienceTool(Tool):
             return ToolResult(output=f"Deleted experience '{key}' and rebuilt INDEX.md.")
 
         return ToolResult(output=f"Error: unknown action {action!r}.", is_error=True)
+
+
+def _render_skill_markdown(
+    *,
+    name: str,
+    description: str,
+    body: str,
+    triggers: list[str] | None = None,
+    category: str = "",
+    allowed_tools: list[str] | None = None,
+) -> str:
+    clean_desc = " ".join(str(description or "").split()).replace('"', "'")
+    lines = ["---", f"name: {name}", f'description: "{clean_desc}"']
+    if category:
+        lines.append(f"category: {category}")
+    clean_triggers = [str(t).strip() for t in (triggers or []) if str(t).strip()]
+    if clean_triggers:
+        lines.append("triggers: [" + ", ".join(clean_triggers) + "]")
+    clean_tools = [str(t).strip() for t in (allowed_tools or []) if str(t).strip()]
+    if clean_tools:
+        lines.append("allowed_tools: [" + ", ".join(clean_tools) + "]")
+    lines.append("---")
+    lines.append(str(body or "").strip())
+    return "\n".join(lines) + "\n"
+
+
+class SkillManageTool(Tool):
+    """Create, read, incrementally patch, or delete procedural `SKILL.md` files
+    under project `.codelet/skills/` or user `~/.codelet/skills/`.
+
+    Writes update the live `SkillIndex` so `skill(name=...)` sees updates immediately,
+    while keeping the current session's system prompt frozen to preserve Prompt Cache.
+    """
+
+    confirm_in_ask = True
+
+    def __init__(
+        self,
+        host: Any,
+        project_skills_dir: Path | None = None,
+        user_skills_dir: Path | None = None,
+    ) -> None:
+        self._host = host
+        self._project_dir = project_skills_dir
+        self._user_dir = user_skills_dir
+
+    def _project_root(self) -> Path:
+        if self._project_dir is not None:
+            return self._project_dir
+        return _ws.resolve(".codelet/skills")
+
+    def _user_root(self) -> Path:
+        if self._user_dir is not None:
+            return self._user_dir
+        return Path.home() / ".codelet" / "skills"
+
+    def _dir_for_scope(self, scope: str) -> Path:
+        return self._user_root() if scope == "user" else self._project_root()
+
+    @property
+    def name(self) -> str:
+        return "skill_manage"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Manage reusable multi-step procedural skills (`SKILL.md`). "
+            "Actions: 'list' (all loaded skills), 'read' (inspect raw SKILL.md), "
+            "'create' (author a new project/user SKILL.md), 'patch' (targeted old_string->new_string "
+            "replacement, append section, or update metadata on an editable skill), and 'delete'. "
+            "Built-in and plugin-owned skills are read-only. Changes hot-reload into `skill` "
+            "without invalidating the current session's system prompt cache."
+        )
+
+    def is_read_only(self, params: dict[str, Any]) -> bool:
+        return str(params.get("action") or "list").strip().lower() in ("list", "read")
+
+    @property
+    def input_schema(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "read", "create", "patch", "delete"],
+                    "description": "Operation to perform.",
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Skill name in lowercase kebab-case (required for read/create/patch/delete).",
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["project", "user"],
+                    "description": "'project' (.codelet/skills/, default) or 'user' (~/.codelet/skills/).",
+                },
+                "description": {
+                    "type": "string",
+                    "description": "One-line summary of when/how to use this skill (required for create; optional for patch).",
+                },
+                "body": {
+                    "type": "string",
+                    "description": "Markdown SOP instructions body (required for create; optional full replacement for patch).",
+                },
+                "old_string": {
+                    "type": "string",
+                    "description": "Exact substring in the existing SKILL.md to replace (for patch).",
+                },
+                "new_string": {
+                    "type": "string",
+                    "description": "Replacement text for old_string (for patch).",
+                },
+                "append": {
+                    "type": "string",
+                    "description": "Optional Markdown section appended to the end of the skill (for patch).",
+                },
+                "triggers": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional keyword triggers.",
+                },
+                "category": {
+                    "type": "string",
+                    "description": "Optional category tag (e.g. 'workflow', 'testing', 'deploy').",
+                },
+                "allowed_tools": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional hint list of tools used by this skill.",
+                },
+            },
+            "required": ["action"],
+        }
+
+    def _find_editable_file(self, skill_name: str, scope: str | None = None) -> tuple[Path | None, str]:
+        """Locate an editable project/user skill file by name. Returns (path, resolved_scope)."""
+        scopes = [scope] if scope in ("project", "user") else ["project", "user"]
+        for sc in scopes:
+            base = self._dir_for_scope(sc)
+            for cand in (base / skill_name / "SKILL.md", base / f"{skill_name}.md"):
+                if cand.is_file():
+                    return cand, sc
+        # Fallback: inspect live SkillIndex in case filename differs from frontmatter name.
+        idx = getattr(self._host, "skills", None)
+        if idx is not None:
+            sk = idx.get(skill_name)
+            if sk is not None and sk.source is not None and sk.source.is_file():
+                if sk.scope in ("project", "global", "standalone") and not sk.plugin:
+                    sc = "user" if sk.scope == "global" else "project"
+                    if scope is None or scope == sc:
+                        return sk.source, sc
+        return None, scope or "project"
+
+    def _plan_mutation(self, params: dict[str, Any]) -> tuple[Path, str | None, str | None, str] | str:
+        """Validate & plan create/patch/delete. Returns (path, old_text, new_text, scope) or error string."""
+        action = str(params.get("action") or "").strip().lower()
+        name = str(params.get("name") or "").strip()
+        scope_raw = str(params.get("scope") or "").strip().lower()
+        scope = scope_raw if scope_raw in ("project", "user") else None
+
+        if not name:
+            return f"Error: 'name' is required for action={action!r}."
+
+        if action == "create":
+            target_scope = scope or "project"
+            desc = str(params.get("description") or "").strip()
+            body = str(params.get("body") or "").strip()
+            errs = validate_skill_metadata(name, desc, body)
+            if errs:
+                return "Error: " + "; ".join(errs)
+            existing_path, _ = self._find_editable_file(name, scope=target_scope)
+            if existing_path is not None:
+                return f"Error: skill '{name}' already exists at {existing_path}; use action='patch' to update it."
+            dest = self._dir_for_scope(target_scope) / name / "SKILL.md"
+            rendered = _render_skill_markdown(
+                name=name,
+                description=desc,
+                body=body,
+                triggers=params.get("triggers") if isinstance(params.get("triggers"), list) else None,
+                category=str(params.get("category") or "").strip(),
+                allowed_tools=params.get("allowed_tools") if isinstance(params.get("allowed_tools"), list) else None,
+            )
+            return dest, None, rendered, target_scope
+
+        # For patch / delete: verify target is editable (never built-in or plugin-owned).
+        idx = getattr(self._host, "skills", None)
+        loaded = idx.get(name) if idx is not None else None
+        if loaded is not None and (loaded.scope in ("builtin", "plugin") or loaded.plugin):
+            return f"Error: skill '{name}' is managed by {loaded.plugin or loaded.scope} and cannot be modified via skill_manage."
+
+        path, resolved_scope = self._find_editable_file(name, scope=scope)
+        if path is None:
+            return f"Error: editable skill '{name}' not found."
+        old_text = path.read_text(encoding="utf-8", errors="replace")
+
+        if action == "delete":
+            return path, old_text, None, resolved_scope
+
+        if action == "patch":
+            new_text = old_text
+            old_str = params.get("old_string")
+            new_str = params.get("new_string")
+            append_txt = str(params.get("append") or "").strip()
+            new_desc = str(params.get("description") or "").strip()
+            new_body = str(params.get("body") or "").strip()
+            has_op = False
+
+            if isinstance(old_str, str) and old_str:
+                if old_str not in new_text:
+                    return "Error: 'old_string' not found in existing SKILL.md. Call skill_manage(action='read', name=...) first."
+                if new_text.count(old_str) > 1:
+                    return "Error: 'old_string' matched multiple places; provide more surrounding context."
+                new_text = new_text.replace(old_str, str(new_str if new_str is not None else ""), 1)
+                has_op = True
+
+            if new_desc or new_body or params.get("triggers") is not None or params.get("category") is not None or params.get("allowed_tools") is not None:
+                parsed = parse_skill_file(path, scope="global" if resolved_scope == "user" else "project")
+                if parsed is None:
+                    return f"Error: failed to parse existing frontmatter of {path}."
+                new_text = _render_skill_markdown(
+                    name=parsed.name,
+                    description=new_desc or parsed.description,
+                    body=new_body or (new_text.split("---", 2)[2].strip() if new_text.lstrip().startswith("---") and len(new_text.lstrip().split("---", 2)) == 3 else parsed.body),
+                    triggers=params.get("triggers") if isinstance(params.get("triggers"), list) else list(parsed.triggers),
+                    category=str(params.get("category")).strip() if params.get("category") is not None else parsed.category,
+                    allowed_tools=params.get("allowed_tools") if isinstance(params.get("allowed_tools"), list) else (list(parsed.allowed_tools) if parsed.allowed_tools else None),
+                )
+                has_op = True
+
+            if append_txt:
+                new_text = new_text.rstrip() + "\n\n" + append_txt + "\n"
+                has_op = True
+
+            if not has_op:
+                return "Error: patch requires `old_string`+`new_string`, `append`, `description`, `body`, `triggers`, or `category`."
+            if contains_secret(new_text):
+                return "Error: patched skill appears to contain a secret or credential."
+            leaks = find_grader_leakage(new_text)
+            if leaks:
+                return f"Error: patched skill contains disallowed internal grader terms: {', '.join(leaks)}"
+            if new_text == old_text:
+                return "Error: patch produced no changes."
+            return path, old_text, new_text, resolved_scope
+
+        return f"Error: unknown action {action!r}."
+
+    def preview_diff(self, params: dict[str, Any]) -> str | None:
+        action = str(params.get("action") or "").strip().lower()
+        if action not in ("create", "patch", "delete"):
+            return None
+        planned = self._plan_mutation(params)
+        if isinstance(planned, str):
+            return None
+        path, old_text, new_text, _ = planned
+        diff = "".join(
+            difflib.unified_diff(
+                (old_text or "").splitlines(keepends=True),
+                (new_text or "").splitlines(keepends=True),
+                fromfile=str(path) if old_text is not None else "/dev/null",
+                tofile=str(path) if new_text is not None else "/dev/null",
+            )
+        )
+        return diff or None
+
+    def _sync_live_index(self, name: str, path: Path | None, scope: str) -> None:
+        idx = getattr(self._host, "skills", None)
+        if idx is None:
+            return
+        if path is None or not path.is_file():
+            idx.remove(name)
+            return
+        sk = parse_skill_file(path, scope="global" if scope == "user" else "project")
+        if sk is not None:
+            idx.add(sk)
+
+    def execute(self, params: dict[str, Any]) -> ToolResult:
+        action = str(params.get("action") or "list").strip().lower()
+
+        if action == "list":
+            idx = getattr(self._host, "skills", None)
+            skills: list[Skill] = sorted(idx.skills.values(), key=lambda s: s.name) if idx is not None else []
+            if not skills:
+                return ToolResult(output="(no skills loaded)")
+            lines = [f"Loaded skills ({len(skills)}):"]
+            for s in skills:
+                editable = "editable" if (s.scope in ("project", "global", "standalone") and not s.plugin) else "read-only"
+                src = f" · {s.source}" if s.source else ""
+                lines.append(f"- `{s.name}` [{s.scope}, {editable}]: {s.description}{src}")
+            return ToolResult(output="\n".join(lines))
+
+        if action == "read":
+            name = str(params.get("name") or "").strip()
+            if not name:
+                return ToolResult(output="Error: 'name' is required for action='read'.", is_error=True)
+            path, _ = self._find_editable_file(name, scope=params.get("scope") or None)
+            if path is not None and path.is_file():
+                return ToolResult(output=f"# File: {path}\n\n{path.read_text(encoding='utf-8', errors='replace')}")
+            idx = getattr(self._host, "skills", None)
+            sk = idx.get(name) if idx is not None else None
+            if sk is None:
+                return ToolResult(output=f"Skill '{name}' not found.", is_error=True)
+            if sk.source is not None and sk.source.is_file():
+                return ToolResult(output=f"# File: {sk.source} (read-only: {sk.scope})\n\n{sk.source.read_text(encoding='utf-8', errors='replace')}")
+            return ToolResult(output=f"# Skill: {sk.name} (read-only: {sk.scope})\n\n{sk.body}")
+
+        planned = self._plan_mutation(params)
+        if isinstance(planned, str):
+            return ToolResult(output=planned, is_error=True)
+        path, old_text, new_text, scope = planned
+        name = str(params.get("name") or "").strip()
+
+        if action == "delete":
+            if path.name.lower() == "skill.md" and path.parent.name == name:
+                shutil.rmtree(path.parent, ignore_errors=True)
+            else:
+                path.unlink(missing_ok=True)
+            self._sync_live_index(name, None, scope)
+            return ToolResult(output=f"Deleted skill '{name}' ({path}) and removed it from the live skill index.")
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(new_text or "", encoding="utf-8")
+        self._sync_live_index(name, path, scope)
+        verb = "Created" if old_text is None else "Patched"
+        return ToolResult(
+            output=(
+                f"{verb} skill '{name}' ({scope}) at {path}. "
+                "Live `skill` tool updated immediately; system prompt stays frozen for this session to preserve Prompt Cache."
+            )
+        )
 
 
 class EvolveAuditTool(Tool):
@@ -841,10 +1187,11 @@ class EvolveAuditTool(Tool):
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["reflect", "audit", "status"],
+                    "enum": ["reflect", "audit", "hygiene", "status"],
                     "description": (
-                        "'reflect' (default): full audit + error samples + existing cards/tools "
-                        "brief for self-evolution; 'audit': metrics & error summary markdown; "
+                        "'reflect' (default): full audit + error samples + hygiene check + existing cards/tools "
+                        "brief for self-evolution; 'audit': metrics + error + hygiene summary markdown; "
+                        "'hygiene': memory & experience library GC audit (duplicates, bloat, stale cards); "
                         "'status': list currently evolved tools and experience cards."
                     ),
                 },
@@ -861,11 +1208,15 @@ class EvolveAuditTool(Tool):
 
     def execute(self, params: dict[str, Any]) -> ToolResult:
         action = str(params.get("action") or "reflect").strip().lower()
-        if action not in ("reflect", "audit", "status"):
+        if action not in ("reflect", "audit", "hygiene", "status"):
             return ToolResult(
-                output=f"Error: unknown action {action!r} (expected 'reflect', 'audit', or 'status').",
+                output=f"Error: unknown action {action!r} (expected 'reflect', 'audit', 'hygiene', or 'status').",
                 is_error=True,
             )
+
+        if action == "hygiene":
+            hygiene = self._lib.audit_hygiene()
+            return ToolResult(output=format_hygiene_markdown(hygiene))
 
         files = (
             [f for f in sorted(self._dir.glob("*.py")) if not f.name.startswith("_")]
@@ -896,8 +1247,9 @@ class EvolveAuditTool(Tool):
         session_id = str(params.get("session_id") or "").strip() or None
 
         report = audit_recent_sessions(recent=recent, session_id=session_id)
+        hygiene_md = format_hygiene_markdown(self._lib.audit_hygiene())
         if action == "audit":
-            return ToolResult(output=format_audit_markdown(report))
+            return ToolResult(output=format_audit_markdown(report) + "\n\n---\n\n" + hygiene_md)
 
         brief = format_reflect_prompt(report)
         tool_names = ", ".join(f.stem for f in files) or "(none)"
@@ -906,7 +1258,8 @@ class EvolveAuditTool(Tool):
             "\n\n---\n"
             "### Current Self-Evolution Inventory (avoid duplicates)\n"
             f"- **Evolved tools ({len(files)})**: {tool_names}\n"
-            f"- **Existing experience cards ({len(entries)})**:\n{exp_lines}"
+            f"- **Existing experience cards ({len(entries)})**:\n{exp_lines}\n\n"
+            + hygiene_md
         )
         return ToolResult(output=brief + inventory)
 
@@ -926,6 +1279,7 @@ class EvolvePlugin:
         ctx.register_tool(CreateToolTool(ctx.host, evolved_dir))
         ctx.register_tool(CreatePluginPackTool(ctx.host, plugins_dir))
         ctx.register_tool(ExperienceTool(library))
+        ctx.register_tool(SkillManageTool(ctx.host))
         ctx.register_tool(EvolveAuditTool(evolved_dir, library))
         ctx.add_system_prompt_section(PROMPT_SECTION)
         exp_section = library.render_prompt_section(max_chars=min(3200, index_max // 3))
@@ -959,6 +1313,9 @@ class EvolvePlugin:
                 return "[evolve] no experience cards recorded yet."
             return f"[evolve] {len(entries)} experience card(s):\n" + "\n".join(e.index_line() for e in entries)
 
+        if sub == "hygiene":
+            return format_hygiene_markdown(library.audit_hygiene())
+
         if sub in ("audit", "reflect"):
             from ...session_audit import audit_recent_sessions, format_audit_markdown, format_reflect_prompt
 
@@ -970,9 +1327,10 @@ class EvolvePlugin:
                 else:
                     session_id = parts[1]
             report = audit_recent_sessions(recent=recent, session_id=session_id or None)
+            hygiene_md = format_hygiene_markdown(library.audit_hygiene())
             if sub == "audit":
-                return format_audit_markdown(report)
-            return format_reflect_prompt(report)
+                return format_audit_markdown(report) + "\n\n---\n\n" + hygiene_md
+            return format_reflect_prompt(report) + "\n\n---\n\n" + hygiene_md
 
         files = [f for f in sorted(evolved_dir.glob("*.py")) if not f.name.startswith("_")] if evolved_dir.is_dir() else []
         exp_count = len(library.list_entries())
@@ -983,7 +1341,7 @@ class EvolvePlugin:
             base = f"[evolve] {len(files)} evolved tool(s) in {evolved_dir}: {names}"
         return (
             f"{base} | experience cards: {exp_count} "
-            "(subcommands: /evolve audit [N], /evolve reflect [N|session_id], /evolve exp)"
+            "(subcommands: /evolve audit [N], /evolve reflect [N|session_id], /evolve hygiene, /evolve exp)"
         )
 
 

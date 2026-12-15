@@ -22,8 +22,9 @@ import tempfile
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
+from . import workspace as _ws
 from .harness_surface import assert_no_grader_leakage, contains_secret
 
 DEFAULT_PROJECT_DIR = ".codelet/experience"
@@ -313,6 +314,148 @@ class ExperienceLibrary:
         self.rebuild_index(entry.scope)
         return True
 
+    def archive(self, key: str, scope: str | None = None) -> Path | None:
+        """Move an experience card into `<scope_dir>/_archive/` and rebuild INDEX.md."""
+        entry = self.view(key, scope=scope)
+        if entry is None or entry.path is None or not entry.path.is_file():
+            return None
+        arch_dir = entry.path.parent / "_archive"
+        arch_dir.mkdir(parents=True, exist_ok=True)
+        dest = arch_dir / entry.path.name
+        if dest.exists():
+            stamp = date.today().isoformat()
+            dest = arch_dir / f"{entry.path.stem}-{stamp}{entry.path.suffix}"
+        entry.path.replace(dest)
+        self.rebuild_index(entry.scope)
+        return dest
+
+    def audit_hygiene(
+        self,
+        *,
+        memory_dirs: Iterable[Path | str] | None = None,
+        stale_days: int = 60,
+    ) -> dict[str, Any]:
+        """Inspect experience & memory stores for bloat, near-duplicates, and stale items."""
+        entries = self.list_entries()
+        by_scope = {
+            "inv": [e for e in entries if e.scope == "inv"],
+            "dom": [e for e in entries if e.scope == "dom"],
+        }
+
+        index_chars = sum(len(e.index_line()) + 1 for e in entries)
+        prompt_budget = min(3200, max(400, self.index_max_chars // 3))
+        budget_pct = round(index_chars / max(1, prompt_budget) * 100, 1)
+
+        # Pairwise near-duplicate detection across experience cards (including cross-scope).
+        tokens = [_hygiene_tokens(f"{e.key} {e.cue} {e.lesson}") for e in entries]
+        duplicates: list[dict[str, Any]] = []
+        for i in range(len(entries)):
+            if not tokens[i]:
+                continue
+            for j in range(i + 1, len(entries)):
+                if not tokens[j]:
+                    continue
+                same_key = entries[i].key == entries[j].key
+                overlap = len(tokens[i] & tokens[j]) / max(1, min(len(tokens[i]), len(tokens[j])))
+                if same_key or overlap >= 0.65:
+                    duplicates.append({
+                        "a": f"{entries[i].scope}/{entries[i].key}",
+                        "b": f"{entries[j].scope}/{entries[j].key}",
+                        "similarity": 1.0 if same_key else round(overlap, 2),
+                        "reason": "duplicate_key_across_scopes" if same_key else "high_overlap",
+                    })
+                    if len(duplicates) >= 12:
+                        break
+            if len(duplicates) >= 12:
+                break
+
+        # Stale / low-confidence cards.
+        today = date.today()
+        stale: list[dict[str, Any]] = []
+        for e in entries:
+            age_days: int | None = None
+            if e.updated:
+                try:
+                    age_days = (today - date.fromisoformat(e.updated[:10])).days
+                except ValueError:
+                    age_days = None
+            if e.confidence == "low" or (age_days is not None and age_days >= stale_days and e.confidence != "high"):
+                stale.append({
+                    "key": e.key,
+                    "scope": e.scope,
+                    "confidence": e.confidence,
+                    "updated": e.updated,
+                    "age_days": age_days,
+                })
+
+        # Optional memory markdown hygiene scan.
+        mem_total = 0
+        mem_oversized: list[dict[str, Any]] = []
+        mem_duplicates: list[dict[str, Any]] = []
+        mem_records: list[tuple[str, set[str]]] = []
+        scan_dirs: list[Path] = []
+        if memory_dirs is not None:
+            scan_dirs = [Path(p).expanduser() for p in memory_dirs]
+        else:
+            scan_dirs = [
+                _ws.resolve(".codelet/memory"),
+                Path.home() / ".codelet" / "memory",
+            ]
+        seen_mem_dirs: set[Path] = set()
+        for mdir in scan_dirs:
+            try:
+                resolved = mdir.resolve()
+            except OSError:
+                continue
+            if resolved in seen_mem_dirs or not resolved.is_dir():
+                continue
+            seen_mem_dirs.add(resolved)
+            for mf in sorted(resolved.glob("*.md")):
+                if mf.name.startswith(".") or mf.name.startswith("_"):
+                    continue
+                try:
+                    raw = mf.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                mem_total += 1
+                label = f"{resolved.parent.name}/{mf.stem}"
+                if len(raw) > 2500:
+                    mem_oversized.append({"name": label, "chars": len(raw), "path": str(mf)})
+                mem_records.append((label, _hygiene_tokens(raw[:1200])))
+
+        for i in range(len(mem_records)):
+            if not mem_records[i][1]:
+                continue
+            for j in range(i + 1, len(mem_records)):
+                if not mem_records[j][1]:
+                    continue
+                ov = len(mem_records[i][1] & mem_records[j][1]) / max(1, min(len(mem_records[i][1]), len(mem_records[j][1])))
+                if ov >= 0.72:
+                    mem_duplicates.append({
+                        "a": mem_records[i][0],
+                        "b": mem_records[j][0],
+                        "similarity": round(ov, 2),
+                    })
+                    if len(mem_duplicates) >= 8:
+                        break
+            if len(mem_duplicates) >= 8:
+                break
+
+        return {
+            "experience_total": len(entries),
+            "inv_count": len(by_scope["inv"]),
+            "dom_count": len(by_scope["dom"]),
+            "index_chars": index_chars,
+            "prompt_budget_chars": prompt_budget,
+            "budget_pct": budget_pct,
+            "budget_warning": budget_pct >= 75.0,
+            "duplicate_cards": duplicates,
+            "stale_cards": stale[:15],
+            "memory_total": mem_total,
+            "memory_oversized": mem_oversized[:8],
+            "memory_duplicates": mem_duplicates,
+        }
+
     def rebuild_index(self, scope: str | None = None) -> list[Path]:
         targets = [scope] if scope else list(self.dirs.keys())
         written: list[Path] = []
@@ -370,3 +513,56 @@ def _format_bounded_index(entries: Iterable[ExperienceEntry], budget: int) -> li
     if omitted:
         lines.append(f"- _(+{omitted} older/lower-confidence entries omitted to respect always-on budget)_")
     return lines
+
+
+def _hygiene_tokens(text: str) -> set[str]:
+    """Tokenize mixed English + Chinese text into normalized terms/bigrams for similarity."""
+    lower = (text or "").lower()
+    words = set(re.findall(r"[a-z0-9_]{2,}", lower))
+    for run in re.findall(r"[\u3400-\u4dbf\u4e00-\u9fff]+", lower):
+        if len(run) == 1:
+            words.add(run)
+        else:
+            for k in range(len(run) - 1):
+                words.add(run[k : k + 2])
+    return words
+
+
+def format_hygiene_markdown(report: dict[str, Any]) -> str:
+    """Render an experience & memory hygiene (GC) audit report as concise Markdown."""
+    lines = [
+        "### Memory & Experience Hygiene (GC)",
+        (
+            f"- **Experience cards**: {report['experience_total']} "
+            f"(inv={report['inv_count']}, dom={report['dom_count']}) · "
+            f"Prompt index: {report['index_chars']}/{report['prompt_budget_chars']} chars "
+            f"({report['budget_pct']}%)"
+            + (" **[budget warning]**" if report.get("budget_warning") else "")
+        ),
+        f"- **Memory files**: {report['memory_total']}",
+    ]
+    dups = report.get("duplicate_cards") or []
+    stale = report.get("stale_cards") or []
+    mem_big = report.get("memory_oversized") or []
+    mem_dups = report.get("memory_duplicates") or []
+
+    if dups:
+        lines.append("\n**Potential duplicate experience cards (consider merging / archiving):**")
+        for d in dups:
+            lines.append(f"- `{d['a']}` <-> `{d['b']}` (similarity={d['similarity']}, {d['reason']})")
+    if stale:
+        lines.append("\n**Low-confidence or stale experience cards (consider `experience(action='archive', ...)`):**")
+        for s in stale:
+            age = f", {s['age_days']}d old" if s.get("age_days") is not None else ""
+            lines.append(f"- `{s['scope']}/{s['key']}` (confidence={s['confidence']}{age})")
+    if mem_big:
+        lines.append("\n**Oversized memory files (>2,500 chars — keep concise):**")
+        for m in mem_big:
+            lines.append(f"- `{m['name']}` ({m['chars']} chars)")
+    if mem_dups:
+        lines.append("\n**Potential duplicate memory files:**")
+        for d in mem_dups:
+            lines.append(f"- `{d['a']}` <-> `{d['b']}` (similarity={d['similarity']})")
+    if not (dups or stale or mem_big or mem_dups or report.get("budget_warning")):
+        lines.append("- Status: **Clean** — no duplicates, bloat, or stale entries detected.")
+    return "\n".join(lines)
