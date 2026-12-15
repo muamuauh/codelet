@@ -30,7 +30,7 @@ Schema (all fields optional):
       "model": "claude-sonnet-4-5",      // fallback if no profile
       "permission_mode": "ask",
       "max_turns": 30,
-      "max_tokens": 8192,
+      "max_tokens": 16384,
       "context_window": 200000,
       "compact_clear_ratio": 0.5,
       "compact_threshold_ratio": 0.75,

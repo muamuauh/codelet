@@ -569,6 +569,7 @@ class AgentLoop:
         # auto_continue_limit | stalled | max_turns | cost_limit
         stop_reason = "done"
         auto_continues = 0
+        truncation_retries = 0
         verify_retries = 0
         verify_passed = False
         tool_rounds_since_nudge = 0
@@ -664,6 +665,40 @@ class AgentLoop:
                 final_text = "\n".join(response.text_blocks)
 
             if not response.tool_calls:
+                # Handle max_tokens truncation explicitly instead of silently ending as "done".
+                if response.stop_reason == "max_tokens":
+                    out_tok = int((response.usage or {}).get("output_tokens") or 0)
+                    if not response.text_blocks:
+                        # Thinking/reasoning exhausted the entire output budget before emitting
+                        # any text or tool calls. Do NOT pollute conversation history with a
+                        # truncated reasoning-only ghost assistant message; recover automatically
+                        # once with lower thinking effort so the turn finishes cleanly.
+                        if truncation_retries < 1:
+                            truncation_retries += 1
+                            self._turn_effort_override = "low"
+                            self._sink.notice(
+                                f"⚠️ 模型思考触及输出上限（{out_tok or self.config.max_tokens} tok），正在自动收束思考并继续完成回复…",
+                                level="warn",
+                            )
+                            self._append_directive_once(
+                                "<max_tokens_recovery>",
+                                "<max_tokens_recovery>Your previous attempt exhausted the output token limit "
+                                "during internal reasoning and emitted no text or tool calls. Keep reasoning "
+                                "brief and immediately emit your tool calls or concise final response now."
+                                "</max_tokens_recovery>",
+                            )
+                            continue
+                        self._sink.notice(
+                            f"⚠️ 模型思考再次触及输出上限（{out_tok or self.config.max_tokens} tok），未能产出正文；请尝试调低思考强度（如 Low）或调大 max_tokens。",
+                            level="error",
+                        )
+                        stop_reason = "max_tokens"
+                        break
+                    else:
+                        self._sink.notice(
+                            f"⚠️ 本轮回复触及单次输出上限（{out_tok or self.config.max_tokens} tok）被截断，回复「继续」可接着输出。",
+                            level="warn",
+                        )
                 if response.raw_content:
                     self.context.add_assistant_message(response.raw_content)
                 stop_reason = self._auto_continue_decision(

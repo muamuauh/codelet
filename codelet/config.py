@@ -325,7 +325,7 @@ class Config:
     # items, continue automatically (up to `auto_continue_max` times per user turn).
     auto_continue: bool = True
     auto_continue_max: int = 5
-    max_tokens: int = 8192
+    max_tokens: int = 16384
     reasoning_effort: str = "auto"   # auto | off | low | medium | high
 
     # Streaming: print assistant text token-by-token + show a spinner while

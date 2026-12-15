@@ -107,6 +107,54 @@ class OpenAICompatClient(LLMClient):
         self._cache_control_unsupported = False
         self._unsupported_efforts: set[tuple[str, str]] = set()
         self._stream_options_unsupported = False
+        self._max_tokens_cap: dict[str, int] = {}
+
+    @staticmethod
+    def _is_reasoning_capable_model(model: str) -> bool:
+        ml = (model or "").lower()
+        return any(
+            tok in ml
+            for tok in (
+                "gemini", "deepseek", "claude", "kimi", "qwen3", "qwq",
+                "o1", "o3", "o4", "gpt-5", "gpt-6", "reason", "thinking", "r1",
+            )
+        )
+
+    def _effective_max_tokens(self, model: str, requested: int, reasoning_effort: str | None) -> int:
+        """Ensure reasoning/thinking models have enough total output headroom so
+        internal thinking does not consume the entire `max_tokens` budget and
+        truncate before emitting text or tool calls (matching AnthropicClient)."""
+        base = max(1, int(requested or 16384))
+        eff = (reasoning_effort or "").strip().lower()
+        # Preserve small caller-specified caps (title/router/decision calls) and explicit off/none.
+        if base < 1024 or eff in ("off", "none"):
+            target = base
+        else:
+            floors = {
+                "minimal": 16384,
+                "low": 16384,
+                "medium": 24576,
+                "high": 32768,
+                "xhigh": 49152,
+            }
+            if eff in floors:
+                target = max(base, floors[eff])
+            elif self._is_reasoning_capable_model(model):
+                # "auto" or unset on a thinking-capable model: leave generous room for CoT + answer.
+                target = max(base, 24576)
+            else:
+                target = base
+        cap = self._max_tokens_cap.get(model)
+        if cap is not None and target > cap:
+            target = max(min(base, cap), min(cap, 8192))
+        return target
+
+    @staticmethod
+    def _is_max_tokens_error(exc: Exception) -> bool:
+        msg = str(exc).lower()
+        return any(tok in msg for tok in ("max_tokens", "max_completion_tokens", "output_tokens")) and any(
+            tok in msg for tok in ("exceed", "maximum", "limit", "too large", "invalid", "must be", "less than", "<=")
+        )
 
     @staticmethod
     def _is_bad_request(exc: Exception) -> bool:
@@ -144,10 +192,11 @@ class OpenAICompatClient(LLMClient):
         if use_cc:
             oa_messages = self._with_cache_control(oa_messages)
 
+        eff_max_tokens = self._effective_max_tokens(model, max_tokens, reasoning_effort)
         kwargs: dict[str, Any] = {
             "model": model,
             "messages": oa_messages,
-            "max_tokens": max_tokens,
+            "max_tokens": eff_max_tokens,
         }
         raw_oa_tools: list[dict[str, Any]] | None = None
         if tools:
@@ -236,6 +285,21 @@ class OpenAICompatClient(LLMClient):
                     else:
                         self._stream_options_unsupported = True
                         return res
+                # 0) If an endpoint rejected our expanded max_tokens ceiling, clamp down and remember.
+                if eff_max_tokens > max_tokens and self._is_max_tokens_error(first_exc):
+                    check_cancelled()
+                    clamped = min(max_tokens, 8192)
+                    clamped_kw = {**cur_kw, "max_tokens": clamped}
+                    try:
+                        res = self._chat_streaming(clamped_kw, _tracked_text, on_reasoning=r_cb, include_usage=use_stream_opts)
+                        self._max_tokens_cap[model] = clamped
+                        return res
+                    except Exception as exc_mt:
+                        check_cancelled()
+                        if emitted_any or not self._is_bad_request(exc_mt):
+                            raise
+                        cur_kw = clamped_kw
+                        eff_max_tokens = clamped
                 # 1) Retry without `reasoning_effort` first while KEEPING cache hints intact.
                 if "reasoning_effort" in cur_kw:
                     check_cancelled()
@@ -312,7 +376,17 @@ class OpenAICompatClient(LLMClient):
                 raise
             cur_kw = dict(fallback_kw)
             response = None
-            if "reasoning_effort" in cur_kw:
+            if eff_max_tokens > max_tokens and self._is_max_tokens_error(first_exc):
+                clamped = min(max_tokens, 8192)
+                clamped_kw = {**cur_kw, "max_tokens": clamped}
+                try:
+                    response = self._client.chat.completions.create(**clamped_kw)
+                    self._max_tokens_cap[model] = clamped
+                except Exception as exc_mt:
+                    if not self._is_bad_request(exc_mt):
+                        raise
+                    cur_kw = clamped_kw
+            if response is None and "reasoning_effort" in cur_kw:
                 rejected_eff = str(cur_kw["reasoning_effort"])
                 no_eff_kw = _strip_optional(cur_kw, drop_cache_key=False, drop_cache_control=False, drop_effort=True)
                 try:
@@ -673,6 +747,11 @@ class OpenAICompatClient(LLMClient):
                         })
                 merged_text = "\n".join(t for t in text_parts if t)
                 merged_reasoning = "\n".join(reasoning_parts)
+                # Skip truncated ghost assistant turns from prior history that have
+                # neither text nor tool calls (e.g. a reasoning-only max_tokens cutoff)
+                # so they do not confuse subsequent turns on upstream APIs.
+                if not merged_text and not tool_calls and not keep_reasoning:
+                    continue
                 # OpenAI requires content=None (not "") when only tool_calls are present.
                 msg_out: dict[str, Any] = {
                     "role": "assistant",
