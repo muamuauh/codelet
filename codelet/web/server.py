@@ -483,6 +483,7 @@ class Connection:
         self.model: str | None = None      # None -> restore workspace/default pref or .env/profile default
         self.mode: str | None = None       # None -> restore workspace/default pref or "ask"
         self.effort: str | None = None     # None -> restore workspace/default pref or "auto"
+        self._context_window_override: int = 0  # 0 = Auto (model catalog / settings default)
         self.workspace = os.getcwd()
         self.connection_id = uuid.uuid4().hex
         self.receipts: OrderedDict[tuple[str, str], None] = OrderedDict()
@@ -614,6 +615,17 @@ class Connection:
         ns = SimpleNamespace(profile=None, provider=None, model=resolved_model, base_url=None,
                              api_key=None, mode=resolved_mode, effort=resolved_effort, max_turns=None, no_stream=False)
         config = _build_config(ns, self.settings)
+        # Restore persisted Cockpit context window override (0 = Auto).
+        raw_ctx_ov = ws_state.get("context_window_override")
+        if raw_ctx_ov is None:
+            raw_ctx_ov = global_defaults.get("context_window_override")
+        try:
+            ctx_ov = int(raw_ctx_ov) if raw_ctx_ov is not None else 0
+        except (TypeError, ValueError):
+            ctx_ov = 0
+        self._context_window_override = max(4096, ctx_ov) if ctx_ov > 0 else 0
+        if self._context_window_override > 0:
+            config.context_window = self._context_window_override
         # Remember the resolved default so the model dropdown can show it.
         self.model = config.model
         self.mode = config.permission_mode.value
@@ -774,7 +786,9 @@ class Connection:
         merged.update(self.settings.get("pricing") or {})
         self.agent.telemetry.update_pricing(merged)
         info = snap.get(self.agent.config.model)
-        if info and info.context_length:
+        if self._context_window_override > 0:
+            self.agent.config.context_window = self._context_window_override
+        elif info and info.context_length:
             self.agent.config.context_window = info.context_length
 
     async def refresh_models(self, *, force: bool = False, notify: bool = False) -> CatalogSnapshot:
@@ -1215,14 +1229,19 @@ class Connection:
             try:
                 n = int(val)
                 if n > 0:
+                    n = max(4096, n)
+                    self._context_window_override = n
                     self.agent.config.context_window = n
                 else:
                     # 0 = Auto (restore from model catalog or settings default)
+                    self._context_window_override = 0
                     info = self._catalog_snapshot().get(self.agent.config.model)
                     self.agent.config.context_window = (
                         info.context_length if (info and info.context_length)
                         else int(self.settings.get("context_window") or 200_000)
                     )
+                _save_workspace_state(self.workspace, {"context_window_override": self._context_window_override})
+                _save_workspace_state("__defaults__", {"context_window_override": self._context_window_override})
             except (TypeError, ValueError):
                 pass
             await self._send_cockpit(force_balance=False)
@@ -1900,6 +1919,7 @@ class Connection:
                 "viewing_history": False,
                 "session": self.agent.telemetry.snapshot(),
                 "autonomy_audit": autonomy_audit,
+                "context_window_override": int(self._context_window_override),
             }
         snap = rt.snapshot(balance_view=balance_view)
         snap["session_id"] = sid
@@ -1911,6 +1931,7 @@ class Connection:
             "limit_bytes": self.outbound.max_bytes,
         }
         snap["autonomy_audit"] = autonomy_audit
+        snap["context_window_override"] = int(self._context_window_override)
         return snap
 
     async def _send_cockpit(self, *, force_balance: bool = False) -> None:
@@ -3325,13 +3346,22 @@ def create_app(
             if isinstance(sname, str) and sname:
                 agent.set_skill_enabled(sname, False)
         snap = model_catalog.get_cached(config.base_url, provider=config.provider.value)
+        raw_ctx_ov = ws_state.get("context_window_override")
+        if raw_ctx_ov is None:
+            raw_ctx_ov = defaults.get("context_window_override")
+        try:
+            ctx_ov = int(raw_ctx_ov) if raw_ctx_ov is not None else 0
+        except (TypeError, ValueError):
+            ctx_ov = 0
         if snap.models:
             merged = snap.pricing_map()
             merged.update(settings.get("pricing") or {})
             agent.telemetry.update_pricing(merged)
             info = snap.get(config.model)
-            if info and info.context_length:
+            if ctx_ov <= 0 and info and info.context_length:
                 config.context_window = info.context_length
+        if ctx_ov > 0:
+            config.context_window = max(4096, ctx_ov)
         with contextlib.suppress(RuntimeError):
             agent.bind_event_loop(asyncio.get_running_loop())
         agent.prompt_submitter = lambda text, source: session.submit(text, source=source)

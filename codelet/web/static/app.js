@@ -3639,6 +3639,17 @@ function onCockpit(ev, { fromHistory = false, forceRender = false } = {}) {
   if (!enabled) return;
 
   const ctx = ev.context || {}, cache = ev.cache || {}, perf = ev.perf || {}, usage = ev.usage || {};
+  const limitSel = $("ckLimitSelect");
+  if (limitSel && !ev.viewing_history && ev.context_window_override !== undefined && ev.context_window_override !== null) {
+    const ov = String(Math.max(0, Number(ev.context_window_override) || 0));
+    if (![...limitSel.options].some((o) => o.value === ov)) {
+      const opt = document.createElement("option");
+      opt.value = ov;
+      opt.textContent = fmtCompact(Number(ov));
+      limitSel.appendChild(opt);
+    }
+    if (limitSel.value !== ov) limitSel.value = ov;
+  }
   const pct = Math.max(0, Math.min(100, Number(ctx.pct || 0)));
   const color = gaugeColor(pct);
 
