@@ -636,6 +636,7 @@ class Connection:
             self.agent._on_persist_sandbox_domains = self._on_persist_domains
         self._apply_workspace_profile(self.agent, ws_state.get("profile"))
         self._wire_plugin_host(self.agent)
+        self._apply_workspace_tool_preset(self.agent, ws_state.get("profile"))
         for tname in ws_state.get("disabled_tools") or []:
             if isinstance(tname, str) and tname:
                 self.agent.set_tool_enabled(tname, False)
@@ -680,6 +681,30 @@ class Connection:
                 agent.config.autonomy.supervisor_enabled = False
             elif order.get(cur_lvl, 2) > order[sv_cap]:
                 agent.config.autonomy.supervisor_level = sv_cap
+
+    _CODING_MINIMAL_TOOLS = frozenset({
+        "read_file", "write_file", "edit_file", "glob", "grep", "bash",
+        "todo_write", "ask_user", "skill", "memory", "session_search",
+    })
+
+    @classmethod
+    def _apply_workspace_tool_preset(cls, agent: AgentLoop, raw_prof: Any) -> None:
+        """Optionally trim registered tool schemas per workspace profile to reduce
+        Harness Tax (prefix tokens) while keeping the active toolset stable per session."""
+        if not isinstance(raw_prof, dict):
+            return
+        preset = str(raw_prof.get("tool_preset") or "").strip().lower()
+        if preset not in ("full", "coding-minimal", "read-only"):
+            return
+        for tool in agent.registry.all_tools():
+            tname = tool.name
+            if preset == "full":
+                agent.set_tool_enabled(tname, True)
+            elif preset == "coding-minimal":
+                agent.set_tool_enabled(tname, tname in cls._CODING_MINIMAL_TOOLS)
+            elif preset == "read-only":
+                allow = bool(getattr(tool, "read_only", False)) or tname in ("memory", "ask_user", "skill_manage", "experience")
+                agent.set_tool_enabled(tname, allow)
 
     # ---- plugin API v2: host hooks ----
 
@@ -3896,19 +3921,25 @@ def create_app(
         sv_cap = str(body.get("supervisor_level_cap") or "").strip().lower()
         if sv_cap not in ("", "off", "conservative", "balanced", "aggressive"):
             sv_cap = ""
+        tool_preset = str(body.get("tool_preset") or "").strip().lower()
+        if tool_preset not in ("", "full", "coding-minimal", "read-only"):
+            tool_preset = ""
         prof = {
             "python_path": str(body.get("python_path") or "").strip(),
             "verify_command": str(body.get("verify_command") or "").strip(),
             "sandbox_mode": sbx_mode,
             "extra_allowed_domains": doms,
             "supervisor_level_cap": sv_cap,
+            "tool_preset": tool_preset,
         }
         _save_workspace_state(ws, {"profile": prof})
         norm_ws = os.path.normcase(str(Path(ws).expanduser().resolve()))
         for c in list(connections):
             if os.path.normcase(str(Path(c.workspace).expanduser().resolve())) == norm_ws:
                 c._apply_workspace_profile(c.agent, prof)
+                c._apply_workspace_tool_preset(c.agent, prof)
                 c.send({"type": "sandbox_status", **c._sandbox_status_data()})
+                c.send({"type": "tools", "tools": c.agent.tools_state()})
         return {"ok": True, "workspace": ws, "profile": prof}
 
     @app.get("/api/autonomy/audit")

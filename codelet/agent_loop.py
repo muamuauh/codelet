@@ -348,7 +348,10 @@ class AgentLoop:
         self._turn_supervisor_denies: int = 0
         self._turn_supervisor_calls: int = 0
         self.last_checkpoint: dict[str, Any] | None = None
-        self._stuck_detector = StuckDetector(threshold=self.config.autonomy.stuck_repeat_threshold)
+        self._stuck_detector = StuckDetector(
+            threshold=self.config.autonomy.stuck_repeat_threshold,
+            nudge_interval=self.config.autonomy.mid_turn_nudge_interval,
+        )
         self.last_edited_files: list[str] = []
         self.last_ran_tests: bool = False
         self.reports: list[dict[str, Any]] = []
@@ -534,7 +537,10 @@ class AgentLoop:
         self._turn_supervisor_denies = 0
         self._turn_supervisor_calls = 0
         self.last_checkpoint = None
-        self._stuck_detector.reset(threshold=self.config.autonomy.stuck_repeat_threshold)
+        self._stuck_detector.reset(
+            threshold=self.config.autonomy.stuck_repeat_threshold,
+            nudge_interval=self.config.autonomy.mid_turn_nudge_interval,
+        )
         self.last_edited_files = []
         self.last_ran_tests = False
         self.last_turn_tool_calls = 0
@@ -708,39 +714,68 @@ class AgentLoop:
                 # of context if the user cancels mid-tool-execution.
                 self.context.sanitize_tool_pairs()
                 raise
-            self.context.add_tool_results(tool_results)
-
-            # Track edited files / test runs & run optional StuckDetector (Phase 2).
+            # Track edited files / test runs & run optional StuckDetector + mid-turn drift nudge.
             stuck_directive: str | None = None
             auto_cfg = getattr(self.config, "autonomy", None)
+            enable_stuck = bool(auto_cfg is not None and auto_cfg.stuck_detector_enabled)
+            enable_mid_nudge = bool(auto_cfg is not None and auto_cfg.mid_turn_nudge_enabled)
             for tc, tr in zip(response.tool_calls, tool_results):
                 self.last_turn_tool_calls += 1
                 is_err = bool(tr.get("is_error"))
-                if not is_err and tc.name in ("write_file", "edit_file", "create_tool"):
+                is_progress = False
+                if not is_err and tc.name in ("write_file", "edit_file", "create_tool", "skill_manage"):
                     p = str((tc.input or {}).get("path") or (tc.input or {}).get("name") or "").strip()
                     if p and p not in self.last_edited_files:
                         self.last_edited_files.append(p)
+                    if tc.name != "skill_manage" or str((tc.input or {}).get("action") or "").lower() in ("create", "patch"):
+                        is_progress = True
+                elif not is_err and tc.name == "todo_write":
+                    is_progress = True
                 if tc.name == "bash":
                     cmd_low = str((tc.input or {}).get("command") or "").lower()
                     if any(tok in cmd_low for tok in ("pytest", "unittest", "node --test", "npm test", "pnpm test", "vitest", "jest", "cargo test", "go test")):
                         self.last_ran_tests = True
 
-                if auto_cfg is not None and auto_cfg.stuck_detector_enabled and stuck_directive is None:
-                    hit = self._stuck_detector.observe(tc.name, tc.input or {}, is_error=is_err)
+                if (enable_stuck or enable_mid_nudge) and stuck_directive is None:
+                    hit = self._stuck_detector.observe(
+                        tc.name,
+                        tc.input or {},
+                        is_error=is_err,
+                        is_progress=is_progress,
+                        enable_stuck=enable_stuck,
+                        enable_periodic_nudge=enable_mid_nudge,
+                    )
                     if hit is not None:
                         stuck_directive = hit["directive"]
+                        is_drift = hit["kind"] == "periodic_reflection"
                         self.autonomy_audit.record(
-                            kind="stuck",
+                            kind="mid_turn_nudge" if is_drift else "stuck",
                             tool=tc.name,
                             decision="intervened",
                             risk="low",
-                            source="stuck_detector",
+                            source="mid_turn_nudge" if is_drift else "stuck_detector",
                             reason=hit["reason"],
                             detail=hit["kind"],
                         )
-                        self._sink.notice(f"🧭 {hit['reason']}，已自动注入换路反思提示", level="dim")
+                        icon = "🪞" if is_drift else "🧭"
+                        self._sink.notice(f"{icon} {hit['reason']}，已自动注入换路反思提示", level="dim")
             if stuck_directive:
-                self.context.add_user_message(stuck_directive)
+                # Attach to the last tool_result tail instead of appending a second consecutive
+                # user message or mutating the system prompt — preserves Prompt Cache & API validity.
+                if tool_results:
+                    last_tr = tool_results[-1]
+                    cur_content = last_tr.get("content")
+                    if isinstance(cur_content, list):
+                        last_tr["content"] = [*cur_content, {"type": "text", "text": "\n\n" + stuck_directive}]
+                    else:
+                        base_txt = str(cur_content or "")
+                        last_tr["content"] = (base_txt + "\n\n" + stuck_directive) if base_txt else stuck_directive
+                    self.context.add_tool_results(tool_results)
+                else:
+                    self.context.add_tool_results(tool_results)
+                    self.context.add_user_message(stuck_directive)
+            else:
+                self.context.add_tool_results(tool_results)
 
             # Opportunistic compaction: never mid-tool-execution -- only after
             # a full tool round-trip is appended, so we don't accidentally

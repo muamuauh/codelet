@@ -120,27 +120,46 @@ async def generate_next_steps(
 
 
 class StuckDetector:
-    """Detect repeated identical tool calls or consecutive tool failure loops within a turn."""
+    """Detect repeated identical tool calls, consecutive tool failure loops,
+    and periodic long-horizon drift within a turn (zero-cache-cost mid-turn nudges)."""
 
-    def __init__(self, threshold: int = 3) -> None:
+    def __init__(self, threshold: int = 3, nudge_interval: int = 12) -> None:
         self.threshold = max(2, int(threshold or 3))
+        self.nudge_interval = max(4, int(nudge_interval or 12))
         self._last_sig: str = ""
         self._same_sig_streak: int = 0
         self._error_streak: int = 0
+        self._steps_since_progress: int = 0
+        self._recent_errors: int = 0
         self._cooldown: int = 0
         self.interventions: int = 0
+        self.mid_turn_nudges: int = 0
 
-    def reset(self, threshold: int | None = None) -> None:
+    def reset(self, threshold: int | None = None, nudge_interval: int | None = None) -> None:
         if threshold is not None:
             self.threshold = max(2, int(threshold or 3))
+        if nudge_interval is not None:
+            self.nudge_interval = max(4, int(nudge_interval or 12))
         self._last_sig = ""
         self._same_sig_streak = 0
         self._error_streak = 0
+        self._steps_since_progress = 0
+        self._recent_errors = 0
         self._cooldown = 0
         self.interventions = 0
+        self.mid_turn_nudges = 0
 
-    def observe(self, tool_name: str, tool_input: dict[str, Any], *, is_error: bool) -> dict[str, str] | None:
-        """Record one tool execution; return an intervention directive dict if stuck."""
+    def observe(
+        self,
+        tool_name: str,
+        tool_input: dict[str, Any],
+        *,
+        is_error: bool,
+        is_progress: bool = False,
+        enable_stuck: bool = True,
+        enable_periodic_nudge: bool = False,
+    ) -> dict[str, str] | None:
+        """Record one tool execution; return an intervention directive dict if stuck or drifting."""
         if self._cooldown > 0:
             self._cooldown -= 1
 
@@ -158,13 +177,20 @@ class StuckDetector:
 
         if is_error:
             self._error_streak += 1
+            self._recent_errors += 1
         else:
             self._error_streak = 0
+
+        if is_progress and not is_error:
+            self._steps_since_progress = 0
+            self._recent_errors = 0
+        else:
+            self._steps_since_progress += 1
 
         if self._cooldown > 0:
             return None
 
-        if self._same_sig_streak >= self.threshold:
+        if enable_stuck and self._same_sig_streak >= self.threshold:
             self.interventions += 1
             self._same_sig_streak = 0
             self._cooldown = 2
@@ -178,7 +204,7 @@ class StuckDetector:
                 ),
             }
 
-        if self._error_streak >= self.threshold:
+        if enable_stuck and self._error_streak >= self.threshold:
             self.interventions += 1
             self._error_streak = 0
             self._cooldown = 2
@@ -189,6 +215,24 @@ class StuckDetector:
                     f"<stuck_detector>Tool calls failed {self.threshold} times in a row (latest: `{tool_name}`). "
                     "Pause and diagnose why the current strategy is failing before making another attempt. "
                     "Switch strategy or ask the user for clarification if blocked.</stuck_detector>"
+                ),
+            }
+
+        if enable_periodic_nudge and self._steps_since_progress >= self.nudge_interval:
+            steps = self._steps_since_progress
+            errs = self._recent_errors
+            self.mid_turn_nudges += 1
+            self._steps_since_progress = 0
+            self._recent_errors = 0
+            self._cooldown = 2
+            err_note = f" (including {errs} error(s))" if errs else ""
+            return {
+                "kind": "periodic_reflection",
+                "reason": f"连续执行 {steps} 步工具调用未收敛{err_note}",
+                "directive": (
+                    f"<mid_turn_reflection>Checkpoint after {steps} tool calls without a code/plan milestone{err_note}. "
+                    "Briefly verify whether your current hypothesis is still on track: if you already have enough "
+                    "evidence, act on the fix or report findings concisely; if you are spinning, change angle or ask the user.</mid_turn_reflection>"
                 ),
             }
 

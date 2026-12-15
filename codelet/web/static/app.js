@@ -10881,6 +10881,8 @@ function populateAutonomySettings(cfg) {
   setChk("st-auto-pulse-on", a.workspace_pulse_enabled);
   setChk("st-auto-stuck-on", a.stuck_detector_enabled);
   setVal("st-auto-stuck-th", a.stuck_repeat_threshold ?? 3);
+  setChk("st-auto-mid-nudge-on", a.mid_turn_nudge_enabled);
+  setVal("st-auto-mid-nudge-int", a.mid_turn_nudge_interval ?? 12);
   setChk("st-auto-nudge-on", a.inline_nudges_enabled);
   setChk("st-auto-verify-on", a.verify_before_finish_enabled);
   setVal("st-auto-verify-cmd", a.verify_command || "");
@@ -10918,6 +10920,8 @@ function collectAutonomySettings() {
     workspace_pulse_enabled: chk("st-auto-pulse-on", false),
     stuck_detector_enabled: chk("st-auto-stuck-on", false),
     stuck_repeat_threshold: Math.round(num("st-auto-stuck-th", 3)),
+    mid_turn_nudge_enabled: chk("st-auto-mid-nudge-on", false),
+    mid_turn_nudge_interval: Math.round(num("st-auto-mid-nudge-int", 12)),
     inline_nudges_enabled: chk("st-auto-nudge-on", false),
     verify_before_finish_enabled: chk("st-auto-verify-on", false),
     verify_command: str("st-auto-verify-cmd"),
@@ -11927,16 +11931,6 @@ async function refreshAutonomyInbox({ silent = false } = {}) {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ id: prop.id, key: prop.key }),
-          }).catch(() => {});
-          refreshAutonomyInbox({ silent: false });
-        };
-        acts.append(okBtn, skipBtn);
-        item.appendChild(acts);
-        sec.appendChild(item);
-      });
-      body.appendChild(sec);
-    }
-
     if (!body.children.length) {
       body.appendChild(el("div", "muted", "暂无待处理审批、经验建议、运行中目标或告警"));
     }
@@ -11970,6 +11964,7 @@ async function loadWorkspaceProfileSettings() {
     if ($("st-wsp-verify")) $("st-wsp-verify").value = p.verify_command || "";
     if ($("st-wsp-sbx")) $("st-wsp-sbx").value = p.sandbox_mode || "";
     if ($("st-wsp-sv-cap")) $("st-wsp-sv-cap").value = p.supervisor_level_cap || "";
+    if ($("st-wsp-tool-preset")) $("st-wsp-tool-preset").value = p.tool_preset || "";
     if ($("st-wsp-domains")) $("st-wsp-domains").value = Array.isArray(p.extra_allowed_domains) ? p.extra_allowed_domains.join(", ") : "";
   } catch (_) {}
 }
@@ -11985,6 +11980,7 @@ $("st-wsp-save")?.addEventListener("click", async () => {
         verify_command: ($("st-wsp-verify")?.value || "").trim(),
         sandbox_mode: $("st-wsp-sbx")?.value || "",
         supervisor_level_cap: $("st-wsp-sv-cap")?.value || "",
+        tool_preset: $("st-wsp-tool-preset")?.value || "",
         extra_allowed_domains: ($("st-wsp-domains")?.value || "").trim(),
       }),
     })).json();
