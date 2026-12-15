@@ -283,8 +283,13 @@ const Activity = (() => {
   }
   function summary(r) {
     const checks = r.checks, files = Object.entries(r.files);
-    const status = !checks.length || checks.at(-1).before_edit ? tr("未验证","Unverified") :
-      checks.at(-1).ok ? tr("最近检查通过","Last check passed") : tr("最近检查失败","Last check failed");
+    let status = "";
+    if (checks.length) {
+      status = checks.at(-1).before_edit ? tr("未验证","Unverified") :
+        checks.at(-1).ok ? tr("最近检查通过","Last check passed") : tr("最近检查失败","Last check failed");
+    } else if (files.length) {
+      status = tr("未验证","Unverified");
+    }
     const stats = [];
     if (files.length) {
       stats.push(files.length+tr(" 个文件"," files"));
@@ -293,7 +298,7 @@ const Activity = (() => {
         stats.push("+"+sum(0)+" −"+sum(1));
       }
     }
-    return [...stats,status,ms(r.duration),money(r.cost_usd,r.cost_basis)].join(" · ");
+    return [...stats,status,ms(r.duration),money(r.cost_usd,r.cost_basis)].filter(Boolean).join(" · ");
   }
   function showSummary(r) {
     if (!r || !(r.checks.length || Object.keys(r.files).length || r.checkpoint)) return;

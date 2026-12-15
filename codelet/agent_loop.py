@@ -185,6 +185,39 @@ def _in_workspace(fn):
     return _w
 
 
+_VERIFY_TOOL_RE = re.compile(
+    r"(?:^|[_-])(?:pytest|unittest|vitest|jest|tests?|verify|lint|typecheck|ruff|mypy|flake8|eslint)(?:$|[_-])",
+    re.IGNORECASE,
+)
+_VERIFY_BASH_TOKENS = (
+    "pytest", "unittest", "node --test", "node --check", "npm test", "pnpm test",
+    "yarn test", "vitest", "jest", "cargo test", "go test", "ruff ", "flake8",
+    "mypy ", "pyright", "tsc ", "eslint", "git diff --check", "--check",
+)
+
+
+def _verification_check_label(tool_name: str, tool_input: dict[str, Any] | None) -> str | None:
+    """Return a concise check label if a tool call runs tests/lint/verification, else None."""
+    name = str(tool_name or "").strip()
+    if not name:
+        return None
+    if name == "bash":
+        cmd = str((tool_input or {}).get("command") or "").strip()
+        cmd_low = cmd.lower()
+        if any(tok in cmd_low for tok in _VERIFY_BASH_TOKENS):
+            first = cmd.splitlines()[0].strip() if cmd else "bash"
+            return (first[:77] + "...") if len(first) > 80 else first
+        return None
+    # Skip built-in file/search/meta tools that might incidentally match substrings.
+    if name in ("read_file", "write_file", "edit_file", "glob", "grep", "task", "skill", "todo_write",
+                "web_fetch", "web_search", "memory", "session_search", "ask_user_question",
+                "enter_plan_mode", "exit_plan_mode", "create_tool", "skill_manage"):
+        return None
+    if _VERIFY_TOOL_RE.search(name):
+        return name
+    return None
+
+
 class AgentLoop:
     def __init__(
         self,
@@ -751,10 +784,16 @@ class AgentLoop:
                     called_todo_this_round = True
                 elif not is_err and tc.name in ("bash", "task"):
                     did_work_this_round = True
-                if tc.name == "bash":
-                    cmd_low = str((tc.input or {}).get("command") or "").lower()
-                    if any(tok in cmd_low for tok in ("pytest", "unittest", "node --test", "npm test", "pnpm test", "vitest", "jest", "cargo test", "go test")):
-                        self.last_ran_tests = True
+                check_label = _verification_check_label(tc.name, tc.input)
+                if check_label:
+                    self.last_ran_tests = True
+                    if self.report:
+                        self.report.verify(
+                            check_label,
+                            not is_err,
+                            redact(str(tr.get("content") or "")),
+                            0,
+                        )
 
                 if (enable_stuck or enable_mid_nudge) and stuck_directive is None:
                     hit = self._stuck_detector.observe(
