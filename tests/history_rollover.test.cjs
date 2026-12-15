@@ -374,6 +374,28 @@ test('appendTraceThinking renders collapsed <details> by default and keeps trace
   assert.equal(histBox._titleEl.textContent, '思考过程');
 });
 
+test('extractReplySuggestion extracts explicit reply cues and confirmation defaults cleanly', () => {
+  const ctx = vm.createContext({});
+  vm.runInContext(app.slice(app.indexOf('function extractReplySuggestion('), app.indexOf('function _renderGhostUI(')), ctx);
+
+  // Explicit Chinese reply cues (exact phrasing from real sessions)
+  assert.equal(
+    ctx.extractReplySuggestion('如果你认可这 4 处调整，回复「继续修」我就直接改代码、跑测试并本地提交。'),
+    '继续修'
+  );
+  assert.equal(ctx.extractReplySuggestion('回复『执行』我就开始跑 1→4。'), '执行');
+  assert.equal(ctx.extractReplySuggestion('没问题的话回一句 "开干" 就开始。'), '开干');
+  // Explicit English reply cues
+  assert.equal(ctx.extractReplySuggestion('Reply "proceed" to apply these changes.'), 'proceed');
+  // Confirmation questions without explicit cue
+  assert.equal(ctx.extractReplySuggestion('要我推送到 `origin/feat/quant-ops-plugin` 吗？'), '推送吧');
+  assert.equal(ctx.extractReplySuggestion('需要我现在提交并推送吗？'), '提交并推送吧');
+  assert.equal(ctx.extractReplySuggestion('要我把 1+2 改掉并补一条单测吗？'), '确认，按你说的做吧');
+  // Code blocks and plain statements must NOT trigger ghost suggestions
+  assert.equal(ctx.extractReplySuggestion('```txt\n回复「不要提取代码里的词」\n```\n已完成所有修改。'), '');
+  assert.equal(ctx.extractReplySuggestion('已推送到远端 origin/main，CI 全部通过。'), '');
+});
+
 
 
 

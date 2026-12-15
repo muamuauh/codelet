@@ -1960,11 +1960,16 @@ function render(ev) {
     case "turn_cancelled":
     case "turn_done": {
       const outcome = turnOutcome(ev);
+      const lastAssistantText = String(current?.text || "");
       if (current) {
         flushAssistantMarkdown(current);
         finalizeAssistantTurn(current, outcome);
       }
       current = null; if (isCompacting) setCompactingState(false); setBusy(false);
+      if (ev.type === "turn_done" && !outcome.cancelled && !outcome.failed) {
+        const replySug = extractReplySuggestion(lastAssistantText);
+        if (replySug) setGhostSuggestion(replySug, "reply");
+      }
       if (outcome.banner === "cost") {
         appendCostLimitBanner(outcome.turnCost, Number(ev.cost_limit_usd || 0));
       } else if (outcome.banner === "limit") {
@@ -6779,8 +6784,9 @@ const _MENTION_EXT_META = {
 
 let _acMode = ""; // "" | "slash" | "mention"
 let _acItems = [];
-let _mentionFilesCache = { ws: "", at: 0, files: [] };
+let _mentionFilesCache = { ws: "", at: 0, files: [], total: 0 };
 let _mentionFetchTimer = 0;
+let _mentionFetchSeq = 0;
 
 function getMatchingCommands(val) {
   if (!val.startsWith("/") || /\s/.test(val)) return [];
@@ -6811,15 +6817,31 @@ function getActiveMentionToken(inp) {
 async function _ensureMentionFiles(query = "") {
   const wsKey = activeWorkspace || "__default__";
   const now = Date.now();
-  if (_mentionFilesCache.ws === wsKey && now - _mentionFilesCache.at < 15000 && _mentionFilesCache.files.length) {
-    return _mentionFilesCache.files;
+  const cleanQ = (query || "").trim();
+  // Only serve the 15s cache when query is empty; non-empty queries always
+  // search the full workspace on the server so deep subdirectory files appear.
+  if (!cleanQ && _mentionFilesCache.ws === wsKey && now - _mentionFilesCache.at < 15000 && _mentionFilesCache.files.length) {
+    return { files: _mentionFilesCache.files, total: _mentionFilesCache.total || _mentionFilesCache.files.length };
   }
-  const r = await safe(`/api/workspace/files?limit=80${query ? "&q=" + encodeURIComponent(query) : ""}`);
+  const r = await safe(`/api/workspace/files?limit=80${cleanQ ? "&q=" + encodeURIComponent(cleanQ) : ""}`);
   if (r && r.ok && Array.isArray(r.files)) {
-    if (!query) _mentionFilesCache = { ws: wsKey, at: Date.now(), files: r.files };
-    return r.files;
+    const total = Number(r.total || r.files.length);
+    if (!cleanQ) _mentionFilesCache = { ws: wsKey, at: Date.now(), files: r.files, total };
+    return { files: r.files, total };
   }
-  return _mentionFilesCache.files || [];
+  return { files: _mentionFilesCache.files || [], total: _mentionFilesCache.total || 0 };
+}
+
+function _mentionFuzzyMatches(q, pLow) {
+  if (!q) return true;
+  if (pLow.includes(q)) return true;
+  const parts = q.split(/[\s/_-]+/).filter(Boolean);
+  if (parts.length > 1 && parts.every((t) => pLow.includes(t))) return true;
+  let idx = 0;
+  for (let i = 0; i < pLow.length && idx < q.length; i++) {
+    if (pLow[i] === q[idx]) idx++;
+  }
+  return idx === q.length;
 }
 
 function _buildMentionCandidates(query, files) {
@@ -6847,22 +6869,26 @@ function _buildMentionCandidates(query, files) {
     if (!p) return;
     const pLow = p.toLowerCase();
     const nLow = (f.name || p).toLowerCase();
-    if (q && !pLow.includes(q)) return;
-    const meta = _MENTION_EXT_META[f.ext] || { tag: (f.ext || "FILE").toUpperCase().slice(0, 4), cls: "ext-file" };
+    if (q && !_mentionFuzzyMatches(q, pLow)) return;
+    const isDir = Boolean(f.is_dir);
+    const meta = isDir
+      ? { tag: "DIR", cls: "ext-ctx" }
+      : (_MENTION_EXT_META[f.ext] || { tag: (f.ext || "FILE").toUpperCase().slice(0, 4), cls: "ext-file" });
     out.push({
       insert: `@${p}`,
       label: f.name || p,
-      sub: f.dir || (en ? "workspace root" : "工作区根目录"),
+      sub: f.dir || (isDir ? (en ? "folder · Enter to browse" : "目录 · 回车展开") : (en ? "workspace root" : "工作区根目录")),
       fullPath: p,
+      isDir,
       tag: meta.tag,
       cls: meta.cls,
-      _score: q ? (nLow.startsWith(q) ? 0 : (nLow.includes(q) ? 1 : 2)) : 3,
+      _score: q ? (nLow.startsWith(q) ? 0 : (nLow.includes(q) ? 1 : (pLow.includes(q) ? 2 : 3))) : (isDir ? 1 : 2),
     });
   });
   if (q) {
     out.sort((a, b) => (a._score ?? 0) - (b._score ?? 0));
   }
-  return out.slice(0, 14);
+  return out.slice(0, 60);
 }
 
 function hideSlashMenu() {
@@ -6958,10 +6984,17 @@ function _applyMentionSelection(cand) {
   const tok = getActiveMentionToken(inp);
   if (!inp || !tok) return;
   const val = inp.value || "";
-  const inserted = cand.insert + " ";
+  // Selecting a directory drills into it immediately (no trailing space, keep menu open).
+  const inserted = cand.isDir ? cand.insert : (cand.insert + " ");
   inp.value = val.slice(0, tok.start) + inserted + val.slice(tok.end);
   const nextPos = tok.start + inserted.length;
   inp.setSelectionRange(nextPos, nextPos);
+  if (cand.isDir) {
+    slashIdx = 0;
+    inp.focus();
+    renderSlashMenu();
+    return;
+  }
   hideSlashMenu();
   updateComposerTokens();
   // Trigger subtle highlight pulse on composer border
@@ -7043,7 +7076,7 @@ function renderSlashMenu() {
   const mTok = getActiveMentionToken(inp);
   if (mTok) {
     _acMode = "mention";
-    const renderMentionList = (files) => {
+    const renderMentionList = (files, totalCount = 0) => {
       const freshTok = getActiveMentionToken(inp);
       if (!freshTok || _acMode !== "mention") return;
       const cands = _buildMentionCandidates(freshTok.query, files);
@@ -7060,7 +7093,8 @@ function renderSlashMenu() {
 
       const head = el("div", "ac-head");
       head.appendChild(el("span", "ac-title", currentLang === "en" ? "@ Reference File / Context" : "@ 引用文件与上下文"));
-      head.appendChild(el("span", "ac-count mono", `${cands.length}`));
+      const countText = totalCount > cands.length ? `${cands.length} / ${totalCount}` : `${cands.length}`;
+      head.appendChild(el("span", "ac-count mono", countText));
       menu.appendChild(head);
 
       const listBox = el("div", "ac-list");
@@ -7100,13 +7134,17 @@ function renderSlashMenu() {
       if (activeItem && typeof activeItem.scrollIntoView === "function") activeItem.scrollIntoView({ block: "nearest" });
     };
 
-    // Instant render from cache, then refresh asynchronously if cache cold or deep query
-    renderMentionList(_mentionFilesCache.ws === (activeWorkspace || "__default__") ? _mentionFilesCache.files : []);
+    // Instant render from cache, then fetch full-workspace results from server on any query or cold cache
+    const cachedSameWs = _mentionFilesCache.ws === (activeWorkspace || "__default__");
+    renderMentionList(cachedSameWs ? _mentionFilesCache.files : [], cachedSameWs ? _mentionFilesCache.total : 0);
     clearTimeout(_mentionFetchTimer);
+    const reqSeq = ++_mentionFetchSeq;
+    const reqQuery = mTok.query;
     _mentionFetchTimer = setTimeout(async () => {
-      const files = await _ensureMentionFiles(mTok.query.length >= 2 ? mTok.query : "");
-      renderMentionList(files);
-    }, _mentionFilesCache.files.length ? 120 : 0);
+      const res = await _ensureMentionFiles(reqQuery);
+      if (reqSeq !== _mentionFetchSeq) return;
+      renderMentionList(res.files, res.total);
+    }, (cachedSameWs && _mentionFilesCache.files.length && reqQuery) ? 80 : 0);
     return;
   }
 
@@ -7364,6 +7402,23 @@ $("input").addEventListener("keydown", (e) => {
     }
     if (e.key === "Escape") { e.preventDefault(); hideSlashMenu(); return; }
   }
+  if (!menuOpen && !$("input").value && ghostSuggestion) {
+    if ((e.key === "Tab" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) || e.key === "ArrowRight") {
+      e.preventDefault();
+      acceptGhostSuggestion({ sendNow: false });
+      return;
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      clearGhostSuggestion();
+      return;
+    }
+    if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !busy) {
+      e.preventDefault();
+      acceptGhostSuggestion({ sendNow: true });
+      return;
+    }
+  }
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
     if (busy) {
@@ -7379,6 +7434,7 @@ $("input").addEventListener("keydown", (e) => {
 $("input").addEventListener("input", (e) => {
   e.target.style.height = "auto";
   e.target.style.height = Math.min(e.target.scrollHeight, 220) + "px";
+  if (e.target.value) clearGhostSuggestion();
   slashIdx = 0; renderSlashMenu();
   updateComposerTokens();
   updateQueueSendBtn();
@@ -12142,12 +12198,122 @@ function triggerProactivePrompt(promptText, slashCmd = "", fillOnly = false) {
   submit({ fromStopButton: false });
 }
 
+// ---------- Claude Code-style Ghost Prompt Suggestion (Tab to fill / Enter to send) ----------
+let ghostSuggestion = "";
+let ghostSource = ""; // "reply" | "llm"
+
+function extractReplySuggestion(assistantText) {
+  const raw = String(assistantText || "").trim();
+  if (!raw) return "";
+  // Strip fenced code blocks so code comments/examples never trigger suggestions.
+  const noCode = raw.replace(/```[\s\S]*?```/g, "").replace(/~~~[\s\S]*?~~~/g, "").trim();
+  if (!noCode) return "";
+  const tail = noCode.slice(-450);
+
+  // 1. Explicit Chinese reply cue: 回复「继续修」 / 回一句『执行』 / 说"确认" / 输入 `继续`
+  const zhCue = /(?:回复|回一句|回个|输入|发送|说(?:一声|个|一句)?|敲|打)\s*(?:「([^」]{1,24})」|『([^』]{1,24})』|“([^”]{1,24})”|"([^"]{1,24})"|`([^`]{1,24})`|'([^']{1,24})')/g;
+  let m;
+  let firstCue = "";
+  while ((m = zhCue.exec(tail)) !== null) {
+    const cand = (m[1] || m[2] || m[3] || m[4] || m[5] || m[6] || "").trim();
+    if (!cand || /^https?:\/\//i.test(cand) || /[\\/]/.test(cand) && !cand.startsWith("/")) continue;
+    firstCue = cand;
+    break;
+  }
+  if (firstCue) return firstCue;
+
+  // 2. Explicit English reply cue: reply "proceed" / say 'yes' / type `continue`
+  const enCue = /\b(?:reply|say|type|send)\s+(?:"([^"]{1,28})"|'([^']{1,28})'|`([^`]{1,28})`)/i.exec(tail);
+  if (enCue) {
+    const cand = (enCue[1] || enCue[2] || enCue[3] || "").trim();
+    if (cand && !/^https?:\/\//i.test(cand)) return cand;
+  }
+
+  // 3. Common end-of-turn confirmation questions (check last 3 non-empty lines).
+  const lastLines = tail.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).slice(-3).join(" ");
+  const asksConfirm = /[?？]\s*$/.test(lastLines)
+    || /(?:确认后|确认的话|认可的话|没问题的话|如果可以)/.test(lastLines);
+  if (!asksConfirm) return "";
+
+  if (/(?:提交并推送|commit\s+and\s+push)/i.test(lastLines)) return "提交并推送吧";
+  if (/(?:要我推送|需要推送|是否推送|推送到\s*`?origin|push\s+to\s+origin)/i.test(lastLines)) return "推送吧";
+  if (/(?:要我提交|需要提交|是否提交|本地提交)/.test(lastLines)) return "提交吧";
+  if (/(?:要继续吗|是否继续|继续吗[?？]|shall\s+i\s+continue)/i.test(lastLines)) return "继续";
+  if (/(?:要我.*?(?:改|修|做|加|执行|实施|实现|开始|处理|发版)|确认后.*?(?:执行|开始|实施)|want\s+me\s+to\s+(?:fix|apply|implement|proceed|do)|shall\s+i\s+(?:proceed|apply|implement|fix))/i.test(lastLines)) {
+    return "确认，按你说的做吧";
+  }
+  return "";
+}
+
+function _renderGhostUI() {
+  const ghost = $("input-ghost");
+  const ghostTxt = $("input-ghost-text");
+  const ghostHint = $("input-ghost-hint");
+  const inp = $("input");
+  const wrap = inp?.closest?.(".input-ghost-wrap");
+  if (!ghost || !ghostTxt || !inp) return;
+  const active = Boolean(ghostSuggestion && !inp.value && !busy);
+  ghost.classList.toggle("hidden", !active);
+  if (wrap) wrap.classList.toggle("has-ghost", active);
+  if (active) {
+    ghostTxt.textContent = ghostSuggestion;
+    if (ghostHint) {
+      ghostHint.innerHTML = currentLang === "en"
+        ? "<kbd>Tab</kbd> fill · <kbd>Enter</kbd> send"
+        : "<kbd>Tab</kbd> 填入 · <kbd>Enter</kbd> 发送";
+    }
+  }
+}
+
+function setGhostSuggestion(text, source = "reply") {
+  const clean = String(text || "").replace(/\s+/g, " ").trim();
+  if (!clean) return;
+  // Never let a generic LLM suggestion overwrite a precise reply cue from the assistant's text.
+  if (source === "llm" && ghostSource === "reply" && ghostSuggestion) return;
+  const inp = $("input");
+  if (inp && inp.value.trim()) return;
+  ghostSuggestion = clean;
+  ghostSource = source;
+  _renderGhostUI();
+}
+
+function clearGhostSuggestion() {
+  ghostSuggestion = "";
+  ghostSource = "";
+  _renderGhostUI();
+}
+
+function acceptGhostSuggestion({ sendNow = false } = {}) {
+  const text = ghostSuggestion;
+  const inp = $("input");
+  if (!text || !inp) return;
+  clearGhostSuggestion();
+  clearNextStepSuggestions();
+  inp.value = text;
+  inp.style.height = "auto";
+  inp.style.height = Math.min(inp.scrollHeight, 220) + "px";
+  updateComposerTokens();
+  updateQueueSendBtn();
+  if (sendNow) {
+    submit();
+  } else {
+    inp.focus();
+    inp.setSelectionRange(inp.value.length, inp.value.length);
+  }
+}
+
 function clearNextStepSuggestions() {
+  clearGhostSuggestion();
   const dock = $("next-steps-dock");
   if (!dock) return;
   dock.innerHTML = "";
   dock.classList.add("hidden");
 }
+$("input-ghost-hint")?.addEventListener("click", (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  acceptGhostSuggestion({ sendNow: false });
+});
 
 function renderNextStepSuggestions(items) {
   const dock = $("next-steps-dock");
@@ -12156,6 +12322,11 @@ function renderNextStepSuggestions(items) {
   if (!Array.isArray(items) || !items.length) {
     dock.classList.add("hidden");
     return;
+  }
+  const firstItem = items[0];
+  const firstPrompt = String((firstItem && (firstItem.prompt || firstItem.label)) || "").trim();
+  if (firstPrompt && firstPrompt.length <= 48 && !ghostSuggestion) {
+    setGhostSuggestion(firstPrompt, "llm");
   }
   dock.appendChild(el("span", "ns-lbl", currentLang === "en" ? "Next:" : "下一步："));
   items.slice(0, 3).forEach((item) => {

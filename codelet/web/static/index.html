@@ -212,7 +212,13 @@
           <div class="composer-inner">
             <div id="composer-tokens" class="composer-tokens hidden" aria-label="Active command and mentions"></div>
             <div id="attachments" class="attachments"></div>
-            <textarea id="input" rows="2" data-i18n-ph="composer.ph" placeholder="给 codelet 发消息…  (/ 指令 · @ 引用文件 · 支持粘贴或拖入图片)"></textarea>
+            <div class="input-ghost-wrap">
+              <div id="input-ghost" class="input-ghost hidden" aria-hidden="true">
+                <span id="input-ghost-text" class="input-ghost-text"></span>
+                <span id="input-ghost-hint" class="input-ghost-hint"><kbd>Tab</kbd> 填入 · <kbd>Enter</kbd> 发送</span>
+              </div>
+              <textarea id="input" rows="2" data-i18n-ph="composer.ph" placeholder="给 codelet 发消息…  (/ 指令 · @ 引用文件 · 支持粘贴或拖入图片)"></textarea>
+            </div>
             <div class="composer-bar">
               <div class="composer-tools">
                 <button id="attach" type="button" class="cb-add" title="Attach files or images (or paste / drop)" aria-label="Attach files">
