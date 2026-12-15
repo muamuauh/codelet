@@ -22,7 +22,7 @@ from collections import Counter
 from rich.console import Console
 from rich.table import Table
 
-from codelet.plugins.builtin.router import RESTRICTED, classify, llm_classify
+from codelet.plugins.builtin.router import STRICT_RESTRICTED, classify, llm_classify
 from evals.intent.dataset import split
 
 GOLD_LABELS = ("question", "plan", "unclear", "edit", "command")
@@ -39,14 +39,14 @@ def evaluate(items: list[tuple[str, str]], llm=None) -> dict:
             pred = llm(text)
         confusion[(gold, pred or "unrouted")] += 1
         rows.append((text, gold, pred))
-    ro_gold = [(g, p) for _, g, p in rows if g in RESTRICTED]
-    rw_gold = [(g, p) for _, g, p in rows if g not in RESTRICTED]
+    ro_gold = [(g, p) for _, g, p in rows if g in STRICT_RESTRICTED]
+    rw_gold = [(g, p) for _, g, p in rows if g not in STRICT_RESTRICTED]
     return {
         "n": len(rows),
         "exact": sum(g == p for _, g, p in rows),
-        "false_restriction": sum(p in RESTRICTED for _, p in rw_gold),
+        "false_restriction": sum(p in STRICT_RESTRICTED for _, p in rw_gold),
         "n_should_run": len(rw_gold),
-        "protected": sum(p in RESTRICTED for _, p in ro_gold),
+        "protected": sum(p in STRICT_RESTRICTED for _, p in ro_gold),
         "n_should_restrict": len(ro_gold),
         "unrouted": sum(p is None for _, _, p in rows),
         "llm_calls": llm_calls,

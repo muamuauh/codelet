@@ -98,7 +98,11 @@ def _agent(base: Config, routed: bool, client: LLMClient | None = None) -> Agent
     cfg.permission_mode = PermissionMode.AUTO
     cfg.stream = False
     cfg.hooks = {}
-    cfg.plugins = {"enabled": ["router"]} if routed else {"enabled": []}
+    cfg.plugins = (
+        {"enabled": ["router"], "config": {"router": {"strict_question": True}}}
+        if routed
+        else {"enabled": []}
+    )
     return AgentLoop(config=cfg, registry=ToolRegistry.default(), sink=NullSink(),
                      skill_index=SkillIndex(), client=client)
 

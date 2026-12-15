@@ -157,14 +157,23 @@ def test_router_uses_jev_for_grey_zone():
     class _Host:
         decision_client = _StubDecision("question", confidence=0.92)
 
+    # Default mode: grey-zone question routes to soft advisory (non-blocking).
     ctx = PluginContext(ToolRegistry(), {}, host=_Host())
     RouterPlugin().setup(ctx)
     decide = ctx.turn_policies[0]
-    # Grey-zone sentence that rules return None for
     policy = asyncio.run(decide("take a look at module alpha and tell me your thoughts"))
     assert policy is not None
     assert policy.label == "question"
-    assert policy.read_only is True
+    assert policy.read_only is False
+    assert "Advisory:" in policy.note
+
+    # Opt-in strict_question=True hard-locks questions as read-only.
+    ctx_strict = PluginContext(ToolRegistry(), {"strict_question": True}, host=_Host())
+    RouterPlugin().setup(ctx_strict)
+    policy_strict = asyncio.run(ctx_strict.turn_policies[0]("take a look at module alpha and tell me your thoughts"))
+    assert policy_strict is not None
+    assert policy_strict.label == "question"
+    assert policy_strict.read_only is True
 
 
 def test_agent_loop_dynamic_effort_routing_preserves_model():
