@@ -50,6 +50,7 @@ from typing import Any
 
 from ...plugins.base import PluginContext
 from ...tools.base import Tool, ToolResult
+from ...tools.session_search import SessionSearchTool
 
 DEFAULT_DIR = ".codelet/memory"
 DEFAULT_USER_DIR = "~/.codelet/memory"
@@ -70,7 +71,9 @@ PROMPT_HEAD = (
     "## Memory (persists across sessions)\n\n"
     "Facts saved in earlier sessions. Only this index is loaded; call `memory` with "
     "action \"view\" and the key to read an entry's details. Entries can be out of "
-    "date -- check one against the code before acting on anything that matters."
+    "date -- check one against the code before acting on anything that matters. "
+    "To recall specific past discussions, debugging trails, or prior decisions across "
+    "sessions, call `session_search` (FTS5 episodic search)."
 )
 PROMPT_RULES = (
     "Save a memory (`memory`, action \"write\") when the user corrects you or states a "
@@ -313,12 +316,14 @@ class MemoryPlugin:
             "user": Path(str(ctx.config.get("user_dir") or DEFAULT_USER_DIR)).expanduser(),
         })
         ctx.register_tool(MemoryTool(store))
+        sessions_dir = ctx.config.get("sessions_dir")
+        ctx.register_tool(SessionSearchTool(sessions_dir=sessions_dir))
         ctx.register_skill(
             name="memory-hygiene",
             description="Store and curate durable cross-session facts without duplicating repo docs",
             category="memory",
             triggers=("remember", "preference", "memory", "convention"),
-            allowed_tools=("memory",),
+            allowed_tools=("memory", "session_search"),
             body=(
                 "# Memory Hygiene Procedure\n\n"
                 "1. Before saving a new memory, inspect existing entries to update rather than duplicate.\n"
