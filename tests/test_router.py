@@ -38,8 +38,8 @@ from codelet.tools.file_write import FileWriteTool
     ("按上述方案开始实施吧", "edit"),
     ("帮我复盘最近的对话并自进化", "edit"),
     ("复盘并沉淀经验卡", "edit"),
-    ("优化一下", "unclear"),
-    ("fix it", "unclear"),
+    ("优化一下", None),                                      # vague requests fall through to main model
+    ("fix it", "edit"),                                      # edit verb runs normally without unclear lock
     ("hello there", None),                                   # no signal: unrouted
 ])
 def test_classify(text, label):
@@ -82,30 +82,45 @@ def _last_result(client) -> str:
     return client.calls[-1]["messages"][-1]["content"][0]["content"]
 
 
-def test_question_turn_is_read_only_until_confirmed(tmp_path, monkeypatch):
+def test_question_turn_defaults_to_soft_advisory_and_strict_mode_opt_in(tmp_path, monkeypatch):
     from tests.test_events import RecordingSink
 
     monkeypatch.chdir(tmp_path)
-    client = _Scripted([_write("fixed.py")])
+
+    # Default mode: questions get an advisory hint without hard-locking tools.
+    client = _Scripted([_write("soft_ok.py")])
     reg = ToolRegistry()
     reg.register(FileWriteTool())
     reg.register(FileReadTool())
     cfg = Config(permission_mode=PermissionMode.AUTO, plugins={"enabled": ["router"]})
-    sink = RecordingSink()
-    agent = AgentLoop(config=cfg, registry=reg, client=client, sink=sink)
+    agent = AgentLoop(config=cfg, registry=reg, client=client)
     agent.run("calc.py 里的 divide 是做什么的？")
-    assert agent._turn.label == "question" and agent._turn.read_only
+    assert agent._turn is not None and agent._turn.label == "question" and not agent._turn.read_only
+    assert "Advisory:" in client.calls[0]["messages"][0]["content"]
+    assert (tmp_path / "soft_ok.py").exists()
+
+    # Opt-in strict_question=True preserves legacy hard read-only lock until confirmed.
+    client2 = _Scripted([_write("fixed.py")])
+    reg2 = ToolRegistry()
+    reg2.register(FileWriteTool())
+    reg2.register(FileReadTool())
+    cfg2 = Config(
+        permission_mode=PermissionMode.AUTO,
+        plugins={"enabled": ["router"], "config": {"router": {"strict_question": True}}},
+    )
+    sink = RecordingSink()
+    agent2 = AgentLoop(config=cfg2, registry=reg2, client=client2, sink=sink)
+    agent2.run("calc.py 里的 divide 是做什么的？")
+    assert agent2._turn.label == "question" and agent2._turn.read_only
     assert not (tmp_path / "fixed.py").exists()
-    assert "routed as 'question'" in _last_result(client)
-    assert "<turn_note>Routed as a question" in client.calls[0]["messages"][0]["content"]
-    # Model-facing block instructions must NOT leak into user chat notice banners;
-    # the blocked tool should instead emit an error tool_result inside the trace.
+    assert "routed as 'question'" in _last_result(client2)
+    assert "<turn_note>Routed as a question" in client2.calls[0]["messages"][0]["content"]
     assert not any(e[0] == "notice" and "Tell the user" in e[1] for e in sink.events)
     assert any(e[0] == "tool_result" and e[1] == "write_file" and e[3] is True for e in sink.events)
 
-    client.script = [_write("fixed.py")]
-    agent.run("好的，改吧")
-    assert agent._turn.label == "edit" and not agent._turn.read_only
+    client2.script = [_write("fixed.py")]
+    agent2.run("好的，改吧")
+    assert agent2._turn.label == "edit" and not agent2._turn.read_only
     assert (tmp_path / "fixed.py").exists()
 
 
@@ -275,16 +290,16 @@ def test_unclear_turn_unlocks_writes_immediately_after_ask_user_question(tmp_pat
     reg = ToolRegistry()
     reg.register(FileWriteTool())
     reg.register(FileReadTool())
-    cfg = Config(permission_mode=PermissionMode.AUTO, plugins={"enabled": ["router"]})
+    cfg = Config(permission_mode=PermissionMode.AUTO, plugins={})
     agent = AgentLoop(
         config=cfg,
         registry=reg,
         client=client,
         ask_user_callback=lambda qs: {"skipped": False, "answers": {"q0": {"selected": ["All 4"], "custom": ""}}},
     )
+    # Simulate a custom plugin locking a turn as unclear (read-only).
+    agent._turn_policies = [lambda _t: TurnPolicy("unclear", read_only=True, note="Clarify first.")]
 
-    # Initial prompt is genuinely vague -> routed as unclear (read-only),
-    # then ask_user_question resolves it and unlocks write_file within the SAME turn.
     agent.run("优化一下")
     assert (tmp_path / "done_same_turn.py").exists()
     assert agent._turn is not None and not agent._turn.read_only

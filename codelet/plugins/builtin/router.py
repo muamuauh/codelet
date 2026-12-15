@@ -1,27 +1,20 @@
-"""Intent router: make "just asking" turns read-only.
+"""Intent router: lightweight guard for explicit read-only / planning turns.
 
 Enable in settings.json:
-    {"plugins": {"enabled": ["router"], "config": {"router": {"llm": false}}}}
+    {"plugins": {"enabled": ["router"], "config": {"router": {"strict_question": false, "llm": false}}}}
 
-Each user turn is classified as question / plan / unclear / edit / command.
-The first three make the turn read-only: tools that do not declare themselves
-read-only are refused, with a message telling the model to describe the change
-and ask. edit and command leave the turn exactly as it would be without the
-router. A short confirmation after a restricted turn ("好的", "go ahead") turns
-changes back on.
-
-Why restrict, and why only then:
-  - A question is not a request to edit. Models asked "why does divide() raise?"
-    often also fix it, unasked. On a question turn that is now impossible.
-  - The router only restricts when the rules are confident. Anything it cannot
-    place falls through to the unrouted behaviour, so a miss costs at most one
-    confirmation round-trip and never makes the agent less capable than before.
-  - Rules first, and no model call at all by default: they are free, instant and
-    testable. `"llm": true` adds a compact-model call for turns the rules leave
-    undecided; evals/intent/ measures whether that is worth it.
-
-The value is safety and predictability, not "understanding the request better"
--- the main model already does that. See evals/intent/ for how often it helps.
+Design philosophy (Model-First, aligned with Claude Code):
+  - Never hard-lock turns as "unclear" based on short-text regex heuristics.
+    The main model already has full conversation history and dedicated tools
+    (`ask_user_question`, `enter_plan_mode`, `exit_plan_mode`) to handle
+    ambiguity without trapping confirmations in read-only deadlocks.
+  - Only *explicit* no-edit / planning requests ("先别改", "给个方案",
+    "design an approach") hard-lock the turn read-only (`label="plan"`).
+  - Pure questions default to a non-blocking *soft hint* (`read_only=False`)
+    reminding the model not to edit source files unasked, without blocking
+    diagnostic tools (e.g. read-only analysis scripts) or misclassifying
+    multi-intent prompts. Users who want the legacy hard lock on questions
+    can opt in via `config.router.strict_question = true`.
 """
 from __future__ import annotations
 
@@ -31,8 +24,9 @@ from typing import Any
 
 from ...plugins.base import PluginContext, TurnPolicy
 
-LABELS = ("question", "plan", "unclear", "edit", "command")
-RESTRICTED = frozenset({"question", "plan", "unclear"})
+LABELS = ("question", "plan", "edit", "command")
+RESTRICTED = frozenset({"plan"})
+STRICT_RESTRICTED = frozenset({"question", "plan"})
 
 _I = re.IGNORECASE
 # Order of the checks is the policy; see classify().
@@ -142,13 +136,14 @@ def _affirm_is_actionable(t: str) -> bool:
 def classify(text: str, after_restricted: bool = False, has_context: bool = False) -> tuple[str | None, str]:
     """(label, why). None = no confident call; the turn runs unrouted.
 
-    Order matters: a confirmation after a restricted turn (or an explicit
-    approval/continuation in an active conversation) wins; then short,
-    vague requests with no named target ("修一下", "make it better"); then "plan,
-    don't change yet" (it beats edit verbs: "先别改，给个方案"); then running /
-    debugging (it needs bash); then questions that open with a wh-word; then edit
-    verbs (which also catch polite requests phrased as questions: "能帮我把 X 改成
-    Y 吗？"); and only then other questions.
+    Order matters:
+      1. Explicit plan approvals & active-conversation confirmations unlock edits.
+      2. Explicit no-edit / planning requests ("先别改，给个方案") beat edit verbs
+         and hard-lock the turn read-only.
+      3. Running / debugging commands, wh-questions, edit verbs, and general
+         questions are tagged cleanly; short/ambiguous prompts intentionally
+         fall through (`None`) so the main model decides with full context
+         (calling `ask_user_question` or `enter_plan_mode` when genuinely needed).
     """
     t = text.strip()
     if _PLAN_APPROVE_LEAD.match(t) and not _NO_EDIT.search(t.splitlines()[0]):
@@ -161,8 +156,8 @@ def classify(text: str, after_restricted: bool = False, has_context: bool = Fals
         return "edit", "explicit continuation in active conversation"
     if _PLAN_APPROVE_INLINE.search(t) and not _NO_EDIT.search(t):
         return "edit", "plan approved for implementation"
-    if _vague(t):
-        return "unclear", "short, vague, no target"
+    if _NO_EDIT.search(t):
+        return "plan", "explicit no-edit directive"
     for label, rx in (("plan", _PLAN), ("command", _RUN)):
         m = rx.search(t)
         if m:
@@ -177,18 +172,23 @@ def classify(text: str, after_restricted: bool = False, has_context: bool = Fals
 
 
 NOTES = {
+    "question_soft": (
+        "Advisory: the user appears to be asking a question or seeking diagnosis. "
+        "Inspect and answer directly without modifying source files unless the user "
+        "explicitly asked for a fix or change."
+    ),
     "question": "Routed as a question: answer it. Tools that change files are off for this "
                 "turn; if a proper answer needs a change, describe it and ask the user to confirm.",
-    "plan": "Routed as a planning request: lay out the plan. Tools that change files are off "
+    "plan": "Routed as a planning request: inspect with read-only tools and present the plan "
+            "(or call `exit_plan_mode` for interactive approval). Tools that change files are off "
             "for this turn.",
-    "unclear": "Routed as unclear: ask one short clarifying question before doing anything. "
-               "Tools that change files are off for this turn.",
 }
 
 _LLM_PROMPT = (
     "Classify this request to a coding agent as exactly one word: question (wants "
-    "information only), plan (wants a plan or design, no changes yet), unclear (too vague "
-    "to act on), edit (wants files created or changed), command (wants something run).\n\n"
+    "information only), plan (wants a plan or design, no changes yet), edit (wants "
+    "files created or changed, or confirms/continues pending work), command (wants "
+    "something run).\n\n"
     "Request: {text}\n\nOne word:")
 
 
@@ -215,17 +215,19 @@ def llm_classify(client: Any, model: str, text: str, telemetry: Any = None) -> s
     return next((w for w in words if w in LABELS), None)
 
 
-def policy_for(label: str | None) -> TurnPolicy | None:
-    if label is None:
+def policy_for(label: str | None, *, strict_question: bool = False) -> TurnPolicy | None:
+    if label is None or label == "unclear":
         return None
-    return TurnPolicy(label=label, read_only=label in RESTRICTED, note=NOTES.get(label, ""))
+    if label == "question" and not strict_question:
+        return TurnPolicy(label="question", read_only=False, note=NOTES["question_soft"])
+    restricted = STRICT_RESTRICTED if strict_question else RESTRICTED
+    return TurnPolicy(label=label, read_only=label in restricted, note=NOTES.get(label, ""))
 
 
 _DECISION_CRITERIA = {
     "question": "Wants explanation, diagnosis, or read-only inspection only (no file edits)",
-    "plan": "Wants a design, plan, or options before changing code",
-    "unclear": "Too vague or ambiguous to act without asking a clarifying question",
-    "edit": "Explicitly asks to create, edit, refactor, fix, or delete code/files",
+    "plan": "Explicitly asks for a design, plan, or options without modifying files yet",
+    "edit": "Asks to create, edit, refactor, fix, delete files, or confirms/continues pending work",
     "command": "Asks to run tests, build, git commands, or debug execution",
 }
 
@@ -320,12 +322,14 @@ class RouterPlugin:
 
     def setup(self, ctx: PluginContext) -> None:
         use_llm = bool(ctx.config.get("llm", False))
+        strict_question = bool(ctx.config.get("strict_question", False))
+        restricted_labels = STRICT_RESTRICTED if strict_question else RESTRICTED
         host = ctx.host
         last: dict[str, str | None] = {"label": None}
 
         async def decide(text: str) -> TurnPolicy | None:
             after_restricted = (
-                last["label"] in RESTRICTED
+                last["label"] in restricted_labels
                 or bool(getattr(host, "_prev_turn_read_only", False))
                 or _history_indicates_prev_restricted(host)
             )
@@ -346,8 +350,10 @@ class RouterPlugin:
                         getattr(host, "telemetry", None))
                 except Exception:
                     label = None        # a failed classifier leaves the turn unrouted
+            if label == "unclear":
+                label = None
             last["label"] = label
-            return policy_for(label)
+            return policy_for(label, strict_question=strict_question)
 
         ctx.on_turn(decide)
 

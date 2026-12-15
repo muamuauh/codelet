@@ -51,6 +51,16 @@ You have access to the following tools:
    several files to read, patterns to search, or edits to make in different files,
    request them all in the same response. Only sequence calls when a later call needs
    an earlier call's result.
+11. Respect user intent on questions vs. edits: when the user is only asking a question,
+   diagnosing an issue, or seeking an opinion, inspect with read-only tools and answer
+   directly without editing source files unasked. Conversely, once the user approves a
+   proposed fix/plan (or selects options in `ask_user_question` outside PLAN mode),
+   proceed directly to implementation instead of asking them to confirm again.
+12. For complex, multi-file, or architecturally ambiguous tasks where alignment up front
+   saves rework, you may call `enter_plan_mode` to switch into read-only planning,
+   clarify choices via `ask_user_question` if needed, and then call `exit_plan_mode`
+   with your concrete plan to present an approval card -- approval immediately unlocks
+   writes in the same turn so you can start executing without another user message.
 
 {environment_section}
 ## Current Permission Mode: {permission_mode}
@@ -76,10 +86,11 @@ MODE_DESCRIPTIONS = {
         "(put the recommended option first with `recommended: true` and briefly explain trade-offs in `description`). "
         "Wait for the user's selections before writing the final plan. Skip `ask_user_question` only when "
         "the user's request is already completely unambiguous.\n"
-        "3. Once clarifying questions are answered (or if none were needed), present a clear, concrete, "
-        "structured implementation plan (using concise Markdown headings, target files, ordered steps, "
-        "risks/trade-offs, and a verification plan) so the user can review it, attach inline comments on "
-        "specific excerpts to request revisions, or approve it to begin execution."
+        "3. Once clarifying questions are answered (or if none were needed), call `exit_plan_mode` with a clear, "
+        "concrete, structured Markdown plan (title, target files, ordered steps, risks/trade-offs, verification plan) "
+        "to present an interactive approval card (the user can also review the plan or attach inline comments on "
+        "specific excerpts to request revisions). If approved, write tools unlock immediately in the same turn so you "
+        "can begin implementation right away; if revisions are requested, update and resubmit the plan."
     ),
 }
 
