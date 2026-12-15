@@ -201,7 +201,7 @@ def test_l2_summarize_uses_aux_model_and_disables_thinking():
     assert len(client.calls) == 1
     assert client.calls[0]["model"] == "cheap-haiku"
     assert client.calls[0]["reasoning_effort"] == "off"
-    assert client.calls[0]["max_tokens"] <= 2048
+    assert 8192 <= client.calls[0]["max_tokens"] <= 16384
 
 
 # ---------- 3. Anthropic cache_control breakpoints & fallback ----------

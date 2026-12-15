@@ -911,13 +911,106 @@ _MERGE = ("An earlier summary of even older history comes first. Merge it with t
           "changed, and drop nothing merely because it is old.\n\n")
 
 
+def _deterministic_fallback_summary(
+    middle: list[dict[str, Any]],
+    *,
+    previous: str = "",
+    focus: str = "",
+) -> str:
+    """Build a non-empty structured fallback summary locally when the LLM returns
+    empty text (e.g. a reasoning model spent its entire output budget on thinking).
+
+    Preserves any prior valid summary and extracts user requests, touched files,
+    assistant milestones, and errors from `middle` so compaction never silently
+    wipes conversation memory with "(empty summary returned)".
+    """
+    user_notes: list[str] = []
+    files: list[str] = []
+    seen_files: set[str] = set()
+    errors: list[str] = []
+    progress: list[str] = []
+
+    def _clip(s: str, n: int) -> str:
+        s = " ".join((s or "").split())
+        return s if len(s) <= n else s[: n - 1].rstrip() + "…"
+
+    for msg in middle:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        content = msg.get("content")
+        if role == "user":
+            if isinstance(content, str):
+                txt = content.strip()
+                if txt and not txt.startswith(SUMMARY_OPEN):
+                    user_notes.append(_clip(txt, 220))
+            elif isinstance(content, list):
+                for blk in content:
+                    if not isinstance(blk, dict):
+                        continue
+                    btype = blk.get("type")
+                    if btype == "text":
+                        txt = str(blk.get("text") or "").strip()
+                        if txt and not txt.startswith(SUMMARY_OPEN):
+                            user_notes.append(_clip(txt, 220))
+                    elif btype == "tool_result" and blk.get("is_error"):
+                        inner = blk.get("content")
+                        if isinstance(inner, list):
+                            inner = " ".join(str(b.get("text") or "") for b in inner if isinstance(b, dict))
+                        err_txt = _clip(str(inner or ""), 180)
+                        if err_txt:
+                            errors.append(err_txt)
+        elif role == "assistant" and isinstance(content, list):
+            for blk in content:
+                if not isinstance(blk, dict):
+                    continue
+                btype = blk.get("type")
+                if btype == "tool_use":
+                    inp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
+                    for k in ("path", "file_path", "target"):
+                        p = str(inp.get(k) or "").strip()
+                        if p and p not in seen_files:
+                            seen_files.add(p)
+                            files.append(p)
+                elif btype == "text":
+                    txt = str(blk.get("text") or "").strip()
+                    if txt:
+                        progress.append(_clip(txt, 200))
+
+    parts: list[str] = [
+        "> [Fallback summary: summarizer returned empty text; preserved prior summary and extracted key events locally]"
+    ]
+    prev_clean = (previous or "").strip()
+    if prev_clean and prev_clean != "(empty summary returned)":
+        parts.append(prev_clean)
+
+    sec_lines: list[str] = []
+    if focus and focus.strip():
+        sec_lines.append(f"## Goal\n- Focus requested: {_clip(focus, 200)}")
+    if user_notes:
+        sec_lines.append("## User instructions\n" + "\n".join(f"- {u}" for u in user_notes[-6:]))
+    if files:
+        sec_lines.append("## Files\n" + "\n".join(f"- `{f}`" for f in files[:25]))
+    if progress:
+        sec_lines.append("## Progress\n" + "\n".join(f"- {p}" for p in progress[-3:]))
+    if errors:
+        sec_lines.append("## Errors\n" + "\n".join(f"- {e}" for e in errors[-5:]))
+    if sec_lines:
+        parts.append("\n\n".join(sec_lines))
+    return "\n\n".join(parts).strip()
+
+
 async def _summarize(client: "LLMClient", middle: list[dict[str, Any]], config: Config,
                      previous: str = "", focus: str = "",
                      on_usage: "Callable[[str, dict[str, Any]], Any] | None" = None) -> str:
     """L2: structured, rolling summary of the middle slice.
 
     Uses `config.compact_model` (a cheap model by default; per profile, see
-    cli._build_config) so summarization stays inexpensive.
+    cli._build_config) so summarization stays inexpensive. Reserves generous
+    output token headroom (8192..16384, aligned with Claude Code / OpenCode)
+    so reasoning models never exhaust `max_tokens` on thinking before emitting
+    the summary, retries once on empty text, and falls back deterministically
+    rather than overwriting history with an empty placeholder.
     """
     import asyncio
     import inspect
@@ -933,14 +1026,18 @@ async def _summarize(client: "LLMClient", middle: list[dict[str, Any]], config: 
             + events[-tail_n:]
         )
     focus_note = f"<user_focus>\nPay extra attention to preserving: {focus.strip()}\n</user_focus>\n\n" if focus and focus.strip() else ""
-    prompt = focus_note + (f"{_MERGE}<previous_summary>\n{previous}\n</previous_summary>\n\n" if previous else "") \
+    prev_clean = (previous or "").strip()
+    if prev_clean == "(empty summary returned)":
+        prev_clean = ""
+    prompt = focus_note + (f"{_MERGE}<previous_summary>\n{prev_clean}\n</previous_summary>\n\n" if prev_clean else "") \
         + f"<events>\n{events}\n</events>"
     summary_model = (
         (getattr(config, "compact_model", "") or "").strip()
         or (getattr(config, "aux_model", "") or "").strip()
         or config.model
     )
-    summary_max_tokens = min(2048, max(1024, int(config.compact_summary_target_tokens) * 2))
+    target_tok = max(256, int(config.compact_summary_target_tokens or 1200))
+    summary_max_tokens = min(16384, max(8192, target_tok * 4))
     chat_kwargs: dict[str, Any] = {
         "messages": [{"role": "user", "content": prompt}],
         "system": _SUMMARY_SYSTEM.format(target=config.compact_summary_target_tokens),
@@ -955,22 +1052,67 @@ async def _summarize(client: "LLMClient", middle: list[dict[str, Any]], config: 
             chat_kwargs["reasoning_effort"] = "off"
     except (TypeError, ValueError):
         pass
-    try:
-        response = await asyncio.to_thread(client.chat, **chat_kwargs)
-    except Exception:
-        if summary_model != config.model:
-            summary_model = config.model
-            chat_kwargs["model"] = summary_model
-            response = await asyncio.to_thread(client.chat, **chat_kwargs)
-        else:
-            raise
-    if on_usage is not None and getattr(response, "usage", None):
+
+    def _record_usage(mdl: str, resp: Any) -> None:
+        if on_usage is not None and getattr(resp, "usage", None):
+            try:
+                on_usage(mdl, resp.usage)  # billed: keep spend accounting honest
+            except Exception:
+                pass
+
+    async def _invoke(kw: dict[str, Any]) -> tuple[Any, str]:
+        mdl = str(kw.get("model") or summary_model)
         try:
-            on_usage(summary_model, response.usage)  # billed: keep spend accounting honest
+            resp = await asyncio.to_thread(client.chat, **kw)
+            _record_usage(mdl, resp)
+            return resp, mdl
+        except Exception as first_exc:
+            # If the provider rejects a large max_tokens ceiling (e.g. 4096-capped
+            # legacy models), retry once at 4096 before falling back to main model.
+            err_low = str(first_exc).lower()
+            if int(kw.get("max_tokens") or 0) > 4096 and ("max_tokens" in err_low or "maximum" in err_low):
+                smaller_kw = {**kw, "max_tokens": 4096}
+                try:
+                    resp = await asyncio.to_thread(client.chat, **smaller_kw)
+                    _record_usage(mdl, resp)
+                    return resp, mdl
+                except Exception:
+                    pass
+            if mdl != config.model:
+                fallback_kw = {**kw, "model": config.model}
+                resp = await asyncio.to_thread(client.chat, **fallback_kw)
+                _record_usage(config.model, resp)
+                return resp, config.model
+            raise
+
+    response, summary_model = await _invoke(chat_kwargs)
+    text = "\n".join(response.text_blocks).strip()
+
+    # Retry once with higher output ceiling & explicit no-reasoning instruction when
+    # a thinking model exhausted `max_tokens` on reasoning and emitted empty text.
+    if not text:
+        retry_max = min(16384, max(summary_max_tokens * 2, 16384))
+        retry_prompt = (
+            prompt
+            + "\n\nIMPORTANT: Your previous attempt spent the output budget on internal reasoning "
+            "and produced no summary text. Output ONLY the concise structured summary sections "
+            "directly now with minimal or no thinking."
+        )
+        retry_kwargs = {
+            **chat_kwargs,
+            "model": summary_model,
+            "max_tokens": retry_max,
+            "messages": [{"role": "user", "content": retry_prompt}],
+        }
+        try:
+            retry_resp, _ = await _invoke(retry_kwargs)
+            text = "\n".join(retry_resp.text_blocks).strip()
         except Exception:
-            pass
-    text ="\n".join(response.text_blocks).strip()
-    return text or "(empty summary returned)"
+            text = ""
+
+    if not text:
+        return _deterministic_fallback_summary(middle, previous=prev_clean, focus=focus)
+    return text
 
 
 def load_project_instructions(project_dir: str | Path | None = None, *, max_chars: int = 20_000) -> str:
