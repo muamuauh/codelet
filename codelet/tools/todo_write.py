@@ -113,14 +113,14 @@ class TodoWriteTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Replace the in-memory todo list. Use this for multi-step tasks to "
-            "track progress. Provide the FULL list each call (it overwrites). "
-            "Each item has: content, status (pending|in_progress|completed), "
-            "and an optional activeForm shown while in_progress. "
-            "Always mark completed steps promptly and pass todos=[] to clear "
-            "an obsolete checklist. While a checklist still has open items, keep it: "
-            "update statuses (or append items) instead of replacing it with an "
-            "unrelated list, unless the user has switched to a different task."
+            "Replace the in-memory todo list shown live in the Tasks panel. Use this for "
+            "multi-step tasks to stream step-by-step progress. Provide the FULL list each call "
+            "(it overwrites). Each item has: content, status (pending|in_progress|completed), "
+            "and an optional activeForm shown while in_progress (at most one in_progress). "
+            "IMPORTANT: call `todo_write` IN PARALLEL with the first tool call of each new step "
+            "(zero extra round-trip cost) to immediately mark the just-finished step `completed` "
+            "and advance the next step to `in_progress` -- NEVER wait until the end to mark "
+            "multiple steps `completed` all at once. Pass todos=[] to clear an obsolete checklist."
         )
 
     @property

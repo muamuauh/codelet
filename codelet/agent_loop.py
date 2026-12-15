@@ -528,6 +528,8 @@ class AgentLoop:
         verify_retries = 0
         verify_passed = False
         tool_rounds_since_nudge = 0
+        rounds_since_todo_sync = 0
+        had_work_since_todo_sync = False
         todos_at_nudge = self._todo_signature()
         self.last_stop_reason = "done"
         self.last_open_todos = 0
@@ -716,6 +718,9 @@ class AgentLoop:
                 raise
             # Track edited files / test runs & run optional StuckDetector + mid-turn drift nudge.
             stuck_directive: str | None = None
+            todo_sync_hint: str | None = None
+            called_todo_this_round = False
+            did_work_this_round = False
             auto_cfg = getattr(self.config, "autonomy", None)
             enable_stuck = bool(auto_cfg is not None and auto_cfg.stuck_detector_enabled)
             enable_mid_nudge = bool(auto_cfg is not None and auto_cfg.mid_turn_nudge_enabled)
@@ -729,8 +734,12 @@ class AgentLoop:
                         self.last_edited_files.append(p)
                     if tc.name != "skill_manage" or str((tc.input or {}).get("action") or "").lower() in ("create", "patch"):
                         is_progress = True
+                        did_work_this_round = True
                 elif not is_err and tc.name == "todo_write":
                     is_progress = True
+                    called_todo_this_round = True
+                elif not is_err and tc.name in ("bash", "task"):
+                    did_work_this_round = True
                 if tc.name == "bash":
                     cmd_low = str((tc.input or {}).get("command") or "").lower()
                     if any(tok in cmd_low for tok in ("pytest", "unittest", "node --test", "npm test", "pnpm test", "vitest", "jest", "cargo test", "go test")):
@@ -759,21 +768,58 @@ class AgentLoop:
                         )
                         icon = "🪞" if is_drift else "🧭"
                         self._sink.notice(f"{icon} {hit['reason']}，已自动注入换路反思提示", level="dim")
-            if stuck_directive:
+
+            # Live task-progress sync nudge (append-only on last tool_result -> zero cache cost):
+            # if a multi-step todo list has open items and the model ran 3+ tool rounds without
+            # updating `todo_write`, remind it to batch `todo_write` in parallel with its next step.
+            if called_todo_this_round:
+                rounds_since_todo_sync = 0
+                had_work_since_todo_sync = False
+            elif (
+                self.context.depth == 0
+                and self.todo_store.todos
+                and "todo_write" not in self._disabled_tools
+                and self.registry.get("todo_write") is not None
+            ):
+                open_todos = self._open_todos()
+                if open_todos:
+                    rounds_since_todo_sync += 1
+                    if did_work_this_round:
+                        had_work_since_todo_sync = True
+                    if (had_work_since_todo_sync and rounds_since_todo_sync >= 3) or rounds_since_todo_sync >= 4:
+                        done_cnt = len(self.todo_store.todos) - len(open_todos)
+                        total_cnt = len(self.todo_store.todos)
+                        cur_item = next((t for t in open_todos if t.status == "in_progress"), open_todos[0])
+                        todo_sync_hint = (
+                            f"<todo_sync_hint>You have run {rounds_since_todo_sync} tool rounds since the last "
+                            f"`todo_write` while {len(open_todos)}/{total_cnt} task(s) remain open "
+                            f"({done_cnt}/{total_cnt} completed; active: \"{cur_item.content[:80]}\"). "
+                            "In your NEXT tool call batch, include `todo_write` IN PARALLEL to mark any "
+                            "completed steps `completed` and advance the next step to `in_progress`.</todo_sync_hint>"
+                        )
+                        rounds_since_todo_sync = 0
+                        had_work_since_todo_sync = False
+                else:
+                    rounds_since_todo_sync = 0
+                    had_work_since_todo_sync = False
+
+            tail_directives = [d for d in (stuck_directive, todo_sync_hint) if d]
+            if tail_directives:
+                combined_directive = "\n\n".join(tail_directives)
                 # Attach to the last tool_result tail instead of appending a second consecutive
                 # user message or mutating the system prompt — preserves Prompt Cache & API validity.
                 if tool_results:
                     last_tr = tool_results[-1]
                     cur_content = last_tr.get("content")
                     if isinstance(cur_content, list):
-                        last_tr["content"] = [*cur_content, {"type": "text", "text": "\n\n" + stuck_directive}]
+                        last_tr["content"] = [*cur_content, {"type": "text", "text": "\n\n" + combined_directive}]
                     else:
                         base_txt = str(cur_content or "")
-                        last_tr["content"] = (base_txt + "\n\n" + stuck_directive) if base_txt else stuck_directive
+                        last_tr["content"] = (base_txt + "\n\n" + combined_directive) if base_txt else combined_directive
                     self.context.add_tool_results(tool_results)
                 else:
                     self.context.add_tool_results(tool_results)
-                    self.context.add_user_message(stuck_directive)
+                    self.context.add_user_message(combined_directive)
             else:
                 self.context.add_tool_results(tool_results)
 
