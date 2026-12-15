@@ -48,6 +48,45 @@
 
 ---
 
-## 2. 其他已归档的长线规划
+## 2. 消息通知与远程双向通道（含公网服务器扩展方案）
+
+**背景**：当前 `codelet` 的交互、定时任务、`quant-ops` 告警和复盘主要绑定在本地桌面端/Web UI。希望实现“离开电脑也能收告警/日报、手机端远程触发复盘或审批”，且已有个人公网服务器（VPS）可利用。
+
+### 候选渠道与架构方案
+
+#### A. 免公网直连方案（本机主动向外建连，无端口暴露）
+- **双向主力**：
+  - **飞书自建应用（`lark-oapi` WebSocket 长连接）**：国内直连极稳，支持交互卡片按钮（远程批准/拒绝），3 秒内 ACK + 异步回复。
+  - **企业微信智能机器人（WSS 长连接）**：原生支持流式推送，可直连个人微信接收。
+  - **钉钉内部机器人（`dingtalk-stream`）**：Stream 长连接，能力接近飞书。
+  - **Telegram Bot（Long Polling） / Discord Gateway**：零审核、接入最快，适合搭配代理使用。
+- **轻量单向通知**：Bark（iOS 秒到免费）、Server酱 Turbo / Server酱³、PushPlus、通用 Webhook / SMTP。
+
+#### B. 依托个人公网服务器（VPS）的进阶方案
+1. **私密远程访问完整 Web 工作台（零公网暴露推荐）**：
+   - 使用 **Tailscale / Headscale（VPS 自建协调节点）** 或 **WireGuard / FRP + Caddy + Authelia/BasicAuth**，让手机浏览器直接访问家里 Windows 本机 `codelet` Web UI（现已适配 320px/390px 窄屏抽屉），无需重写一套聊天前端，审批、看板、时间线全部原汁原味可用。
+2. **VPS 固定公网 IP 赋能企业微信自建应用（直达微信、无条数限制）**：
+   - 将 VPS 固定公网 IP 加入企业微信应用可信 IP 白名单，在 VPS 部署极简 HTTPS 转发器（带签名校验），即可免费突破 Server酱 每日 5 条限制，直接推送到个人微信并接收回调回复。
+3. **VPS 自建零隐私泄露推送服务（`ntfy` / 自建 `Bark Server`）**：
+   - Docker 1 分钟部署，量化告警、日志与代码信息不经第三方中转；`ntfy` 支持 Action Buttons 直接回调触发审批/重试。
+4. **VPS 做 24/7 中转网关 + 离线消息队列 / 无头常驻 `codelet`**：
+   - **中转网关模式**：飞书/企微/GitHub Webhook 与告警先发到 VPS，本机 Windows 休眠时消息排队缓存，唤醒后通过加密 WebSocket 同步执行与回执。
+   - **无头常驻模式**：在 VPS（Linux + Docker/bwrap 沙盒）直接部署一套轻量无头 `codelet`，承担 24/7 定时巡检、行情/公告监控、外部评测（Terminal-Bench / SWE-bench）等长周期任务。
+
+### 分阶段实施待办
+
+- [ ] **Phase 1：插件化单向通知抽象（`notify` 插件）**
+  - [ ] 定义统一 `ChannelAdapter.send(title, text, level, actions?)`，凭据全部走 DPAPI `secret_store`。
+  - [ ] 首批支持：通用 Webhook（兼容飞书/钉钉/企微群机器人）+ 自建 Bark / `ntfy` + Telegram Bot + 按严重级别分流（日报 vs 强告警）。
+  - [ ] 对接 `WatcherManager`、定时任务结果、`Goal Runs` 完成/失败事件。
+- [ ] **Phase 2：双向远程指令与安全审批**
+  - [ ] 选定 1–2 个主力双向通道（如 **飞书 WebSocket** / **企微自建应用 via VPS** / **Telegram**），做单人白名单鉴权（严格校验 `user_id`/`chat_id`）。
+  - [ ] 远程指令默认 `read-only` 或 `ask` 模式，写操作/敏感命令通过交互按钮或一次性确认码审批；对 `quant-trading` 实盘路径物理禁用远程执行。
+- [ ] **Phase 3（可选）：VPS 远程工作台与 24/7 中转**
+  - [ ] 用 Tailscale / WireGuard 或 Caddy + 认证打通手机端直连本机 Web UI，或在 VPS 部署轻量中转网关/无头常驻实例。
+
+---
+
+## 3. 其他已归档的长线规划
 
 - [ ] **缓存友好上下文策略自进化（CLM 启发）**：详细设计见 [context-policy-evolution.md](context-policy-evolution.md)。
