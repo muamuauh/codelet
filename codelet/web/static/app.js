@@ -1792,6 +1792,8 @@ function render(ev) {
       if (a.turnPolicy.read_only) {
         ensureTrace(a, { open: true, running: true });
         updateTraceSummary(a, { done: false });
+      } else if (a.trace) {
+        updateTraceSummary(a, { done: false });
       }
       return;
     }

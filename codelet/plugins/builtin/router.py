@@ -37,10 +37,12 @@ RESTRICTED = frozenset({"question", "plan", "unclear"})
 _I = re.IGNORECASE
 # Order of the checks is the policy; see classify().
 _AFFIRM = re.compile(
-    r"^\s*(?:好|好的|可以|行|嗯|改吧|改吧改吧|就这么改|就这样|按这个改|按你说的(?:来|改|做|办)|确认|是的|对|没问题|没意见|"
+    r"^\s*(?:好|好的|可以|行|行吧|嗯|同意|批准|改吧|改吧改吧|就这么改|就这样(?:吧)?|按这个(?:改|做|来)|"
+    r"就按(?:这个|你说的|上面|方案)(?:改|做|来|办|执行)?|按你说的(?:来|改|做|办|执行)?|照(?:这个|你说的|上面)(?:改|做|来|办)?|"
+    r"确认(?:了|过|无误)?|是的|对|没问题|没意见|全做|都做|都改|直接(?:改|做|来|执行|开始)(?:吧)?|"
     r"继续(?:执行|做|吧)?|开始(?:执行|做|吧)?|动手(?:吧)?|执行(?:吧)?|做吧|开干|照做|按上面(?:做|来|改)|"
-    r"(?:yes|yep|yeah|ok|okay|sure|go ahead|do it|please do|proceed|continue|resume|start|sounds good|lgtm)\b)"
-    r"[\s。.!！,，]*",
+    r"(?:yes|yep|yeah|ok|okay|sure|confirm(?:ed)?|agreed?|go ahead|do it|please do|proceed|continue|resume|start|sounds good|lgtm)\b)"
+    r"[\s。.!！,，:：;；]*",
     _I)
 # Explicit short continuation/start commands in an ongoing conversation should
 # never fall through to an LLM classifier and get misrouted as "unclear (read-only)".
@@ -114,10 +116,34 @@ _WH_LEAD = re.compile(r"^\s*(what|why|where|which|who|when)\b|^\s*(为什么|为
 _POLITE = re.compile(r"\b(can|could|would) you\b|\bplease\b|能不能|能否|可不可以|麻烦", _I)
 
 
+def _affirm_is_actionable(t: str) -> bool:
+    """True when an affirmative message in an active conversation clearly approves acting,
+    not a bare acknowledgement like '好的' or an opening before a question."""
+    if _NO_EDIT.search(t) or _QUESTION.search(t):
+        return False
+    m = _AFFIRM.match(t)
+    if not m:
+        return False
+    # Explicit action/approval confirmations always count in an active session,
+    # even if the session was reloaded from disk and lost in-memory `after_restricted`.
+    explicit_go = re.search(
+        r"确认|同意|批准|改吧|做吧|动手|执行|开干|照做|全做|都做|都改|直接(?:改|做|来|执行|开始)|"
+        r"按你说的|按这个|按上面|就这么改|就这样|就按|照(?:这个|你说的|上面)|"
+        r"\b(?:confirm(?:ed)?|agreed?|go ahead|do it|please do|proceed|continue|resume|start|lgtm)\b",
+        t, _I,
+    )
+    if explicit_go:
+        return True
+    # Otherwise require a follow-up verb/clause after the leading affirmative (e.g. "好的，开始改吧").
+    rest = t[m.end():].strip()
+    return bool(rest) and bool(_EDIT.search(rest) or _RUN.search(rest) or _VAGUE.search(rest))
+
+
 def classify(text: str, after_restricted: bool = False, has_context: bool = False) -> tuple[str | None, str]:
     """(label, why). None = no confident call; the turn runs unrouted.
 
-    Order matters: a confirmation after a restricted turn wins; then short,
+    Order matters: a confirmation after a restricted turn (or an explicit
+    approval/continuation in an active conversation) wins; then short,
     vague requests with no named target ("修一下", "make it better"); then "plan,
     don't change yet" (it beats edit verbs: "先别改，给个方案"); then running /
     debugging (it needs bash); then questions that open with a wh-word; then edit
@@ -127,8 +153,10 @@ def classify(text: str, after_restricted: bool = False, has_context: bool = Fals
     t = text.strip()
     if _PLAN_APPROVE_LEAD.match(t) and not _NO_EDIT.search(t.splitlines()[0]):
         return "edit", "plan approved for implementation"
-    if after_restricted and _AFFIRM.match(t) and len(t) <= 40:
+    if after_restricted and _AFFIRM.match(t) and len(t) <= 60 and not _NO_EDIT.search(t) and not _QUESTION.search(t):
         return "edit", "confirmation after a restricted turn"
+    if has_context and len(t) <= 60 and _affirm_is_actionable(t):
+        return "edit", "confirmation in active conversation"
     if (after_restricted or has_context) and _CONTINUE_ONLY.match(t) and len(t) <= 32:
         return "edit", "explicit continuation in active conversation"
     if _PLAN_APPROVE_INLINE.search(t) and not _NO_EDIT.search(t):
@@ -256,6 +284,37 @@ def decision_classify(dc: Any, text: str, context_hint: str = "") -> str | None:
     return val if val in LABELS else None
 
 
+def _history_indicates_prev_restricted(host: Any) -> bool:
+    """Best-effort fallback after session reload/restart when in-memory
+    `_prev_turn_read_only` was reset: inspect the previous turn's messages for
+    a read-only block tool_result."""
+    if host is None:
+        return False
+    msgs = getattr(getattr(host, "context", None), "messages", None) or []
+    if not msgs:
+        return False
+    # Walk backward through the most recent turn (up to the previous plain user text).
+    for m in reversed(msgs[-16:]):
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        content = m.get("content")
+        if role == "user":
+            if isinstance(content, str):
+                break  # reached the user prompt that started the previous turn
+            if isinstance(content, list):
+                has_tool_result = False
+                for blk in content:
+                    if isinstance(blk, dict) and blk.get("type") == "tool_result":
+                        has_tool_result = True
+                        txt = str(blk.get("content") or "")
+                        if "Blocked: this turn was routed as" in txt:
+                            return True
+                if not has_tool_result:
+                    break
+    return False
+
+
 class RouterPlugin:
     name = "router"
 
@@ -268,6 +327,7 @@ class RouterPlugin:
             after_restricted = (
                 last["label"] in RESTRICTED
                 or bool(getattr(host, "_prev_turn_read_only", False))
+                or _history_indicates_prev_restricted(host)
             )
             has_ctx, ctx_hint = _host_context_hint(host, after_restricted)
             label, _ = classify(text, after_restricted=after_restricted, has_context=has_ctx)

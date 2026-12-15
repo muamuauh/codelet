@@ -2507,11 +2507,36 @@ class AgentLoop:
     async def ask_user_questions(self, questions: list[dict[str, Any]]) -> dict[str, Any]:
         """Prompt the user with structured clarifying questions (used by `ask_user_question`)."""
         if self._ask_user_callback is None:
-            return {"skipped": True, "answers": {}}
-        res = self._ask_user_callback(questions)
-        if inspect.isawaitable(res):
-            res = await res
-        return res if isinstance(res, dict) else {"skipped": True, "answers": {}}
+            result: dict[str, Any] = {"skipped": True, "answers": {}}
+        else:
+            res = self._ask_user_callback(questions)
+            if inspect.isawaitable(res):
+                res = await res
+            result = dict(res) if isinstance(res, dict) else {"skipped": True, "answers": {}}
+
+        # If this turn was temporarily locked read-only solely because the router
+        # deemed the initial prompt "unclear", completing the clarifying Q&A resolves
+        # the ambiguity: unlock write tools within the same turn (while leaving
+        # `_turn_transient_note` untouched so the cached prompt prefix stays valid).
+        if (
+            self._turn is not None
+            and self._turn.read_only
+            and self._turn.label == "unclear"
+            and self.config.permission_mode != PermissionMode.PLAN
+        ):
+            self._turn = TurnPolicy("edit", read_only=False, note="")
+            result["_turn_unlocked"] = True
+            self._sink.notice("turn: edit (unlocked after clarification)", level="dim")
+            emit_fn = getattr(self._sink, "_emit", None)
+            if callable(emit_fn):
+                with contextlib.suppress(Exception):
+                    emit_fn({
+                        "type": "turn_policy",
+                        "label": "edit",
+                        "read_only": False,
+                        "source": "clarification",
+                    })
+        return result
 
     def _default_ask_user(self, questions: list[dict[str, Any]]) -> dict[str, Any]:
         """Interactive terminal fallback for `ask_user_question` in CLI REPL mode."""

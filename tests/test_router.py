@@ -226,3 +226,114 @@ def test_decision_classify_receives_conversation_context_hint(tmp_path, monkeypa
     assert "1 unfinished todo item(s)" in seen_states[0]
     assert "回复「冲吧」我就开始改" in seen_states[0]
     assert (tmp_path / "go.py").exists()
+
+
+@pytest.mark.parametrize("text", [
+    "确认，按你说的改吧",
+    "确认，按你说的做吧",
+    "好的，按你说的改吧",
+    "可以，直接改",
+    "没问题，动手吧",
+    "按你说的来",
+    "全做",
+    "confirmed, go ahead",
+])
+def test_active_session_confirmations_never_misrouted_as_unclear(text):
+    assert classify(text, after_restricted=False, has_context=True)[0] == "edit"
+
+
+def test_affirmative_lead_before_question_or_no_edit_still_respected():
+    assert classify("好的，先别改，先出个方案", after_restricted=True, has_context=True)[0] == "plan"
+    assert classify("好的，为什么这里会报错？", after_restricted=False, has_context=True)[0] in ("question", "command")
+
+
+def test_unclear_turn_unlocks_writes_immediately_after_ask_user_question(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    ask_call = ToolCall(
+        id="ask_u1",
+        name="ask_user_question",
+        input={
+            "questions": [
+                {
+                    "header": "Scope",
+                    "question": "Apply all 4 items?",
+                    "options": [
+                        {"label": "All 4", "description": "Full fix", "recommended": True},
+                        {"label": "Only 1+2", "description": "Minimal fix"},
+                    ],
+                }
+            ]
+        },
+    )
+    step1 = LLMResponse(
+        tool_calls=[ask_call],
+        stop_reason="tool_use",
+        raw_content=[{"type": "tool_use", "id": ask_call.id, "name": ask_call.name, "input": ask_call.input}],
+    )
+    step2 = _write("done_same_turn.py")
+    client = _Scripted([step1, step2])
+    reg = ToolRegistry()
+    reg.register(FileWriteTool())
+    reg.register(FileReadTool())
+    cfg = Config(permission_mode=PermissionMode.AUTO, plugins={"enabled": ["router"]})
+    agent = AgentLoop(
+        config=cfg,
+        registry=reg,
+        client=client,
+        ask_user_callback=lambda qs: {"skipped": False, "answers": {"q0": {"selected": ["All 4"], "custom": ""}}},
+    )
+
+    # Initial prompt is genuinely vague -> routed as unclear (read-only),
+    # then ask_user_question resolves it and unlocks write_file within the SAME turn.
+    agent.run("优化一下")
+    assert (tmp_path / "done_same_turn.py").exists()
+    assert agent._turn is not None and not agent._turn.read_only
+    # Tool result explicitly tells the model writes are unlocked and NOT to output another plan.
+    ask_result_msg = client.calls[1]["messages"][-1]["content"][0]["content"]
+    assert "[Turn unlocked" in ask_result_msg
+    assert "Proceed directly with implementing" in ask_result_msg
+    assert "produce the final concrete plan" not in ask_result_msg
+    # Prefix immutability: the first user message sent in step 2 still matches step 1 (cache-friendly).
+    assert client.calls[1]["messages"][0]["content"] == client.calls[0]["messages"][0]["content"]
+
+
+def test_plan_mode_ask_user_question_keeps_plan_guidance_and_stays_readonly(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    ask_call = ToolCall(
+        id="ask_p1",
+        name="ask_user_question",
+        input={
+            "questions": [
+                {
+                    "header": "Design",
+                    "question": "Pick storage?",
+                    "options": [
+                        {"label": "SQLite", "recommended": True},
+                        {"label": "JSON"},
+                    ],
+                }
+            ]
+        },
+    )
+    step1 = LLMResponse(
+        tool_calls=[ask_call],
+        stop_reason="tool_use",
+        raw_content=[{"type": "tool_use", "id": ask_call.id, "name": ask_call.name, "input": ask_call.input}],
+    )
+    step2 = _write("should_stay_blocked.py")
+    client = _Scripted([step1, step2])
+    reg = ToolRegistry()
+    reg.register(FileWriteTool())
+    cfg = Config(permission_mode=PermissionMode.PLAN, plugins={"enabled": ["router"]})
+    agent = AgentLoop(
+        config=cfg,
+        registry=reg,
+        client=client,
+        ask_user_callback=lambda qs: {"skipped": False, "answers": {"q0": {"selected": ["SQLite"], "custom": ""}}},
+    )
+
+    agent.run("优化一下")
+    assert not (tmp_path / "should_stay_blocked.py").exists()
+    ask_result_msg = client.calls[1]["messages"][-1]["content"][0]["content"]
+    assert "produce the final concrete plan" in ask_result_msg
+

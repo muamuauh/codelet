@@ -68,18 +68,48 @@ def normalize_questions(raw: Any) -> tuple[list[dict[str, Any]], str | None]:
     return out, None
 
 
-def format_question_answers(questions: list[dict[str, Any]], response: dict[str, Any] | None) -> str:
+def format_question_answers(
+    questions: list[dict[str, Any]],
+    response: dict[str, Any] | None,
+    *,
+    plan_mode: bool = True,
+    turn_unlocked: bool = False,
+    permission_mode: str = "",
+) -> str:
     """Format user selections into a crisp tool_result string for the LLM."""
+    if plan_mode:
+        next_step = "Use these confirmed decisions to produce the final concrete plan."
+        skip_step = "Produce the final concrete plan now."
+        empty_step = "Proceed with your recommended defaults and produce the final concrete plan."
+    else:
+        mode_note = f" (permission mode: {permission_mode.upper()})" if permission_mode else ""
+        unlock_prefix = (
+            f"[Turn unlocked{mode_note}] Clarification is complete and write/edit tools are now "
+            "enabled for this turn (superseding any earlier 'unclear' read-only note). "
+            if turn_unlocked
+            else ""
+        )
+        next_step = (
+            f"{unlock_prefix}Proceed directly with implementing these confirmed decisions now; "
+            "do not repeat the plan or ask the user to confirm/reply 'execute' again."
+        )
+        skip_step = (
+            f"{unlock_prefix}Proceed directly with implementation using your recommended defaults; "
+            "do not ask for another confirmation turn."
+        )
+        empty_step = (
+            f"{unlock_prefix}Proceed directly with implementation using your recommended defaults."
+        )
+
     if not isinstance(response, dict) or response.get("skipped"):
         return (
             "User skipped the clarifying questions and asked you to proceed using "
-            "your recommended defaults. Produce the final concrete plan now."
+            f"your recommended defaults. {skip_step}"
         )
     answers = response.get("answers")
     if not isinstance(answers, dict) or not answers:
         return (
-            "No explicit selections were returned. Proceed with your recommended "
-            "defaults and produce the final concrete plan."
+            f"No explicit selections were returned. {empty_step}"
         )
 
     lines = ["User answered your clarifying questions:"]
@@ -107,7 +137,7 @@ def format_question_answers(questions: list[dict[str, Any]], response: dict[str,
         lines.append(f"{idx}. [{q['header']}] {q['question']}\n   -> {choice_str}")
 
     lines.append("")
-    lines.append("Use these confirmed decisions to produce the final concrete plan.")
+    lines.append(next_step)
     return "\n".join(lines)
 
 
@@ -188,15 +218,43 @@ class AskUserQuestionTool(Tool):
             "required": ["questions"],
         }
 
+    def _format_mode_kwargs(self, *, turn_unlocked: bool = False) -> dict[str, Any]:
+        mode = getattr(getattr(self._parent, "config", None), "permission_mode", None)
+        mode_val = (getattr(mode, "value", None) or str(mode or "")).strip().lower()
+        turn = getattr(self._parent, "_turn", None)
+        turn_label = str(getattr(turn, "label", "") or "").lower()
+        is_plan = (
+            mode_val == "plan"
+            or (bool(getattr(turn, "read_only", False)) and turn_label in ("plan", "question"))
+        )
+        return {
+            "plan_mode": is_plan,
+            "turn_unlocked": turn_unlocked,
+            "permission_mode": mode_val,
+        }
+
     def execute(self, params: dict[str, Any]) -> ToolResult:
         questions, err = normalize_questions(params.get("questions"))
         if err:
             return ToolResult(output=err, is_error=True)
-        return ToolResult(output=format_question_answers(questions, {"skipped": True, "answers": {}}))
+        return ToolResult(
+            output=format_question_answers(
+                questions,
+                {"skipped": True, "answers": {}},
+                **self._format_mode_kwargs(),
+            )
+        )
 
     async def aexecute(self, params: dict[str, Any]) -> ToolResult:
         questions, err = normalize_questions(params.get("questions"))
         if err:
             return ToolResult(output=err, is_error=True)
         response = await self._parent.ask_user_questions(questions)
-        return ToolResult(output=format_question_answers(questions, response))
+        turn_unlocked = bool(response.get("_turn_unlocked")) if isinstance(response, dict) else False
+        return ToolResult(
+            output=format_question_answers(
+                questions,
+                response,
+                **self._format_mode_kwargs(turn_unlocked=turn_unlocked),
+            )
+        )
