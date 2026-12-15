@@ -194,6 +194,13 @@
             <svg class="ic chev-sm" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
           </button>
           <span id="turn-phase" role="status" aria-live="polite" aria-atomic="true" hidden></span>
+          <span id="turn-elapsed" class="turn-elapsed mono" hidden></span>
+          <button id="composer-telemetry" class="composer-tel hidden" type="button" title="上下文窗口、缓存与花费统计 — 点击查看明细">
+            <span id="ct-ctx" class="ct-item mono"></span>
+            <span id="ct-cache" class="ct-item mono"></span>
+            <span id="ct-sess" class="ct-item mono"></span>
+            <span id="ct-today" class="ct-item ct-today mono"></span>
+          </button>
         </div>
 
         <div id="next-steps-dock" class="next-steps-dock hidden" aria-label="Next step suggestions"></div>
@@ -203,8 +210,9 @@
         <form id="composer">
           <div id="slash-menu" class="slash-menu hidden" role="listbox"></div>
           <div class="composer-inner">
+            <div id="composer-tokens" class="composer-tokens hidden" aria-label="Active command and mentions"></div>
             <div id="attachments" class="attachments"></div>
-            <textarea id="input" rows="2" data-i18n-ph="composer.ph" placeholder="给 codelet 发消息…  (/ 指令 · 支持粘贴或拖入图片)"></textarea>
+            <textarea id="input" rows="2" data-i18n-ph="composer.ph" placeholder="给 codelet 发消息…  (/ 指令 · @ 引用文件 · 支持粘贴或拖入图片)"></textarea>
             <div class="composer-bar">
               <div class="composer-tools">
                 <button id="attach" type="button" class="cb-add" title="Attach files or images (or paste / drop)" aria-label="Attach files">
@@ -642,7 +650,7 @@
               <div class="ck-auto-stat"><span class="k">AI 放行</span><b class="mono" id="ckAutoAllow">0</b></div>
               <div class="ck-auto-stat"><span class="k">规则命中</span><b class="mono" id="ckAutoMem">0</b></div>
               <div class="ck-auto-stat"><span class="k">转人工</span><b class="mono" id="ckAutoEsc">0</b></div>
-              <div class="ck-auto-stat"><span class="k">检查点/自愈</span><b class="mono" id="ckAutoOps">0</b></div>
+              <div class="ck-auto-stat"><span class="k">检查/自愈</span><b class="mono" id="ckAutoOps">0</b></div>
             </div>
             <div id="ckAutoList" class="ck-auto-list"></div>
           </div>
@@ -896,11 +904,27 @@
     </div>
   </div>
 
-  <!-- Ctrl+K global command palette -->
+  <!-- Ctrl+K global command palette & unified search -->
   <div id="cmd-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Command palette">
     <div class="modal-card cmd-card">
-      <input id="cmd-input" type="text" placeholder="Type a command or action… (↑↓ navigate · Enter run · Esc close)" autocomplete="off" />
+      <div class="cmd-search-wrap">
+        <svg class="ic cmd-search-ic" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input id="cmd-input" type="text" placeholder="搜索会话、当前对话、快捷操作或 / 指令…" autocomplete="off" />
+        <button id="cmd-clear" class="cmd-clear-btn hidden" type="button" title="清空" aria-label="Clear search">×</button>
+      </div>
+      <div id="cmd-tabs" class="cmd-tabs" role="tablist" aria-label="Filter results">
+        <button class="cmd-tab active" type="button" data-tab="all">全部</button>
+        <button class="cmd-tab" type="button" data-tab="session">会话</button>
+        <button class="cmd-tab" type="button" data-tab="action">操作与指令</button>
+        <button class="cmd-tab" type="button" data-tab="panel">面板与设置</button>
+      </div>
       <ul id="cmd-list" class="cmd-list"></ul>
+      <div class="cmd-foot">
+        <span><kbd>↑↓</kbd> 选择</span>
+        <span><kbd>Tab</kbd> 切分类</span>
+        <span><kbd>Enter</kbd> 执行</span>
+        <span><kbd>Esc</kbd> 关闭</span>
+      </div>
     </div>
   </div>
 

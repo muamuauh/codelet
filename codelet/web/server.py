@@ -5133,6 +5133,77 @@ def create_app(
         viewer = getattr(request.state, "viewer", None)
         return [viewer] if viewer else []
 
+    _MENTION_SKIP_DIRS = frozenset({
+        ".git", ".hg", ".svn", "node_modules", "__pycache__", ".pytest_cache",
+        ".venv", "venv", ".mypy_cache", ".ruff_cache", "dist", "build",
+        "backend-dist", ".next", ".nuxt", "target", ".tox", "ui-results",
+    })
+
+    @app.get("/api/workspace/files")
+    def api_workspace_files(
+        request: Request,
+        q: str = "",
+        limit: int = 30,
+        workspace: str | None = None,
+    ) -> dict[str, Any]:
+        ws = (workspace or "").strip() or _active_workspace_for_api()
+        root = Path(ws).expanduser().resolve()
+        if not root.is_dir():
+            return {"ok": True, "workspace": str(root), "files": []}
+        needle = (q or "").strip().lower().replace("\\", "/")
+        cap = max(1, min(80, int(limit or 30)))
+        scanned = 0
+        matches: list[tuple[int, int, str, bool]] = []
+        try:
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = sorted(
+                    d for d in dirnames
+                    if d not in _MENTION_SKIP_DIRS and not d.endswith(".egg-info")
+                )
+                rel_dir = os.path.relpath(dirpath, root).replace("\\", "/")
+                if rel_dir == ".":
+                    rel_dir = ""
+                for fname in filenames:
+                    scanned += 1
+                    if scanned > 3000:
+                        break
+                    if fname in (".env", "secrets.dpapi.json") or fname.endswith((".pyc", ".pyo", ".lock")):
+                        continue
+                    rel_path = f"{rel_dir}/{fname}" if rel_dir else fname
+                    low_path = rel_path.lower()
+                    low_name = fname.lower()
+                    if needle:
+                        if low_name.startswith(needle):
+                            score = 0
+                        elif needle in low_name:
+                            score = 1
+                        elif needle in low_path:
+                            score = 2
+                        else:
+                            continue
+                    else:
+                        score = 0 if not rel_dir else 1
+                    matches.append((score, rel_path.count("/"), rel_path, False))
+                if scanned > 3000:
+                    break
+        except OSError:
+            pass
+        matches.sort(key=lambda item: (item[0], item[1], item[2].lower()))
+        out = []
+        for _, _, rel_path, is_dir in matches[:cap]:
+            p_obj = Path(rel_path)
+            parent = str(p_obj.parent).replace("\\", "/")
+            if parent == ".":
+                parent = ""
+            out.append({
+                "path": rel_path,
+                "name": p_obj.name,
+                "dir": parent,
+                "ext": p_obj.suffix.lstrip(".").lower(),
+                "is_dir": is_dir,
+            })
+        return {"ok": True, "workspace": str(root), "files": out}
+
     @app.get("/api/tools")
     def api_tools(request: Request) -> list[dict[str, str]]:
         for conn in _viewers(request):

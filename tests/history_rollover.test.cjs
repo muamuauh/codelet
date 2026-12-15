@@ -15,7 +15,7 @@ function harness() {
   }
   function node() {
     return {
-      children: [], classList: { toggle() {} }, addEventListener() {},
+      children: [], classList: { toggle() {} }, addEventListener() {}, remove() {},
       appendChild(child) { return this.insertBefore(child, null); },
       insertBefore(child, before) {
         this.children.splice(before ? this.children.indexOf(before) : this.children.length, 0, child);
@@ -72,24 +72,40 @@ test('focus catches overnight sleep, but a live turn can finish before folding',
   assert.equal(transcript.children[0].open, false);
 });
 
-test('resuming a managed session with only yesterday’s history leaves it collapsed', async () => {
+test('resuming a managed session keeps the latest day open and collapses earlier days', async () => {
   const { ctx, transcript, advance } = harness();
   advance();
   const requests = [];
+  ctx.document.createDocumentFragment = () => ({ children: [] });
   Object.assign(ctx, {
     historyBucketsGen: 0,
+    historyBucketCache: new Map(),
+    setBucketCache() {},
+    appendHistoryItem() {},
+    scroller: { scrollHeight: 0, scrollTop: 0 },
     safe: async (url) => {
       requests.push(url);
-      return { is_managed: true, total_messages: 1,
-        buckets: [{ key: '2026-12-02', count: 1, msg_count: 1, note_count: 0, start_idx: 0, end_idx: 1 }] };
+      if (url.includes('/buckets')) {
+        return {
+          is_managed: true,
+          total_messages: 2,
+          buckets: [
+            { key: '2026-12-01', count: 1, msg_count: 1, note_count: 0, start_idx: 0, end_idx: 1 },
+            { key: '2026-12-02', count: 1, msg_count: 1, note_count: 0, start_idx: 1, end_idx: 2 },
+          ],
+        };
+      }
+      return { messages: [{ role: 'user', text: 'latest' }] };
     },
     current: null, historyLoadedStart: 0, historyHasOlder: false, historyLoadingOlder: false,
     activeMode: 'auto', toggleEmpty() {}, scroll() {},
   });
   vm.runInContext(app.slice(app.indexOf('async function loadBucketedHistory('), app.indexOf('function renderLoadOlderBar(')), ctx);
   await ctx.loadBucketedHistory('duty', 'day');
-  assert.equal(transcript.children[0].open, false);
-  assert.equal(requests.length, 1); // No body request until the user opens an old day.
+  assert.equal(transcript.children.length, 2);
+  assert.equal(transcript.children[0].open, false); // earlier day collapsed
+  assert.equal(transcript.children[1].open, true);  // latest day expanded by default
+  assert.equal(requests.length, 2); // buckets + latest day body only (earlier day stays lazy)
 });
 
 test('switching sessions or views stops managed day grouping', () => {
@@ -126,26 +142,40 @@ test('cross-midnight assistant reply stays in the prompting user turn day bucket
   assert.equal(ctx.historyDays.get('2026-12-03').det.open, true);
 });
 
-test('past-day ordinary session defaults to day view with past days collapsed', async () => {
+test('past-day ordinary session expands the latest day and collapses earlier days', async () => {
   const { ctx, transcript, advance } = harness();
   advance(); // 2026-12-03
-  ctx.historySessionMeta = { isManaged: false, multiDay: false, hasPastDay: true, totalMessages: 2 };
-  ctx.activeSession = 'past-single-day';
+  ctx.historySessionMeta = { isManaged: false, multiDay: true, hasPastDay: true, totalMessages: 3 };
+  ctx.activeSession = 'past-multi-day';
   ctx.historyViewMode = 'day';
+  ctx.document.createDocumentFragment = () => ({ children: [] });
   Object.assign(ctx, {
     historyBucketsGen: 0,
-    safe: async () => ({
-      is_managed: false,
-      total_messages: 2,
-      buckets: [{ key: '2026-11-29', count: 2, msg_count: 2, note_count: 0, start_idx: 0, end_idx: 2 }],
-    }),
+    historyBucketCache: new Map(),
+    setBucketCache() {},
+    appendHistoryItem() {},
+    scroller: { scrollHeight: 0, scrollTop: 0 },
+    safe: async (url) => {
+      if (url.includes('/buckets')) {
+        return {
+          is_managed: false,
+          total_messages: 3,
+          buckets: [
+            { key: '2026-11-28', count: 1, msg_count: 1, note_count: 0, start_idx: 0, end_idx: 1 },
+            { key: '2026-11-29', count: 2, msg_count: 2, note_count: 0, start_idx: 1, end_idx: 3 },
+          ],
+        };
+      }
+      return { messages: [{ role: 'user', text: 'hi' }] };
+    },
     current: null, historyLoadedStart: 0, historyHasOlder: false, historyLoadingOlder: false,
     activeMode: 'ask', toggleEmpty() {}, scroll() {},
   });
   vm.runInContext(app.slice(app.indexOf('async function loadBucketedHistory('), app.indexOf('function renderLoadOlderBar(')), ctx);
-  await ctx.loadBucketedHistory('past-single-day', 'day');
-  assert.equal(transcript.children.length, 1);
+  await ctx.loadBucketedHistory('past-multi-day', 'day');
+  assert.equal(transcript.children.length, 2);
   assert.equal(transcript.children[0].open, false);
+  assert.equal(transcript.children[1].open, true);
 });
 
 test('appendMsgCostBadge inserts before .msg-acts without NotFoundError when .msg-copy is nested', () => {

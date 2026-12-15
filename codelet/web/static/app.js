@@ -1187,6 +1187,46 @@ function _liveStatsText(a) {
   return parts.join(" · ");
 }
 
+let _turnLiveStartedAt = 0;
+let _busyElapsedTimer = 0;
+
+function _refreshTurnElapsedBar(a = null) {
+  const elNode = typeof $ === "function" ? $("turn-elapsed") : null;
+  if (!elNode) return;
+  const baseTs = (a && !a.finalized && (a.startedAt || a._thinkStartedAt)) || _turnLiveStartedAt || 0;
+  if (!busy || !baseTs) {
+    elNode.hidden = true;
+    elNode.textContent = "";
+    return;
+  }
+  const txt = fmtLiveElapsed(baseTs);
+  elNode.hidden = !txt;
+  if (elNode.textContent !== txt) elNode.textContent = txt;
+}
+
+function updateMsgDurationBadge(a, { running = true, finalMs = null } = {}) {
+  if (!a || !a.head) return;
+  let badge = a.head.querySelector(":scope > .msg-dur");
+  const baseTs = a.startedAt || a._thinkStartedAt || _turnLiveStartedAt || 0;
+  const durMs = finalMs != null ? Math.max(0, Number(finalMs)) : (baseTs ? Math.max(0, Date.now() - baseTs) : 0);
+  if (!running && durMs < 100) {
+    if (badge) badge.remove();
+    return;
+  }
+  const txt = running ? fmtLiveElapsed(baseTs || Date.now()) : fmtDurationMs(durMs);
+  if (!txt) return;
+  if (!badge) {
+    badge = el("span", "msg-dur mono", txt);
+    badge.title = currentLang === "en" ? "Turn elapsed time" : "本轮耗时";
+    const costAnchor = a.head.querySelector(":scope > .msg-cost");
+    if (costAnchor && costAnchor.parentNode === a.head) a.head.insertBefore(badge, costAnchor);
+    else _insertBeforeMsgActs(a.head, badge);
+  } else if (badge.textContent !== txt) {
+    badge.textContent = txt;
+  }
+  badge.classList.toggle("is-live", running);
+}
+
 function _refreshLiveThinkingStats(a) {
   if (!a) return;
   const stats = _liveStatsText(a);
@@ -1199,6 +1239,21 @@ function _refreshLiveThinkingStats(a) {
     const nextMeta = stats || fmtLiveElapsed(a.startedAt);
     if (a.traceMeta.textContent !== nextMeta) {
       a.traceMeta.textContent = nextMeta;
+    }
+  }
+  // Plan 1: live elapsed stopwatch beside #turn-phase above composer
+  _refreshTurnElapsedBar(a);
+  // Plan 2: live elapsed badge on assistant message header
+  if (!a.finalized) updateMsgDurationBadge(a, { running: true });
+  // Plan 3: live ticking timer on every currently running tool card
+  const nowMs = Date.now();
+  for (const card of a._openTools?.cards() || []) {
+    if (card && card._ttime && card._startedMs > 0) {
+      const nextToolTime = `${fmtClockTime(card._startedMs / 1000)} · ${fmtDurationMs(Math.max(0, nowMs - card._startedMs), true)}`;
+      if (card._ttime.textContent !== nextToolTime) {
+        card._ttime.textContent = nextToolTime;
+        card._ttime.classList.remove("hidden");
+      }
     }
   }
 }
@@ -1584,8 +1639,14 @@ function finalizeAssistantTurn(a, { cancelled = false, mode = "", turnCost = 0 }
     badge.textContent = currentLang === "en" ? "Stopped" : "已停止";
   }
   a._openTools?.clear();
+  _stopLiveThinkTicker(a);
   finishActiveThinking(a);
   clearThinking(a);
+  const baseTs = a.startedAt || a._thinkStartedAt || _turnLiveStartedAt || 0;
+  if (baseTs) {
+    updateMsgDurationBadge(a, { running: false, finalMs: Math.max(100, Date.now() - baseTs) });
+  }
+  _refreshTurnElapsedBar(null);
   const hasFinalText = Boolean((a.text || "").trim());
   a.bubble.classList.toggle("empty-bubble", !hasFinalText);
   if (a.traceEl) {
@@ -1636,6 +1697,7 @@ function render(ev) {
       activeSession = null;
       if (typeof updateTopSessionTitle === "function") updateTopSessionTitle();
       $("input").value = ""; attachments = [];
+      if (typeof updateComposerTokens === "function") updateComposerTokens();
       revokeAllBlobUrls();
       if (typeof activeQuestionCards !== "undefined") activeQuestionCards.clear();
       historyViewMode = "flat";
@@ -1744,6 +1806,7 @@ function render(ev) {
     case "text_delta": {
       setTurnPhase("writing");
       const a = ensureAssistant(); clearThinking(a);
+      _ensureLiveThinkTicker(a);
       finishActiveThinking(a);
       _bumpLiveTokens(a, ev.text || "");
       a.text += ev.text;
@@ -3680,6 +3743,45 @@ function onCockpit(ev, { fromHistory = false, forceRender = false } = {}) {
     $("tp-compact-btn").disabled = isCompacting || busy || !activeSession;
   }
 
+  // Plan A: compact single-line telemetry bar right-aligned beside #ws-chip (zero extra vertical space)
+  const compTel = $("composer-telemetry");
+  if (compTel) {
+    const hasSignal = Boolean(ctx.limit > 0 || cache.total_calls > 0 || sessCost > 0 || todayCost > 0);
+    compTel.classList.toggle("hidden", !hasSignal);
+    if (hasSignal) {
+      const ctxEl = $("ct-ctx");
+      if (ctxEl) {
+        const pctTxt = ctx.limit > 0 ? `${Math.round(pct)}%` : "";
+        ctxEl.textContent = pctTxt;
+        ctxEl.classList.toggle("is-warn", pct >= 70 && pct < 88);
+        ctxEl.classList.toggle("is-err", pct >= 88);
+      }
+      const cacheEl = $("ct-cache");
+      if (cacheEl) {
+        const hitVal = cache.cumulative_hit_pct ?? cache.latest_hit_pct;
+        if (hitVal != null && cache.total_calls > 0) {
+          const hitRounded = Math.round(Number(hitVal));
+          cacheEl.textContent = currentLang === "en" ? `Cache ${hitRounded}%` : `缓存 ${hitRounded}%`;
+          cacheEl.classList.toggle("is-ok", hitRounded >= 70);
+          cacheEl.classList.toggle("is-warn", hitRounded >= 30 && hitRounded < 70);
+        } else {
+          cacheEl.textContent = "";
+          cacheEl.classList.remove("is-ok", "is-warn");
+        }
+      }
+      const sessEl = $("ct-sess");
+      if (sessEl) {
+        sessEl.textContent = sessCost > 0 ? fmtUsd(sessCost) : "";
+      }
+      const todayEl = $("ct-today");
+      if (todayEl) {
+        todayEl.textContent = todayCost > 0
+          ? (currentLang === "en" ? `Today ${fmtUsd(todayCost)}` : `今日 ${fmtUsd(todayCost)}`)
+          : "";
+      }
+    }
+  }
+
   // Idle sleep: skip heavy SVG charts / spend bars DOM redraws when Cockpit tab
   // is closed or in the background; hydrate instantly on next tab activation.
   if (!forceRender && !fromHistory && !isInspectorTabVisible("cockpit")) {
@@ -3697,7 +3799,11 @@ function onCockpit(ev, { fromHistory = false, forceRender = false } = {}) {
   $("ckCacheHit").textContent = cache.cumulative_hit_pct == null ? "—" : `${cache.cumulative_hit_pct}%`;
   const info = $("ckCacheInfo");
   info.hidden = !cache.total_calls;
-  info.textContent = cacheSummary(cache, currentLang === "en");
+  if (cache.total_calls) {
+    renderCockpitCacheInfo(info, cache, currentLang === "en");
+  } else {
+    info.innerHTML = "";
+  }
   $("ckUncachedIn").textContent = fmtCompact(cache.latest_uncached_in);
   $("ckLatestOut").textContent = fmtCompact(cache.latest_out);
   $("ckTotIn").textContent = fmtCompact(cache.total_uncached_in);
@@ -4459,68 +4565,407 @@ async function openGitDiff(path) {
 $("git-refresh").addEventListener("click", loadGitChanges);
 $("git-diff-close").addEventListener("click", () => { activeDiffPath = ""; $("git-diff-wrap").classList.add("hidden"); });
 
-// ---------- Ctrl+K Global Command Palette ----------
-function buildPaletteActions() {
-  const acts = [
-    { name: "API & Model Settings…", desc: "Configure API Key (DPAPI), Base URL & profiles", cat: "env", run: () => openSettingsModal() },
-    { name: "Switch model…", desc: activeModel, cat: "model", run: () => openModelModal() },
-    { name: "Refresh model list", desc: "Fetch latest models from endpoint", cat: "model", run: () => triggerModelRefresh() },
-    { name: "Open Cockpit", desc: "Context gauge, speed, cache & usage spend", cat: "panel", run: () => openInspector("cockpit") },
-    { name: "Open Side /btw", desc: "Ask a side question without polluting main context", cat: "panel", run: () => openInspector("btw") },
-    { name: "Open Tasks", desc: "View live todo checklist & background goals", cat: "panel", run: () => openInspector("tasks") },
-    { name: "Start Background Goal (/goal)", desc: "Launch an autonomous background goal run with budget & turn limits", cat: "autonomy", run: () => { openInspector("tasks"); switchTasksSubtab("goals"); $("goals-create-form")?.classList.remove("hidden"); $("goal-prompt")?.focus(); } },
-    { name: "Open Autonomy Inbox", desc: "Review pending approvals, goals, watcher alerts & checkpoints", cat: "autonomy", run: () => $("inbox-btn")?.click() },
-    { name: "Open Git Changes", desc: "Inspect modified files & diffs", cat: "panel", run: () => openInspector("changes") },
-    { name: "New conversation", desc: "Clear messages and start fresh", cat: "chat", run: () => send({ type: "new_conversation" }) },
-    { name: "Search in conversation (Ctrl+Shift+F)", desc: "Search across folded day/week history & notes", cat: "chat", run: () => openChatSearch() },
-    { name: "Fork current conversation", desc: "Branch current session into a new copy", cat: "chat", run: () => forkActiveSession() },
-    { name: "Compact context (/compact)", desc: "Summarize middle turns to free context window", cat: "chat", run: () => send({ type: "compact", focus: "" }) },
-    { name: "Export conversation (/export)", desc: "Download current chat as Markdown", cat: "chat", run: () => send({ type: "slash", line: "/export" }) },
-    { name: "Change workspace…", desc: $("ws-chip").title || "", cat: "env", run: () => { $("ws-modal").classList.remove("hidden"); browseTo(""); } },
-    { name: "Toggle Light / Dark theme", desc: "Switch UI color scheme", cat: "ui", run: () => $("theme-toggle").click() },
-  ];
-  ["normal", "ask", "plan", "auto"].forEach((m) => {
-    acts.push({ name: `Mode: ${m}`, desc: MODE_DESC[m], cat: "mode", run: () => { updateModeUI(m); send({ type: "set_mode", mode: m }); } });
-  });
-  ["auto", "off", "low", "medium", "high"].forEach((ef) => {
-    acts.push({ name: `Thinking: ${ef}`, desc: EFFORT_DESC[ef], cat: "think", run: () => { updateEffortUI(ef); send({ type: "set_effort", effort: ef }); } });
-  });
-  availableCommands.forEach((c) => {
-    acts.push({ name: `/${c.name}`, desc: c.description || "", cat: c.source || "slash", run: () => { $("input").value = `/${c.name} `; $("input").focus(); } });
-  });
-  return acts;
+function renderCockpitCacheInfo(container, cache, en) {
+  if (!container) return;
+  const c = cache || {};
+  container.innerHTML = "";
+  container.title = cacheSummary(c, en);
+
+  const pills = el("div", "ck-cache-pills");
+  const total = Number(c.total_calls || 0);
+  const reported = Number(c.reported_calls || 0);
+  const latest = c.latest_hit_pct;
+  const writeTok = Number(c.total_cache_write || 0);
+
+  if (latest != null) {
+    const p = el("span", "ck-cache-pill mono");
+    const cls = latest >= 70 ? "ok" : (latest >= 30 ? "warn" : "low");
+    p.classList.add(cls);
+    p.textContent = en ? `Last ${latest}%` : `最近 ${latest}%`;
+    pills.appendChild(p);
+  }
+  if (writeTok > 0) {
+    const p = el("span", "ck-cache-pill mono");
+    p.textContent = en ? `Write ${fmtCompact(writeTok)}` : `写入 ${fmtCompact(writeTok)}`;
+    pills.appendChild(p);
+  }
+  const repPill = el("span", "ck-cache-pill mono muted");
+  repPill.textContent = en
+    ? `Reported ${reported}/${total}`
+    : (reported > 0 ? `上报 ${reported}/${total}` : `未上报 0/${total}`);
+  pills.appendChild(repPill);
+  container.appendChild(pills);
+
+  const longZero = Number(c.long_zero_calls || 0);
+  if (longZero > 0) {
+    const hintKey = c.last_zero_hint || "";
+    const hintZh = {
+      first_call: "首轮请求", resumed: "恢复会话后", model_changed: "模型切换后",
+      compacted: "上下文压缩后", prompt_changed: "系统提示变更后",
+      tools_changed: "工具列表变更后", cache_written: "仅写入未命中", idle_gap: "静默间隔过长",
+    }[hintKey] || "";
+    const hintEn = {
+      first_call: "first call", resumed: "after resume", model_changed: "after model switch",
+      compacted: "after compaction", prompt_changed: "after prompt change",
+      tools_changed: "after tool change", cache_written: "write-only", idle_gap: "after idle gap",
+    }[hintKey] || "";
+    const warn = el("div", "ck-cache-warn");
+    const reason = en ? (hintEn ? ` · ${hintEn}` : "") : (hintZh ? ` · 最近在${hintZh}` : "");
+    warn.textContent = en
+      ? `⚠ ${longZero} long-prompt miss${longZero > 1 ? "es" : ""}${reason}`
+      : `⚠ 长请求零读 ${longZero} 次${reason}`;
+    container.appendChild(warn);
+  }
 }
+
+// ---------- Ctrl+K Global Command Palette & Unified Search ----------
+let cmdActiveTab = "all"; // "all" | "session" | "action" | "panel"
+let cmdFlatList = [];
+
+function _hlMatch(text, q) {
+  const s = String(text || "");
+  if (!q) return escHtml(s);
+  const idx = s.toLowerCase().indexOf(q.toLowerCase());
+  if (idx === -1) return escHtml(s);
+  return (
+    escHtml(s.slice(0, idx))
+    + "<mark>" + escHtml(s.slice(idx, idx + q.length)) + "</mark>"
+    + escHtml(s.slice(idx + q.length))
+  );
+}
+
+function buildPaletteItems(query) {
+  const en = currentLang === "en";
+  const q = (query || "").trim();
+  const ql = q.toLowerCase();
+  const items = [];
+
+  // 1. Direct in-conversation search when user typed a query
+  if (q && activeSession) {
+    items.push({
+      group: en ? "In Current Conversation" : "当前对话搜索",
+      tab: "action",
+      icon: "🔍",
+      name: en ? `Search "${q}" in current chat` : `在当前对话中搜索「${q}」`,
+      desc: en ? "Find across folded day/week history & notes" : "定位并高亮当前会话（含折叠日期）里的匹配消息",
+      kbd: "Ctrl+Shift+F",
+      kw: q,
+      scoreBoost: 100,
+      run: () => openChatSearch(q),
+    });
+  }
+
+  // 2. Sessions across all workspaces
+  const groups = (lastSessionsPayload && Array.isArray(lastSessionsPayload.groups)) ? lastSessionsPayload.groups : [];
+  groups.forEach((g) => {
+    const wsLabel = g.label || (g.workspace ? g.workspace.split(/[/\\]/).pop() : "");
+    (g.sessions || []).forEach((s) => {
+      const title = s.title || s.summary || (en ? "(untitled)" : "(未命名会话)");
+      const isCur = s.id === activeSession;
+      items.push({
+        group: en ? "Conversations" : "切换会话",
+        tab: "session",
+        icon: isCur ? "●" : "💬",
+        name: title,
+        desc: [wsLabel, fmtSessionTime(s.updated_at || s.created_at), s.message_count ? `${s.message_count} 条` : ""].filter(Boolean).join(" · "),
+        badge: isCur ? (en ? "current" : "当前") : wsLabel,
+        kw: `${title} ${s.summary || ""} ${wsLabel} ${s.id}`,
+        scoreBoost: isCur ? -5 : (g.is_current ? 6 : 0),
+        run: () => {
+          if (s.id === activeSession) return;
+          send({ type: "resume", id: s.id });
+          highlight();
+        },
+      });
+    });
+  });
+
+  // 3. Core actions & slash commands
+  const coreActs = [
+    {
+      tab: "action", icon: "✨",
+      name: en ? "New conversation" : "新建对话",
+      desc: en ? "Clear messages and start a fresh session" : "清空当前会话并开始新对话",
+      kw: "new chat clear 新建 清空 重开",
+      run: () => send({ type: "new_conversation" }),
+    },
+    {
+      tab: "action", icon: "🔍",
+      name: en ? "Search in conversation" : "搜索当前对话内容",
+      desc: en ? "Search across folded day/week history & notes" : "跨折叠日期与进度条全文检索",
+      kbd: "Ctrl+Shift+F",
+      kw: "search find chat 搜索 查找 历史",
+      run: () => openChatSearch(q),
+    },
+    {
+      tab: "action", icon: "📦",
+      name: en ? "Compact context (/compact)" : "压缩上下文 (/compact)",
+      desc: en ? "Summarize middle turns to free context window" : "整理历史对话摘要，释放上下文窗口",
+      kw: "compact compress 压缩 清理 上下文",
+      run: () => send({ type: "compact", focus: "" }),
+    },
+    {
+      tab: "action", icon: "🧬",
+      name: en ? "Review & self-evolve (/evolve reflect)" : "复盘最近对话并自进化",
+      desc: en ? "Audit recent sessions, error hotspots & experience hygiene" : "审计会话指标、错误热点、经验/记忆减熵并提炼建议",
+      kw: "evolve audit reflect hygiene 复盘 自进化 审计 经验 减熵",
+      run: () => { $("input").value = en ? "Review my recent sessions and self-evolve" : "帮我复盘最近的对话、做经验与记忆减熵体检并自进化"; $("input").focus(); },
+    },
+    {
+      tab: "action", icon: "🔀",
+      name: en ? "Fork current conversation" : "分叉当前会话",
+      desc: en ? "Branch current session into an independent copy" : "从当前进度分出一条独立会话副本",
+      kw: "fork branch 分叉 复制 分支",
+      run: () => forkActiveSession(),
+    },
+    {
+      tab: "action", icon: "🚀",
+      name: en ? "Start Background Goal (/goal)" : "发起后台自主目标 (/goal)",
+      desc: en ? "Run an autonomous background goal with budget & turn cap" : "设定预算与步数上限，在后台自动推进任务",
+      kw: "goal autonomy background 后台 目标 自主",
+      run: () => { openInspector("tasks"); switchTasksSubtab("goals"); $("goals-create-form")?.classList.remove("hidden"); $("goal-prompt")?.focus(); },
+    },
+    {
+      tab: "action", icon: "⬇️",
+      name: en ? "Export conversation (/export)" : "导出对话为 Markdown",
+      desc: en ? "Download current conversation as .md file" : "将当前会话导出下载为 Markdown 文件",
+      kw: "export markdown download 导出 下载",
+      run: () => send({ type: "slash", line: "/export" }),
+    },
+    {
+      tab: "panel", icon: "🤖",
+      name: en ? "Switch model & thinking effort…" : "切换模型与思考强度…",
+      desc: activeModel || "",
+      kw: "model thinking effort llm 模型 思考",
+      run: () => openModelModal(),
+    },
+    {
+      tab: "panel", icon: "📁",
+      name: en ? "Change workspace…" : "切换工作区目录…",
+      desc: $("ws-chip")?.title || "",
+      kw: "workspace folder dir project 工作区 目录 项目",
+      run: () => openWorkspacePicker(),
+    },
+    {
+      tab: "panel", icon: "⚙️",
+      name: en ? "Settings Center…" : "打开设置中心…",
+      desc: en ? "Models, API Key, Sandbox, Autonomy & Workspace Profile" : "模型接口、安全沙盒、自主控制与工作区轮廓",
+      kw: "settings api key config sandbox autonomy 设置 沙盒 密钥",
+      run: () => openSettingsModal(),
+    },
+    {
+      tab: "panel", icon: "🧭",
+      name: en ? "Open Cockpit" : "打开驾驶舱 (Cockpit)",
+      desc: en ? "Context gauge, latency, cache & spend" : "上下文窗口、延迟、缓存命中率与花费统计",
+      kw: "cockpit telemetry cache cost 驾驶舱 统计 缓存 花费",
+      run: () => openInspector("cockpit"),
+    },
+    {
+      tab: "panel", icon: "📋",
+      name: en ? "Open Tasks & Goals" : "打开任务与后台目标",
+      desc: en ? "Live todo checklist & background goal runs" : "查看当前待办清单与后台自主目标",
+      kw: "tasks todo goals 任务 清单 待办",
+      run: () => openInspector("tasks"),
+    },
+    {
+      tab: "panel", icon: "🔔",
+      name: en ? "Open Autonomy Inbox" : "打开自主收件箱",
+      desc: en ? "Pending approvals, reflection cards, alerts & checkpoints" : "查看待审批项、经验卡建议、告警与检查点",
+      kw: "inbox approval reflect checkpoint 收件箱 审批 经验",
+      run: () => $("inbox-btn")?.click(),
+    },
+    {
+      tab: "panel", icon: "±",
+      name: en ? "Open Git Changes" : "打开 Git 变更面板",
+      desc: en ? "Inspect modified files & diffs" : "查看当前工作区修改文件与差异",
+      kw: "git diff changes 变更 差异 提交",
+      run: () => openInspector("changes"),
+    },
+    {
+      tab: "panel", icon: "💭",
+      name: en ? "Open Side /btw" : "打开侧边追问 (/btw)",
+      desc: en ? "Ask a side question without polluting main context" : "基于当前背景旁路提问，不污染主对话上下文",
+      kw: "btw side question 旁路 追问",
+      run: () => openInspector("btw"),
+    },
+    {
+      tab: "panel", icon: "🌓",
+      name: en ? "Toggle Light / Dark theme" : "切换浅色 / 深色主题",
+      desc: en ? "Switch UI color scheme" : "切换界面明暗配色方案",
+      kw: "theme dark light 主题 深色 浅色 配色",
+      run: () => $("theme-toggle")?.click(),
+    },
+  ];
+  coreActs.forEach((a) => {
+    items.push({
+      group: a.tab === "panel" ? (en ? "Panels & Settings" : "面板与设置") : (en ? "Quick Actions" : "快捷操作"),
+      ...a,
+    });
+  });
+
+  // 4. Modes
+  const modeZh = { normal: "普通模式", ask: "询问模式", plan: "规划模式", auto: "全自动模式" };
+  ["normal", "ask", "plan", "auto"].forEach((m) => {
+    items.push({
+      group: en ? "Execution Mode" : "切换执行模式",
+      tab: "action",
+      icon: "⚡",
+      name: en ? `Mode: ${m}` : `切换到 ${modeZh[m]} (${m})`,
+      desc: MODE_DESC[m] || "",
+      badge: m === activeMode ? (en ? "active" : "当前") : "",
+      kw: `mode ${m} ${modeZh[m]} 模式 切换`,
+      run: () => { updateModeUI(m); send({ type: "set_mode", mode: m }); },
+    });
+  });
+
+  // 5. Slash commands
+  availableCommands.forEach((c) => {
+    const zhDesc = _slashZhDesc(c.name, c.description);
+    items.push({
+      group: en ? "Slash Commands" : "斜杠指令",
+      tab: "action",
+      icon: "/",
+      name: `/${c.name}`,
+      desc: zhDesc,
+      badge: c.source || "",
+      kw: `/${c.name} ${c.name} ${zhDesc} ${c.description || ""} slash 指令`,
+      run: () => {
+        const inp = $("input");
+        inp.value = `/${c.name} `;
+        inp.dispatchEvent(new Event("input"));
+        inp.focus();
+      },
+    });
+  });
+
+  // Filter by tab and score by query
+  const tabFiltered = cmdActiveTab === "all" ? items : items.filter((it) => it.tab === cmdActiveTab);
+  if (!ql) {
+    // Keep curated concise defaults when query is empty
+    const sess = tabFiltered.filter((it) => it.tab === "session").slice(0, cmdActiveTab === "session" ? 15 : 4);
+    const others = tabFiltered.filter((it) => it.tab !== "session").slice(0, cmdActiveTab === "all" ? 14 : 20);
+    return [...others, ...sess];
+  }
+
+  const scored = [];
+  for (const it of tabFiltered) {
+    const nLow = (it.name || "").toLowerCase();
+    const dLow = (it.desc || "").toLowerCase();
+    const kLow = (it.kw || "").toLowerCase();
+    let score = -1;
+    if (nLow.startsWith(ql)) score = 90;
+    else if (nLow.includes(ql)) score = 70;
+    else if (dLow.includes(ql)) score = 50;
+    else if (kLow.includes(ql)) score = 40;
+    if (score >= 0) {
+      scored.push({ ...it, _score: score + (it.scoreBoost || 0) });
+    }
+  }
+  scored.sort((a, b) => b._score - a._score);
+  return scored.slice(0, 20);
+}
+
 function renderCmdPalette() {
-  const q = ($("cmd-input").value || "").trim().toLowerCase();
-  const list = buildPaletteActions().filter((a) => !q || a.name.toLowerCase().includes(q) || (a.desc || "").toLowerCase().includes(q) || a.cat.includes(q));
-  const ul = $("cmd-list"); ul.innerHTML = "";
-  if (!list.length) { ul.appendChild(el("li", "m-empty", "No matching actions.")); return; }
-  cmdIdx = Math.min(cmdIdx, list.length - 1);
-  list.slice(0, 14).forEach((a, i) => {
+  const inp = $("cmd-input");
+  const q = (inp?.value || "").trim();
+  $("cmd-clear")?.classList.toggle("hidden", !q);
+  document.querySelectorAll("#cmd-tabs .cmd-tab").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.tab === cmdActiveTab);
+  });
+
+  const list = buildPaletteItems(q);
+  cmdFlatList = list;
+  const ul = $("cmd-list");
+  ul.innerHTML = "";
+  if (!list.length) {
+    ul.appendChild(el("li", "m-empty", currentLang === "en" ? "No matching sessions or actions." : "未找到匹配的会话、操作或指令"));
+    return;
+  }
+  cmdIdx = Math.max(0, Math.min(cmdIdx, list.length - 1));
+  let lastGroup = "";
+  list.forEach((a, i) => {
+    if (a.group && a.group !== lastGroup) {
+      lastGroup = a.group;
+      ul.appendChild(el("li", "cmd-group-hd", a.group));
+    }
     const li = el("li", "cmd-row" + (i === cmdIdx ? " active" : ""));
-    li.appendChild(el("span", "cmd-name", a.name));
-    li.appendChild(el("span", "cmd-desc", a.desc || ""));
-    li.appendChild(el("span", "cmd-cat", a.cat));
+    li.dataset.cmdIdx = String(i);
+    li.appendChild(el("span", "cmd-ic", a.icon || "•"));
+    const main = el("div", "cmd-main");
+    const nameEl = el("span", "cmd-name");
+    nameEl.innerHTML = _hlMatch(a.name, q);
+    main.appendChild(nameEl);
+    if (a.desc) {
+      const descEl = el("span", "cmd-desc");
+      descEl.innerHTML = _hlMatch(a.desc, q);
+      main.appendChild(descEl);
+    }
+    li.appendChild(main);
+    if (a.kbd) {
+      li.appendChild(el("kbd", "cmd-kbd", a.kbd));
+    } else if (a.badge) {
+      li.appendChild(el("span", "cmd-cat", a.badge));
+    }
+    li.onmouseenter = () => {
+      if (cmdIdx === i) return;
+      cmdIdx = i;
+      ul.querySelectorAll(".cmd-row").forEach((r) => r.classList.toggle("active", Number(r.dataset.cmdIdx) === cmdIdx));
+    };
     li.onclick = () => { $("cmd-modal").classList.add("hidden"); a.run(); };
     ul.appendChild(li);
   });
+  const actRow = ul.querySelector(".cmd-row.active");
+  if (actRow && typeof actRow.scrollIntoView === "function") actRow.scrollIntoView({ block: "nearest" });
 }
+
 function openCmdPalette() {
   cmdIdx = 0;
+  cmdActiveTab = "all";
   $("cmd-input").value = "";
   $("cmd-modal").classList.remove("hidden");
   renderCmdPalette();
   $("cmd-input").focus();
 }
 $("cmd-palette-btn").addEventListener("click", openCmdPalette);
+$("composer-telemetry")?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  $("ctx-pill")?.click();
+});
 $("cmd-modal").addEventListener("click", (e) => { if (e.target === $("cmd-modal")) $("cmd-modal").classList.add("hidden"); });
+$("cmd-clear")?.addEventListener("click", () => {
+  $("cmd-input").value = "";
+  cmdIdx = 0;
+  renderCmdPalette();
+  $("cmd-input").focus();
+});
+document.querySelectorAll("#cmd-tabs .cmd-tab").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    cmdActiveTab = btn.dataset.tab || "all";
+    cmdIdx = 0;
+    renderCmdPalette();
+    $("cmd-input").focus();
+  });
+});
 $("cmd-input").addEventListener("input", () => { cmdIdx = 0; renderCmdPalette(); });
 $("cmd-input").addEventListener("keydown", (e) => {
   if (e.isComposing || e.keyCode === 229) return;
-  const rows = [...$("cmd-list").querySelectorAll(".cmd-row")];
-  if (e.key === "ArrowDown" && rows.length) { e.preventDefault(); cmdIdx = (cmdIdx + 1) % rows.length; renderCmdPalette(); }
-  else if (e.key === "ArrowUp" && rows.length) { e.preventDefault(); cmdIdx = (cmdIdx - 1 + rows.length) % rows.length; renderCmdPalette(); }
-  else if (e.key === "Enter" && rows[cmdIdx]) { e.preventDefault(); rows[cmdIdx].click(); }
+  if (e.key === "Tab") {
+    e.preventDefault();
+    const order = ["all", "session", "action", "panel"];
+    const next = (order.indexOf(cmdActiveTab) + (e.shiftKey ? -1 : 1) + order.length) % order.length;
+    cmdActiveTab = order[next];
+    cmdIdx = 0;
+    renderCmdPalette();
+    return;
+  }
+  if (e.key === "ArrowDown" && cmdFlatList.length) { e.preventDefault(); cmdIdx = (cmdIdx + 1) % cmdFlatList.length; renderCmdPalette(); }
+  else if (e.key === "ArrowUp" && cmdFlatList.length) { e.preventDefault(); cmdIdx = (cmdIdx - 1 + cmdFlatList.length) % cmdFlatList.length; renderCmdPalette(); }
+  else if (e.key === "Enter" && cmdFlatList[cmdIdx]) {
+    e.preventDefault();
+    const chosen = cmdFlatList[cmdIdx];
+    $("cmd-modal").classList.add("hidden");
+    chosen.run();
+  }
   else if (e.key === "Escape") { $("cmd-modal").classList.add("hidden"); }
 });
 
@@ -5209,19 +5654,21 @@ function renderHistoryModeBar({ bucketCount = null } = {}) {
     searchBtn.onclick = () => { if (typeof openChatSearch === "function") openChatSearch(); };
     acts.appendChild(searchBtn);
 
-    const foldBtn = el("button", "hist-mode-act-btn", currentLang === "en" ? "Collapse All" : "全部收起");
-    foldBtn.type = "button";
-    foldBtn.dataset.act = "fold-toggle";
-    foldBtn.onclick = () => {
-      const buckets = [...document.querySelectorAll(".hist-bucket")];
-      if (!buckets.length) return;
-      const anyOpen = buckets.some((b) => b.open);
-      buckets.forEach((b) => { b.open = !anyOpen; });
-      foldBtn.textContent = anyOpen
-        ? (currentLang === "en" ? "Expand All" : "全部展开")
-        : (currentLang === "en" ? "Collapse All" : "全部收起");
+    const expandBtn = el("button", "hist-mode-act-btn", currentLang === "en" ? "Expand All" : "全部展开");
+    expandBtn.type = "button";
+    expandBtn.dataset.act = "expand-all";
+    expandBtn.onclick = () => {
+      document.querySelectorAll(".hist-bucket").forEach((b) => { b.open = true; });
     };
-    acts.appendChild(foldBtn);
+    acts.appendChild(expandBtn);
+
+    const collapseBtn = el("button", "hist-mode-act-btn", currentLang === "en" ? "Collapse All" : "全部折叠");
+    collapseBtn.type = "button";
+    collapseBtn.dataset.act = "collapse-all";
+    collapseBtn.onclick = () => {
+      document.querySelectorAll(".hist-bucket").forEach((b) => { b.open = false; });
+    };
+    acts.appendChild(collapseBtn);
 
     const seg = el("div", "hist-mode-seg");
     const modes = [
@@ -5243,17 +5690,10 @@ function renderHistoryModeBar({ bucketCount = null } = {}) {
 
   const infoEl = inner.querySelector(".hist-mode-info");
   if (infoEl) infoEl.textContent = infoText;
-  const foldBtn = inner.querySelector('[data-act="fold-toggle"]');
-  if (foldBtn) {
-    foldBtn.classList.toggle("hidden", !isBucketed);
-    if (isBucketed) {
-      const buckets = [...document.querySelectorAll(".hist-bucket")];
-      const anyOpen = buckets.some((b) => b.open);
-      foldBtn.textContent = anyOpen
-        ? (currentLang === "en" ? "Collapse All" : "全部收起")
-        : (currentLang === "en" ? "Expand All" : "全部展开");
-    }
-  }
+  const expandBtn = inner.querySelector('[data-act="expand-all"]');
+  if (expandBtn) expandBtn.classList.toggle("hidden", !isBucketed);
+  const collapseBtn = inner.querySelector('[data-act="collapse-all"]');
+  if (collapseBtn) collapseBtn.classList.toggle("hidden", !isBucketed);
   inner.querySelectorAll(".hist-mode-btn").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.mode === historyViewMode);
   });
@@ -5320,7 +5760,7 @@ async function loadBucketedHistory(sid, gran, { tailMessages = null, tailStart =
 
   buckets.forEach((b, idx) => {
     const isLatest = idx === buckets.length - 1;
-    const open = gran === "day" ? b.key === today : isLatest;
+    const open = isLatest;
     const bucket = buildHistoryBucket(b, open);
     const { det, body } = bucket;
     if (det.dataset) det.dataset.bucketKey = String(b.key || "");
@@ -5849,7 +6289,24 @@ function setTurnPhase(phase) {
 }
 function setBusy(b) {
   busy = b;
+  if (b) {
+    if (!_turnLiveStartedAt) _turnLiveStartedAt = Date.now();
+    if (!_busyElapsedTimer) {
+      _busyElapsedTimer = setInterval(() => {
+        if (!busy) {
+          clearInterval(_busyElapsedTimer);
+          _busyElapsedTimer = 0;
+          return;
+        }
+        if (!document.hidden) _refreshTurnElapsedBar(current && !current.finalized ? current : null);
+      }, 500);
+    }
+  } else {
+    _turnLiveStartedAt = 0;
+    if (_busyElapsedTimer) { clearInterval(_busyElapsedTimer); _busyElapsedTimer = 0; }
+  }
   setTurnPhase(b ? "pending" : "");
+  _refreshTurnElapsedBar(b && current && !current.finalized ? current : null);
   const btn = $("send");
   btn.classList.toggle("stop", b);
   btn.innerHTML = b ? SVG_STOP : SVG_SEND;
@@ -6250,36 +6707,379 @@ window.addEventListener("drop", (e) => {
   else uploadFiles(e.dataTransfer.files);
 });
 
-// ---------- slash menu ----------
+// ---------- slash & @mention autocomplete + composer token effects ----------
+const _SLASH_ZH_DESC = {
+  compact: "压缩上下文并生成摘要，释放窗口空间",
+  clear: "清空当前对话并开启全新会话",
+  export: "导出当前对话为 Markdown 文件",
+  evolve: "会话审计、记忆/经验减熵体检与自进化 (audit | reflect | hygiene | exp)",
+  memory: "查看跨会话持久化记忆索引",
+  goal: "在后台发起带预算与步数上限的自主目标任务",
+  btw: "基于当前上下文发起侧边旁路提问",
+  mode: "切换执行模式 (normal | ask | plan | auto)",
+  model: "切换模型或查看当前模型配置",
+  skills: "列出已加载的程序化技能",
+  tools: "查看当前会话启用的工具列表",
+  help: "查看可用斜杠指令帮助",
+};
+function _slashZhDesc(name, fallback) {
+  if (currentLang === "en") return fallback || "";
+  return _SLASH_ZH_DESC[String(name || "").toLowerCase()] || fallback || "";
+}
+
+const _MENTION_EXT_META = {
+  py: { tag: "PY", cls: "ext-py" },
+  js: { tag: "JS", cls: "ext-js" },
+  cjs: { tag: "JS", cls: "ext-js" },
+  mjs: { tag: "JS", cls: "ext-js" },
+  ts: { tag: "TS", cls: "ext-ts" },
+  tsx: { tag: "TSX", cls: "ext-ts" },
+  jsx: { tag: "JSX", cls: "ext-js" },
+  md: { tag: "MD", cls: "ext-md" },
+  json: { tag: "JSON", cls: "ext-cfg" },
+  yaml: { tag: "YML", cls: "ext-cfg" },
+  yml: { tag: "YML", cls: "ext-cfg" },
+  toml: { tag: "TOML", cls: "ext-cfg" },
+  css: { tag: "CSS", cls: "ext-ui" },
+  html: { tag: "HTML", cls: "ext-ui" },
+  sh: { tag: "SH", cls: "ext-sh" },
+  ps1: { tag: "PS1", cls: "ext-sh" },
+};
+
+let _acMode = ""; // "" | "slash" | "mention"
+let _acItems = [];
+let _mentionFilesCache = { ws: "", at: 0, files: [] };
+let _mentionFetchTimer = 0;
+
 function getMatchingCommands(val) {
   if (!val.startsWith("/") || /\s/.test(val)) return [];
   const q = val.slice(1).toLowerCase();
-  return availableCommands.filter((c) => c.name.toLowerCase().includes(q));
+  return availableCommands
+    .filter((c) => !q || c.name.toLowerCase().includes(q) || (_slashZhDesc(c.name, c.description) || "").toLowerCase().includes(q))
+    .sort((a, b) => {
+      const as = a.name.toLowerCase().startsWith(q) ? 0 : 1;
+      const bs = b.name.toLowerCase().startsWith(q) ? 0 : 1;
+      return as - bs || a.name.localeCompare(b.name);
+    });
 }
-function hideSlashMenu() { $("slash-menu").classList.add("hidden"); }
-function renderSlashMenu() {
-  const list = getMatchingCommands($("input").value);
-  const menu = $("slash-menu");
-  if (!list.length) { menu.classList.add("hidden"); return; }
-  slashIdx = Math.min(slashIdx, list.length - 1);
-  menu.innerHTML = "";
-  list.forEach((c, i) => {
-    const isAct = i === slashIdx;
-    const b = el("button", "slash-item" + (isAct ? " active" : ""));
-    b.type = "button";
-    b.setAttribute("role", "option");
-    b.setAttribute("aria-selected", isAct ? "true" : "false");
-    b.appendChild(el("span", "s-cmd", "/" + c.name));
-    b.appendChild(el("span", "s-desc", c.description || ""));
-    if (c.source) b.appendChild(el("span", "s-src", c.source));
-    b.onclick = () => { $("input").value = "/" + c.name + " "; hideSlashMenu(); $("input").focus(); };
-    menu.appendChild(b);
-  });
-  menu.classList.remove("hidden");
-  const activeItem = menu.querySelector(".slash-item.active");
-  if (activeItem && typeof activeItem.scrollIntoView === "function") {
-    activeItem.scrollIntoView({ block: "nearest" });
+
+function getActiveMentionToken(inp) {
+  if (!inp) return null;
+  const val = inp.value || "";
+  const pos = typeof inp.selectionStart === "number" ? inp.selectionStart : val.length;
+  const before = val.slice(0, pos);
+  const m = /(^|[\s(（【\[])@([^\s@]*)$/.exec(before);
+  if (!m) return null;
+  return {
+    start: pos - m[2].length - 1,
+    end: pos,
+    query: m[2],
+  };
+}
+
+async function _ensureMentionFiles(query = "") {
+  const wsKey = activeWorkspace || "__default__";
+  const now = Date.now();
+  if (_mentionFilesCache.ws === wsKey && now - _mentionFilesCache.at < 15000 && _mentionFilesCache.files.length) {
+    return _mentionFilesCache.files;
   }
+  const r = await safe(`/api/workspace/files?limit=80${query ? "&q=" + encodeURIComponent(query) : ""}`);
+  if (r && r.ok && Array.isArray(r.files)) {
+    if (!query) _mentionFilesCache = { ws: wsKey, at: Date.now(), files: r.files };
+    return r.files;
+  }
+  return _mentionFilesCache.files || [];
+}
+
+function _buildMentionCandidates(query, files) {
+  const q = (query || "").toLowerCase();
+  const en = currentLang === "en";
+  const out = [];
+  const builtins = [
+    { insert: "@git", label: "@git", sub: en ? "Reference current uncommitted git changes" : "引用当前工作区未提交的 Git 改动", tag: "CTX", cls: "ext-ctx" },
+    { insert: "@todos", label: "@todos", sub: en ? "Reference current task checklist" : "引用当前任务清单与待办", tag: "CTX", cls: "ext-ctx" },
+  ];
+  builtins.forEach((b) => {
+    if (!q || b.label.toLowerCase().includes(q) || b.sub.toLowerCase().includes(q)) out.push(b);
+  });
+  // Skills loaded in sidebar
+  document.querySelectorAll("#skills-list .skill-name, #skills .item-name").forEach((elNode) => {
+    const sn = (elNode.textContent || "").trim();
+    if (!sn) return;
+    const tok = `@skill:${sn}`;
+    if (!q || tok.toLowerCase().includes(q)) {
+      out.push({ insert: tok, label: tok, sub: en ? "Load skill procedure" : "引用程序化技能", tag: "SKILL", cls: "ext-md" });
+    }
+  });
+  (files || []).forEach((f) => {
+    const p = f.path || f.name || "";
+    if (!p) return;
+    const pLow = p.toLowerCase();
+    const nLow = (f.name || p).toLowerCase();
+    if (q && !pLow.includes(q)) return;
+    const meta = _MENTION_EXT_META[f.ext] || { tag: (f.ext || "FILE").toUpperCase().slice(0, 4), cls: "ext-file" };
+    out.push({
+      insert: `@${p}`,
+      label: f.name || p,
+      sub: f.dir || (en ? "workspace root" : "工作区根目录"),
+      fullPath: p,
+      tag: meta.tag,
+      cls: meta.cls,
+      _score: q ? (nLow.startsWith(q) ? 0 : (nLow.includes(q) ? 1 : 2)) : 3,
+    });
+  });
+  if (q) {
+    out.sort((a, b) => (a._score ?? 0) - (b._score ?? 0));
+  }
+  return out.slice(0, 14);
+}
+
+function hideSlashMenu() {
+  _acMode = "";
+  _acItems = [];
+  $("slash-menu")?.classList.add("hidden");
+}
+
+function updateComposerTokens() {
+  const inp = $("input");
+  const form = $("composer");
+  const dock = $("composer-tokens");
+  if (!inp || !form || !dock) return;
+  const val = inp.value || "";
+
+  // 1. Detect leading /slash command
+  const slashM = /^\/([a-zA-Z0-9_-]+)(?:\s+(.*))?$/.exec(val.trimStart());
+  const isSlash = Boolean(slashM);
+  const slashName = slashM ? slashM[1] : "";
+  const slashKnown = isSlash ? availableCommands.find((c) => c.name.toLowerCase() === slashName.toLowerCase()) : null;
+
+  // 2. Detect @mentions in text
+  const mentions = [];
+  const seen = new Set();
+  const mentionRe = /(?:^|[\s(（【\[])(@[A-Za-z0-9_./:-]+)/g;
+  let m;
+  while ((m = mentionRe.exec(val)) !== null) {
+    const tok = m[1];
+    if (tok.length > 1 && !seen.has(tok)) {
+      seen.add(tok);
+      mentions.push(tok);
+    }
+  }
+
+  form.classList.toggle("is-slash", isSlash);
+  form.classList.toggle("is-mention", !isSlash && mentions.length > 0);
+
+  if (!isSlash && !mentions.length) {
+    dock.classList.add("hidden");
+    dock.innerHTML = "";
+    return;
+  }
+
+  dock.innerHTML = "";
+  if (isSlash) {
+    const chip = el("span", "ctok ctok-slash");
+    chip.appendChild(el("span", "ctok-ic", "⚡"));
+    chip.appendChild(el("span", "ctok-name mono", "/" + slashName));
+    const desc = slashKnown ? _slashZhDesc(slashKnown.name, slashKnown.description) : "";
+    if (desc) chip.appendChild(el("span", "ctok-hint", desc));
+    const rm = el("button", "ctok-rm", "×");
+    rm.type = "button";
+    rm.title = currentLang === "en" ? "Clear command" : "清除指令";
+    rm.onclick = () => {
+      inp.value = "";
+      inp.dispatchEvent(new Event("input"));
+      inp.focus();
+    };
+    chip.appendChild(rm);
+    dock.appendChild(chip);
+  }
+
+  mentions.slice(0, 8).forEach((tok) => {
+    const raw = tok.slice(1);
+    const isCtx = raw === "git" || raw === "todos" || raw.startsWith("skill:");
+    const ext = raw.includes(".") ? raw.split(".").pop().toLowerCase() : "";
+    const meta = isCtx
+      ? { tag: raw.startsWith("skill:") ? "SKILL" : "CTX", cls: raw.startsWith("skill:") ? "ext-md" : "ext-ctx" }
+      : (_MENTION_EXT_META[ext] || { tag: "@", cls: "ext-file" });
+    const shortLabel = isCtx ? tok : ("@" + raw.split("/").pop());
+    const chip = el("span", `ctok ctok-mention ${meta.cls}`);
+    chip.title = tok;
+    chip.appendChild(el("span", "ctok-badge mono", meta.tag));
+    chip.appendChild(el("span", "ctok-name mono", shortLabel));
+    const rm = el("button", "ctok-rm", "×");
+    rm.type = "button";
+    rm.title = currentLang === "en" ? `Remove ${tok}` : `移除 ${tok}`;
+    rm.onclick = () => {
+      const escTok = tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      inp.value = inp.value.replace(new RegExp(`(^|\\s)${escTok}(?=\\s|$)`, "g"), "$1").replace(/\s{2,}/g, " ").trimStart();
+      inp.dispatchEvent(new Event("input"));
+      inp.focus();
+    };
+    chip.appendChild(rm);
+    dock.appendChild(chip);
+  });
+
+  dock.classList.remove("hidden");
+}
+
+function _applyMentionSelection(cand) {
+  const inp = $("input");
+  const tok = getActiveMentionToken(inp);
+  if (!inp || !tok) return;
+  const val = inp.value || "";
+  const inserted = cand.insert + " ";
+  inp.value = val.slice(0, tok.start) + inserted + val.slice(tok.end);
+  const nextPos = tok.start + inserted.length;
+  inp.setSelectionRange(nextPos, nextPos);
+  hideSlashMenu();
+  updateComposerTokens();
+  // Trigger subtle highlight pulse on composer border
+  const form = $("composer");
+  if (form) {
+    form.classList.remove("token-flash");
+    void form.offsetWidth;
+    form.classList.add("token-flash");
+  }
+  inp.focus();
+}
+
+function renderSlashMenu() {
+  const inp = $("input");
+  const menu = $("slash-menu");
+  if (!inp || !menu) return;
+  const val = inp.value || "";
+
+  // Priority 1: /slash command at start
+  const slashList = getMatchingCommands(val);
+  if (slashList.length) {
+    _acMode = "slash";
+    _acItems = slashList;
+    slashIdx = Math.max(0, Math.min(slashIdx, slashList.length - 1));
+    const q = val.slice(1).trim();
+    menu.dataset.acMode = "slash";
+    menu.innerHTML = "";
+
+    const head = el("div", "ac-head");
+    head.appendChild(el("span", "ac-title", currentLang === "en" ? "⚡ Slash Commands" : "⚡ 斜杠指令"));
+    head.appendChild(el("span", "ac-count mono", `${slashList.length}`));
+    menu.appendChild(head);
+
+    const listBox = el("div", "ac-list");
+    slashList.forEach((c, i) => {
+      const isAct = i === slashIdx;
+      const b = el("button", "slash-item" + (isAct ? " active" : ""));
+      b.type = "button";
+      b.setAttribute("role", "option");
+      b.setAttribute("aria-selected", isAct ? "true" : "false");
+      const cmdSpan = el("span", "s-cmd mono");
+      cmdSpan.innerHTML = "/" + _hlMatch(c.name, q);
+      b.appendChild(cmdSpan);
+      const descTxt = _slashZhDesc(c.name, c.description);
+      const descSpan = el("span", "s-desc");
+      descSpan.innerHTML = _hlMatch(descTxt, q);
+      b.appendChild(descSpan);
+      if (c.source) b.appendChild(el("span", "s-src", c.source));
+      b.onmouseenter = () => {
+        if (slashIdx === i) return;
+        slashIdx = i;
+        listBox.querySelectorAll(".slash-item").forEach((n, j) => n.classList.toggle("active", j === slashIdx));
+      };
+      b.onclick = () => {
+        inp.value = "/" + c.name + " ";
+        hideSlashMenu();
+        updateComposerTokens();
+        const form = $("composer");
+        if (form) { form.classList.remove("token-flash"); void form.offsetWidth; form.classList.add("token-flash"); }
+        inp.focus();
+      };
+      listBox.appendChild(b);
+    });
+    menu.appendChild(listBox);
+
+    const foot = el("div", "ac-foot");
+    foot.innerHTML = currentLang === "en"
+      ? "<span><kbd>↑↓</kbd> Select</span><span><kbd>Tab</kbd>/<kbd>Enter</kbd> Insert</span><span><kbd>Esc</kbd> Close</span>"
+      : "<span><kbd>↑↓</kbd> 选择</span><span><kbd>Tab</kbd>/<kbd>Enter</kbd> 补全</span><span><kbd>Esc</kbd> 收起</span>";
+    menu.appendChild(foot);
+
+    menu.classList.remove("hidden");
+    const activeItem = listBox.querySelector(".slash-item.active");
+    if (activeItem && typeof activeItem.scrollIntoView === "function") activeItem.scrollIntoView({ block: "nearest" });
+    return;
+  }
+
+  // Priority 2: @mention anywhere at caret
+  const mTok = getActiveMentionToken(inp);
+  if (mTok) {
+    _acMode = "mention";
+    const renderMentionList = (files) => {
+      const freshTok = getActiveMentionToken(inp);
+      if (!freshTok || _acMode !== "mention") return;
+      const cands = _buildMentionCandidates(freshTok.query, files);
+      _acItems = cands;
+      if (!cands.length) {
+        menu.dataset.acMode = "mention";
+        menu.innerHTML = `<div class="ac-head"><span class="ac-title">@ ${currentLang === "en" ? "Reference file or context" : "引用文件与上下文"}</span></div><div class="ac-empty">${currentLang === "en" ? "No matching files" : "未找到匹配文件"}</div>`;
+        menu.classList.remove("hidden");
+        return;
+      }
+      slashIdx = Math.max(0, Math.min(slashIdx, cands.length - 1));
+      menu.dataset.acMode = "mention";
+      menu.innerHTML = "";
+
+      const head = el("div", "ac-head");
+      head.appendChild(el("span", "ac-title", currentLang === "en" ? "@ Reference File / Context" : "@ 引用文件与上下文"));
+      head.appendChild(el("span", "ac-count mono", `${cands.length}`));
+      menu.appendChild(head);
+
+      const listBox = el("div", "ac-list");
+      cands.forEach((cand, i) => {
+        const isAct = i === slashIdx;
+        const b = el("button", "slash-item mention-item" + (isAct ? " active" : ""));
+        b.type = "button";
+        b.setAttribute("role", "option");
+        b.setAttribute("aria-selected", isAct ? "true" : "false");
+        b.appendChild(el("span", `m-ext-badge mono ${cand.cls || "ext-file"}`, cand.tag || "@"));
+        const nameEl = el("span", "m-file-name mono");
+        nameEl.innerHTML = _hlMatch(cand.label, freshTok.query);
+        b.appendChild(nameEl);
+        if (cand.sub) {
+          const subEl = el("span", "s-desc mono");
+          subEl.innerHTML = _hlMatch(cand.sub, freshTok.query);
+          b.appendChild(subEl);
+        }
+        b.onmouseenter = () => {
+          if (slashIdx === i) return;
+          slashIdx = i;
+          listBox.querySelectorAll(".slash-item").forEach((n, j) => n.classList.toggle("active", j === slashIdx));
+        };
+        b.onclick = () => _applyMentionSelection(cand);
+        listBox.appendChild(b);
+      });
+      menu.appendChild(listBox);
+
+      const foot = el("div", "ac-foot");
+      foot.innerHTML = currentLang === "en"
+        ? "<span><kbd>↑↓</kbd> Select</span><span><kbd>Tab</kbd>/<kbd>Enter</kbd> Insert</span><span><kbd>Esc</kbd> Close</span>"
+        : "<span><kbd>↑↓</kbd> 选择</span><span><kbd>Tab</kbd>/<kbd>Enter</kbd> 引用</span><span><kbd>Esc</kbd> 收起</span>";
+      menu.appendChild(foot);
+
+      menu.classList.remove("hidden");
+      const activeItem = listBox.querySelector(".slash-item.active");
+      if (activeItem && typeof activeItem.scrollIntoView === "function") activeItem.scrollIntoView({ block: "nearest" });
+    };
+
+    // Instant render from cache, then refresh asynchronously if cache cold or deep query
+    renderMentionList(_mentionFilesCache.ws === (activeWorkspace || "__default__") ? _mentionFilesCache.files : []);
+    clearTimeout(_mentionFetchTimer);
+    _mentionFetchTimer = setTimeout(async () => {
+      const files = await _ensureMentionFiles(mTok.query.length >= 2 ? mTok.query : "");
+      renderMentionList(files);
+    }, _mentionFilesCache.files.length ? 120 : 0);
+    return;
+  }
+
+  hideSlashMenu();
 }
 
 // ---------- queued messages & composer ----------
@@ -6333,6 +7133,7 @@ function selectConversation(id, workspace, fresh = false) {
   input.style.height = "auto";
   if (input.value) input.style.height = Math.min(input.scrollHeight, 220) + "px";
   renderAttachments();
+  if (typeof updateComposerTokens === "function") updateComposerTokens();
   renderQueueTray();
   if (typeof clearNextStepSuggestions === "function") clearNextStepSuggestions();
   if (typeof updateTopSessionTitle === "function") updateTopSessionTitle();
@@ -6480,6 +7281,7 @@ function submit({ modeOverride = null, fromStopButton = false } = {}) {
     const q = text.replace(/^\/btw\s*/i, "").trim();
     const atts = attachments.slice();
     $("input").value = ""; $("input").style.height = "auto";
+    if (typeof updateComposerTokens === "function") updateComposerTokens();
     attachments = []; renderAttachments();
     saveDraft();
     updateQueueSendBtn();
@@ -6496,6 +7298,7 @@ function submit({ modeOverride = null, fromStopButton = false } = {}) {
     item.draftText = $("input").value;
   } else clearTimeout(draftTimer);
   $("input").value = ""; $("input").style.height = "auto"; attachments = []; renderAttachments();
+  if (typeof updateComposerTokens === "function") updateComposerTokens();
   if (busy) saveDraft();
   updateQueueSendBtn();
 
@@ -6546,9 +7349,18 @@ $("input").addEventListener("input", (e) => {
   e.target.style.height = "auto";
   e.target.style.height = Math.min(e.target.scrollHeight, 220) + "px";
   slashIdx = 0; renderSlashMenu();
+  updateComposerTokens();
   updateQueueSendBtn();
   clearTimeout(draftTimer);
   draftTimer = setTimeout(saveDraft, 250);
+});
+$("input").addEventListener("keyup", (e) => {
+  if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) {
+    renderSlashMenu();
+  }
+});
+$("input").addEventListener("click", () => {
+  renderSlashMenu();
 });
 $("btw-input")?.addEventListener("input", (e) => {
   e.target.style.height = "auto";
@@ -10476,12 +11288,19 @@ function ensureChatSearchBar() {
   return bar;
 }
 
-function openChatSearch() {
+function openChatSearch(initialQuery = "") {
   const bar = ensureChatSearchBar();
   if (!bar) return;
   bar.classList.remove("hidden");
   const inp = $("chat-search-input");
-  if (inp) { inp.focus(); inp.select(); }
+  if (inp) {
+    if (typeof initialQuery === "string" && initialQuery.trim()) {
+      inp.value = initialQuery.trim();
+      runChatSearch();
+    }
+    inp.focus();
+    inp.select();
+  }
 }
 
 function closeChatSearch() {
@@ -11931,6 +12750,16 @@ async function refreshAutonomyInbox({ silent = false } = {}) {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ id: prop.id, key: prop.key }),
+          }).catch(() => {});
+          refreshAutonomyInbox({ silent: false });
+        };
+        acts.append(okBtn, skipBtn);
+        item.appendChild(acts);
+        sec.appendChild(item);
+      });
+      body.appendChild(sec);
+    }
+
     if (!body.children.length) {
       body.appendChild(el("div", "muted", "暂无待处理审批、经验建议、运行中目标或告警"));
     }
