@@ -2193,6 +2193,83 @@ sup.plan-hl-tag.submitted {
   display: flex; flex-direction: column; gap: 11px;
   animation: plan-fade-in .15s ease;
 }
+
+/* Claude Code-style interactive ExitPlanMode approval card */
+.pa-card {
+  margin: 10px 0 14px;
+  padding: 14px 16px;
+  border-radius: 13px;
+  border: 1px solid color-mix(in srgb, var(--accent) 48%, var(--border));
+  background: var(--panel);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, .06);
+  display: flex; flex-direction: column; gap: 10px;
+  animation: plan-fade-in .15s ease;
+}
+.pa-card.is-resolved {
+  padding: 10px 14px;
+  border-color: var(--border);
+  box-shadow: none;
+  opacity: .92;
+}
+.pa-head {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.pa-badge {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 9px; border-radius: 999px;
+  font-size: 11px; font-weight: 600;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+}
+.pa-badge.is-approved {
+  color: #16a34a;
+  background: rgba(22, 163, 74, .10);
+  border-color: rgba(22, 163, 74, .28);
+}
+.pa-badge.is-revise {
+  color: #d97706;
+  background: rgba(217, 119, 6, .10);
+  border-color: rgba(217, 119, 6, .28);
+}
+.pa-title { font-size: 14px; font-weight: 600; color: var(--fg); }
+.pa-title-sm { font-size: 12.5px; color: var(--muted); }
+.pa-summary {
+  font-size: 12.5px; color: var(--muted); line-height: 1.5;
+  padding: 6px 10px; border-radius: 8px;
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
+}
+.pa-body {
+  max-height: 360px; overflow-y: auto;
+  padding: 10px 12px; border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  font-size: 13px; line-height: 1.55;
+}
+.pa-revise-box { display: flex; flex-direction: column; gap: 6px; }
+.pa-revise-ta {
+  width: 100%; resize: vertical;
+  padding: 8px 10px; border-radius: 8px;
+  border: 1px solid var(--border); background: var(--bg); color: var(--fg);
+  font: inherit; font-size: 13px;
+}
+.pa-revise-ta:focus { outline: none; border-color: var(--accent); }
+.pa-foot {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; flex-wrap: wrap; padding-top: 2px;
+}
+.pa-foot-left, .pa-foot-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.pa-mode-sel {
+  height: 30px; padding: 0 8px; border-radius: 8px;
+  border: 1px solid var(--border); background: var(--bg); color: var(--fg);
+  font-size: 11.5px; font-weight: 600; cursor: pointer;
+}
+.pa-resolved-note { font-size: 12px; color: var(--muted); }
+@keyframes mode-chip-pulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 45%, transparent); }
+  100% { box-shadow: 0 0 0 8px transparent; }
+}
+.mode-chip.is-pulsing { animation: mode-chip-pulse .6s ease-out; }
 .uq-card.resolved {
   padding: 10px 14px;
   gap: 8px;

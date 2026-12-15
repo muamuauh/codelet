@@ -1670,7 +1670,8 @@ globalThis._bucketBuffer = null; // { sid, gen, events: [] } while async loadBuc
 const _LIVE_STREAM_TYPES = new Set([
   "text_delta", "stream_end", "text_block", "reasoning_delta",
   "tool_start", "tool_result", "phase", "turn_done", "turn_cancelled",
-  "turn_policy", "checkpoint", "external_prompt", "plan", "error",
+  "turn_policy", "mode_changed", "plan_approval_request", "plan_approval_resolved",
+  "checkpoint", "external_prompt", "plan", "error",
 ]);
 
 // ---------- incoming WS frames ----------
@@ -1934,9 +1935,26 @@ function render(ev) {
       if (typeof attachInlineCheckpoint === "function") attachInlineCheckpoint(ev.checkpoint || ev);
       return;
     }
+    case "mode_changed": {
+      const m = String(ev.mode || "").trim().toLowerCase();
+      if (m && MODE_ICONS[m]) {
+        updateModeUI(m);
+        const chip = $("mode-chip");
+        if (chip) {
+          chip.classList.remove("is-pulsing");
+          void chip.offsetWidth;
+          chip.classList.add("is-pulsing");
+          setTimeout(() => chip.classList.remove("is-pulsing"), 700);
+        }
+      }
+      return;
+    }
     case "user_question": setTurnPhase("waiting"); return showUserQuestion(ev);
     case "user_question_resolved": if (busy) setTurnPhase("tools"); return onUserQuestionResolved(ev);
     case "question_expired": return onQuestionExpired(ev);
+    case "plan_approval_request": setTurnPhase("waiting"); return showPlanApprovalCard(ev);
+    case "plan_approval_resolved": if (busy) setTurnPhase("tools"); return onPlanApprovalResolved(ev);
+    case "plan_approval_expired": return onPlanApprovalExpired(ev);
     case "pong": return;
     case "telemetry": return onTelemetry(ev);
     case "turn_cancelled":
@@ -7416,6 +7434,28 @@ document.addEventListener("keydown", (e) => {
     $("approve")?.click();
     return;
   }
+  if (e.shiftKey && e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    const blockingOpen = ["confirm-modal", "modal", "settings-modal", "cmd-modal"].some(
+      (id) => $(id) && !$(id).classList.contains("hidden")
+    );
+    if (!blockingOpen) {
+      e.preventDefault();
+      const order = ["auto", "plan", "normal", "ask"];
+      const idx = order.indexOf(activeMode);
+      const next = order[(idx + 1) % order.length];
+      closeModeMenu();
+      updateModeUI(next);
+      send({ type: "set_mode", mode: next });
+      const chip = $("mode-chip");
+      if (chip) {
+        chip.classList.remove("is-pulsing");
+        void chip.offsetWidth;
+        chip.classList.add("is-pulsing");
+        setTimeout(() => chip.classList.remove("is-pulsing"), 650);
+      }
+      return;
+    }
+  }
   if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === "]" || e.key === "[") && isInspectorOpen() && openInspectorTabs.length > 1) {
     e.preventDefault();
     const curIdx = Math.max(0, openInspectorTabs.indexOf(activeInspectorTab));
@@ -10753,8 +10793,15 @@ function showUserQuestion(ev) {
     const st = states[activeIdx];
     const answeredCount = questions.filter((_, i) => isAnswered(i)).length;
 
+    const isPlanMode = activeMode === "plan";
     const head = el("div", "uq-head");
-    head.appendChild(el("span", "uq-badge", isEn ? "Clarify before planning" : "生成计划前请确认"));
+    head.appendChild(el(
+      "span",
+      "uq-badge",
+      isPlanMode
+        ? (isEn ? "Clarify before planning" : "生成计划前请确认")
+        : (isEn ? "Confirm before executing" : "执行前请确认")
+    ));
     head.appendChild(el(
       "span",
       "uq-progress mono",
@@ -10861,7 +10908,13 @@ function showUserQuestion(ev) {
       nextBtn.onclick = () => { activeIdx += 1; renderBody(); };
       rightActs.appendChild(nextBtn);
     } else {
-      const subBtn = el("button", "plan-btn primary", isEn ? "Submit & Generate Plan" : "确认选择并生成计划");
+      const subBtn = el(
+        "button",
+        "plan-btn primary",
+        isPlanMode
+          ? (isEn ? "Submit & Generate Plan" : "确认选择并生成计划")
+          : (isEn ? "Confirm & Execute" : "确认并继续执行")
+      );
       subBtn.type = "button";
       subBtn.onclick = () => submitAnswers(false);
       rightActs.appendChild(subBtn);
@@ -10907,6 +10960,202 @@ function onQuestionExpired(ev) {
     currentLang === "en"
       ? "Connection was interrupted while waiting for your selection; the previous turn ended. Please resend to continue."
       : "等待选择期间连接曾断开，原等待中的提问已失效。请重新发送或继续对话。",
+    "warn"
+  );
+}
+
+// ---------- Claude Code-style interactive ExitPlanMode approval card ----------
+const activePlanApprovalCards = new Map();
+
+function showPlanApprovalCard(ev) {
+  const reqId = String(ev.id || "");
+  const title = String(ev.title || (currentLang === "en" ? "Implementation Plan" : "实施方案"));
+  const planMd = String(ev.plan || "");
+  const summary = String(ev.summary || "");
+  const version = Number(ev.version || 1);
+  const targetMode = ["auto", "normal", "ask"].includes(String(ev.target_mode || "").toLowerCase())
+    ? String(ev.target_mode).toLowerCase()
+    : "auto";
+  const isEn = currentLang === "en";
+
+  const card = el("div", "pa-card");
+  card.dataset.reqId = reqId;
+  if (current && current.el) {
+    current.el.appendChild(card);
+  } else {
+    transcript.appendChild(card);
+  }
+
+  let submitted = false;
+  let revising = false;
+  let feedbackText = "";
+  let chosenTarget = targetMode;
+
+  function renderResolved(decision, fb, modeUsed) {
+    submitted = true;
+    card.classList.add("is-resolved");
+    card.innerHTML = "";
+    const head = el("div", "pa-head");
+    const badgeCls = decision === "approve" ? "pa-badge is-approved" : (decision === "revise" ? "pa-badge is-revise" : "pa-badge");
+    const badgeTxt = decision === "approve"
+      ? (isEn ? `✓ Plan v${version} approved · ${modeUsed.toUpperCase()}` : `✓ 方案 v${version} 已批准 · 切至 ${modeUsed.toUpperCase()} 执行`)
+      : decision === "revise"
+        ? (isEn ? `✎ Revision requested (v${version})` : `✎ 已退回修订方案（v${version}）`)
+        : (isEn ? `Staying in PLAN mode (v${version})` : `暂不执行，留在 Plan 模式（v${version}）`);
+    head.appendChild(el("span", badgeCls, badgeTxt));
+    head.appendChild(el("span", "pa-title-sm", title));
+    card.appendChild(head);
+    if (fb) {
+      card.appendChild(el("div", "pa-resolved-note", (isEn ? "Note: " : "意见：") + fb));
+    }
+  }
+
+  function submitDecision(decision) {
+    if (submitted) return;
+    const fb = feedbackText.trim();
+    renderResolved(decision, fb, chosenTarget);
+    activePlanApprovalCards.delete(reqId);
+    const payload = {
+      type: "plan_approval_response",
+      id: reqId,
+      decision,
+      target_mode: chosenTarget,
+      feedback: fb,
+    };
+    const sent = send(payload);
+    if (!sent) {
+      workspaceFetch(`/api/plan-approvals/${encodeURIComponent(reqId)}/respond`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ decision, target_mode: chosenTarget, feedback: fb }),
+      })
+        .then((r) => {
+          if (r.status === 404) onPlanApprovalExpired({ id: reqId });
+        })
+        .catch(() => onPlanApprovalExpired({ id: reqId }));
+    }
+    if (atBottom()) scroll();
+  }
+
+  function renderBody() {
+    if (submitted) return;
+    card.innerHTML = "";
+
+    const head = el("div", "pa-head");
+    head.appendChild(el("span", "pa-badge", isEn ? `Plan Ready · v${version}` : `方案待审批 · v${version}`));
+    head.appendChild(el("span", "pa-title", title));
+    card.appendChild(head);
+
+    if (summary) {
+      card.appendChild(el("div", "pa-summary", summary));
+    }
+
+    const body = el("div", "pa-body md");
+    body.innerHTML = renderMarkdown(planMd);
+    card.appendChild(body);
+
+    if (revising) {
+      const revBox = el("div", "pa-revise-box");
+      const ta = el("textarea", "pa-revise-ta");
+      ta.rows = 2;
+      ta.placeholder = isEn ? "Describe what to adjust in the plan..." : "输入你希望调整的地方（Enter 提交修订）…";
+      ta.value = feedbackText;
+      ta.oninput = () => { feedbackText = ta.value; };
+      ta.onkeydown = (e) => {
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          submitDecision("revise");
+        }
+      };
+      revBox.appendChild(ta);
+      card.appendChild(revBox);
+      setTimeout(() => ta.focus(), 0);
+    }
+
+    const foot = el("div", "pa-foot");
+    const leftActs = el("div", "pa-foot-left");
+    const stayBtn = el("button", "plan-btn ghost", isEn ? "Keep in Plan" : "暂不执行");
+    stayBtn.type = "button";
+    stayBtn.onclick = () => submitDecision("reject");
+    leftActs.appendChild(stayBtn);
+
+    const revBtn = el("button", "plan-btn", revising ? (isEn ? "Send Revision" : "发送修改意见") : (isEn ? "Request Changes" : "提修改意见"));
+    revBtn.type = "button";
+    revBtn.onclick = () => {
+      if (!revising) {
+        revising = true;
+        renderBody();
+      } else {
+        submitDecision("revise");
+      }
+    };
+    leftActs.appendChild(revBtn);
+
+    const rightActs = el("div", "pa-foot-right");
+    const modeSel = el("select", "pa-mode-sel");
+    modeSel.title = isEn ? "Mode after approval" : "批准后切换至模式";
+    [
+      { v: "auto", l: "AUTO" },
+      { v: "normal", l: "NORMAL" },
+      { v: "ask", l: "ASK" },
+    ].forEach((opt) => {
+      const o = el("option", null, opt.l);
+      o.value = opt.v;
+      if (opt.v === chosenTarget) o.selected = true;
+      modeSel.appendChild(o);
+    });
+    modeSel.onchange = () => { chosenTarget = modeSel.value; };
+    rightActs.appendChild(modeSel);
+
+    const approveBtn = el(
+      "button",
+      "plan-btn primary",
+      isEn ? "Approve & Execute Now" : "批准并立即执行"
+    );
+    approveBtn.type = "button";
+    approveBtn.onclick = () => submitDecision("approve");
+    rightActs.appendChild(approveBtn);
+
+    foot.appendChild(leftActs);
+    foot.appendChild(rightActs);
+    card.appendChild(foot);
+  }
+
+  activePlanApprovalCards.set(reqId, {
+    card,
+    resolveUI: () => { if (!submitted) renderResolved("reject", "", chosenTarget); },
+  });
+  renderBody();
+  scroll(true);
+}
+
+function onPlanApprovalResolved(ev) {
+  const entry = activePlanApprovalCards.get(String(ev.id || ""));
+  if (entry) {
+    entry.resolveUI();
+    activePlanApprovalCards.delete(String(ev.id || ""));
+  }
+}
+
+function onPlanApprovalExpired(ev) {
+  const reqId = String((ev && ev.id) || "");
+  activePlanApprovalCards.delete(reqId);
+  if (current) {
+    const card = current._openTools?.finish({ name: "exit_plan_mode" });
+    if (card) {
+      card.classList.remove("is-running");
+      const badge = card.querySelector(".badge");
+      if (badge) { badge.className = "badge err"; badge.textContent = "expired"; }
+    }
+    flushAssistantMarkdown(current);
+    finalizeAssistantTurn(current, { cancelled: true });
+    current = null;
+  }
+  setBusy(false);
+  pushNotice(
+    currentLang === "en"
+      ? "Connection was interrupted while waiting for plan approval; please resend to continue."
+      : "等待方案审批期间连接曾断开，原审批卡片已失效。请重新发送或继续对话。",
     "warn"
   );
 }
