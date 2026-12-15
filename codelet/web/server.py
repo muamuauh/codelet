@@ -5271,57 +5271,214 @@ def create_app(
         ".venv", "venv", ".mypy_cache", ".ruff_cache", "dist", "build",
         "backend-dist", ".next", ".nuxt", "target", ".tox", "ui-results",
     })
+    _MENTION_SAFE_ENV_NAMES = frozenset({".env.example", ".env.sample", ".env.template"})
+
+    def _is_mention_excluded_file(fname: str) -> bool:
+        low = fname.lower()
+        if low in _MENTION_SAFE_ENV_NAMES:
+            return False
+        if low == ".env" or low.startswith(".env."):
+            return True
+        if low == "secrets.dpapi.json" or ("secret" in low and low.endswith(".json")):
+            return True
+        return low.endswith((".pyc", ".pyo", ".lock", ".pem", ".key", ".p12", ".pfx"))
+
+    def _fuzzy_match_score(needle: str, low_name: str, low_path: str) -> int | None:
+        if low_name.startswith(needle):
+            return 0
+        if needle in low_name:
+            return 1
+        if needle in low_path:
+            return 2
+        # Multi-token or subsequence match (e.g. "ops/tr" -> ".codelet/plugins/quant-ops/trends.py")
+        tokens = [t for t in re.split(r"[\s/_-]+", needle) if t]
+        if len(tokens) > 1 and all(t in low_path for t in tokens):
+            return 3
+        if len(needle) >= 2:
+            it = iter(low_path)
+            if all(ch in it for ch in needle):
+                return 4
+        return None
+
+    def _collect_workspace_entries(root: Path) -> tuple[list[str], list[str]]:
+        """Collect relative file paths and directory paths across the whole workspace.
+
+        Uses `git ls-files` first (fast, respects `.gitignore`, avoids huge `data/`
+        or cache dirs starving source files), plus `.codelet/plugins` and `.codelet/skills`
+        even if gitignored; falls back to breadth-first traversal for non-git workspaces.
+        """
+        from collections import deque
+
+        files: list[str] = []
+        seen_files: set[str] = set()
+        dirs_set: set[str] = set()
+
+        def _add_file(rel: str) -> None:
+            rel = rel.replace("\\", "/")
+            while rel.startswith("./"):
+                rel = rel[2:]
+            rel = rel.lstrip("/")
+            if not rel or rel in seen_files:
+                return
+            parts = rel.split("/")
+            if any(p in _MENTION_SKIP_DIRS or p.endswith(".egg-info") for p in parts[:-1]):
+                return
+            if _is_mention_excluded_file(parts[-1]):
+                return
+            seen_files.add(rel)
+            files.append(rel)
+            cur = ""
+            for p in parts[:-1]:
+                cur = f"{cur}/{p}" if cur else p
+                dirs_set.add(cur)
+
+        used_git = False
+        if (root / ".git").exists():
+            try:
+                proc = subprocess.run(
+                    ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+                    cwd=str(root),
+                    capture_output=True,
+                    timeout=2.5,
+                )
+                if proc.returncode == 0 and proc.stdout:
+                    used_git = True
+                    for raw in proc.stdout.split(b"\x00"):
+                        if not raw:
+                            continue
+                        try:
+                            rel = raw.decode("utf-8", errors="surrogateescape")
+                        except Exception:
+                            continue
+                        _add_file(rel)
+                        if len(files) >= 15_000:
+                            break
+            except Exception:
+                used_git = False
+
+        if used_git:
+            # Always include project-local `.codelet/plugins` & `.codelet/skills` even if gitignored.
+            for extra_sub in (".codelet/plugins", ".codelet/skills"):
+                sub_root = root / extra_sub
+                if sub_root.is_dir():
+                    for dirpath, dirnames, filenames in os.walk(sub_root):
+                        dirnames[:] = sorted(
+                            d for d in dirnames
+                            if d not in _MENTION_SKIP_DIRS and not d.endswith(".egg-info")
+                        )
+                        rel_d = os.path.relpath(dirpath, root).replace("\\", "/")
+                        for fn in filenames:
+                            _add_file(f"{rel_d}/{fn}")
+        else:
+            # Breadth-first scan so a single huge folder never starves sibling directories.
+            q_dirs: deque[Path] = deque([root])
+            scanned = 0
+            while q_dirs and scanned < 15_000:
+                cur_dir = q_dirs.popleft()
+                rel_dir = os.path.relpath(cur_dir, root).replace("\\", "/")
+                if rel_dir == ".":
+                    rel_dir = ""
+                try:
+                    entries = sorted(os.scandir(cur_dir), key=lambda e: e.name.lower())
+                except OSError:
+                    continue
+                dir_file_count = 0
+                for ent in entries:
+                    name = ent.name
+                    try:
+                        if ent.is_dir(follow_symlinks=False):
+                            if name in _MENTION_SKIP_DIRS or name.endswith(".egg-info"):
+                                continue
+                            child_rel = f"{rel_dir}/{name}" if rel_dir else name
+                            dirs_set.add(child_rel)
+                            q_dirs.append(Path(ent.path))
+                        elif ent.is_file(follow_symlinks=False):
+                            dir_file_count += 1
+                            if dir_file_count > 400:
+                                continue
+                            scanned += 1
+                            rel_p = f"{rel_dir}/{name}" if rel_dir else name
+                            _add_file(rel_p)
+                            if scanned >= 15_000:
+                                break
+                    except OSError:
+                        continue
+
+        return files, sorted(dirs_set, key=lambda d: (d.count("/"), d.lower()))
 
     @app.get("/api/workspace/files")
     def api_workspace_files(
         request: Request,
         q: str = "",
-        limit: int = 30,
+        limit: int = 60,
         workspace: str | None = None,
     ) -> dict[str, Any]:
         ws = (workspace or "").strip() or _active_workspace_for_api()
         root = Path(ws).expanduser().resolve()
         if not root.is_dir():
-            return {"ok": True, "workspace": str(root), "files": []}
+            return {"ok": True, "workspace": str(root), "files": [], "total": 0}
         needle = (q or "").strip().lower().replace("\\", "/")
-        cap = max(1, min(80, int(limit or 30)))
-        scanned = 0
-        matches: list[tuple[int, int, str, bool]] = []
-        try:
-            for dirpath, dirnames, filenames in os.walk(root):
-                dirnames[:] = sorted(
-                    d for d in dirnames
-                    if d not in _MENTION_SKIP_DIRS and not d.endswith(".egg-info")
-                )
-                rel_dir = os.path.relpath(dirpath, root).replace("\\", "/")
-                if rel_dir == ".":
-                    rel_dir = ""
-                for fname in filenames:
-                    scanned += 1
-                    if scanned > 3000:
-                        break
-                    if fname in (".env", "secrets.dpapi.json") or fname.endswith((".pyc", ".pyo", ".lock")):
-                        continue
-                    rel_path = f"{rel_dir}/{fname}" if rel_dir else fname
-                    low_path = rel_path.lower()
-                    low_name = fname.lower()
-                    if needle:
-                        if low_name.startswith(needle):
-                            score = 0
-                        elif needle in low_name:
-                            score = 1
-                        elif needle in low_path:
-                            score = 2
-                        else:
-                            continue
-                    else:
-                        score = 0 if not rel_dir else 1
-                    matches.append((score, rel_path.count("/"), rel_path, False))
-                if scanned > 3000:
-                    break
-        except OSError:
-            pass
-        matches.sort(key=lambda item: (item[0], item[1], item[2].lower()))
+        cap = max(1, min(200, int(limit or 60)))
+        all_files, all_dirs = _collect_workspace_entries(root)
+
+        # (score, sub_rank, rel_path, is_dir)
+        matches: list[tuple[int, float, str, bool]] = []
+        if needle:
+            # Directory prefix browsing (e.g. "tests/" or ".codelet/plugins/")
+            if needle.endswith("/"):
+                prefix = needle
+                for d in all_dirs:
+                    dl = d.lower() + "/"
+                    if dl.startswith(prefix) and dl != prefix:
+                        rest = dl[len(prefix):].rstrip("/")
+                        if "/" not in rest:
+                            matches.append((0, 0.0, d, True))
+                for rel_path in all_files:
+                    lp = rel_path.lower()
+                    if lp.startswith(prefix):
+                        rest = lp[len(prefix):]
+                        depth = rest.count("/")
+                        matches.append((1 if depth == 0 else 2, float(depth), rel_path, False))
+            else:
+                for d in all_dirs:
+                    low_d = d.lower()
+                    low_name = d.rsplit("/", 1)[-1].lower()
+                    sc = _fuzzy_match_score(needle, low_name, low_d)
+                    if sc is not None:
+                        matches.append((sc, float(d.count("/")) + 0.5, d, True))
+                for rel_path in all_files:
+                    low_p = rel_path.lower()
+                    low_name = rel_path.rsplit("/", 1)[-1].lower()
+                    sc = _fuzzy_match_score(needle, low_name, low_p)
+                    if sc is not None:
+                        matches.append((sc, float(rel_path.count("/")), rel_path, False))
+            matches.sort(key=lambda item: (item[0], item[1], item[2].lower()))
+        else:
+            # Empty query: surface top-level directories for quick drill-down AND
+            # recently modified files balanced across directories (so a data folder
+            # with hundreds of fresh CSVs never crowds out root/source/plugin files).
+            top_dirs = [d for d in all_dirs if "/" not in d]
+            for d in top_dirs[:20]:
+                matches.append((0, 0.0, d, True))
+            file_mtimes: list[tuple[float, str]] = []
+            for rel_path in all_files[:4000]:
+                try:
+                    mt = (root / rel_path).stat().st_mtime
+                except OSError:
+                    mt = 0.0
+                file_mtimes.append((mt, rel_path))
+            file_mtimes.sort(key=lambda pair: (-pair[0], pair[1].lower()))
+            dir_counts: dict[str, int] = {}
+            for idx, (_, rel_path) in enumerate(file_mtimes):
+                parent_dir = rel_path.rsplit("/", 1)[0] if "/" in rel_path else ""
+                cnt = dir_counts.get(parent_dir, 0)
+                dir_counts[parent_dir] = cnt + 1
+                # First 6 most-recent files per directory sit in tier 1; overflow goes to tier 2.
+                tier = 1 if cnt < 6 else 2
+                matches.append((tier, float(idx), rel_path, False))
+            matches.sort(key=lambda item: (item[0], item[1], item[2].lower()))
+
+        total_matches = len(matches)
         out = []
         for _, _, rel_path, is_dir in matches[:cap]:
             p_obj = Path(rel_path)
@@ -5329,13 +5486,13 @@ def create_app(
             if parent == ".":
                 parent = ""
             out.append({
-                "path": rel_path,
-                "name": p_obj.name,
+                "path": f"{rel_path}/" if is_dir else rel_path,
+                "name": f"{p_obj.name}/" if is_dir else p_obj.name,
                 "dir": parent,
-                "ext": p_obj.suffix.lstrip(".").lower(),
+                "ext": "" if is_dir else p_obj.suffix.lstrip(".").lower(),
                 "is_dir": is_dir,
             })
-        return {"ok": True, "workspace": str(root), "files": out}
+        return {"ok": True, "workspace": str(root), "files": out, "total": total_matches}
 
     @app.get("/api/tools")
     def api_tools(request: Request) -> list[dict[str, str]]:
