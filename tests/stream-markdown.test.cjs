@@ -103,3 +103,47 @@ test("cockpit distinguishes zero from unknown and explains previous long misses"
   assert.match(ctx.cacheSummary(cache, false), /最近 0%.*4096.*2 次.*压缩/);
   assert.match(ctx.cacheSummary(cache, true), /Latest 0%.*compacted/);
 });
+
+test("classifies ASCII/Unicode diagrams vs long plain prose vs normal code", () => {
+  const fence = "\x60".repeat(3);
+  const diagramMd = [
+    fence + "text",
+    "[  总资产  |  现金占比  |  持仓数  ]",
+    "────────────────────── (+5.0%)",
+    "        ■",
+    "════════ 0% ══════════",
+    "  +$12.8k  -$31.7k   $0     $0",
+    "  12/02    12/08    12/11  12/14",
+    fence,
+  ].join("\n");
+  const diagramHtml = ctx.renderMarkdown(diagramMd);
+  assert.match(diagramHtml, /<div class="code-block is-diagram">/);
+  assert.match(diagramHtml, /class="code-fit"/);
+  assert.match(diagramHtml, /class="code-zoom"/);
+  assert.doesNotMatch(diagramHtml, /code-block is-diagram[^"]*wrapped/);
+
+  const proseMd = [
+    fence + "text",
+    "这是一段非常长的普通纯文本说明内容，没有任何框线符号或者多列空格对齐，默认应该自动开启换行避免横向拖动滚动条。",
+    fence,
+  ].join("\n");
+  const proseHtml = ctx.renderMarkdown(proseMd);
+  assert.match(proseHtml, /<div class="code-block is-text-prose wrapped">/);
+  assert.match(proseHtml, /class="code-wrap active"/);
+  assert.doesNotMatch(proseHtml, /class="code-fit"/);
+
+  const asciiFlowMd = [
+    fence,
+    "+--------+     +--------+",
+    "| Client | --> | Server |",
+    "+--------+     +--------+",
+    fence,
+  ].join("\n");
+  assert.match(ctx.renderMarkdown(asciiFlowMd), /<div class="code-block is-diagram">/);
+
+  // Regular language code blocks keep standard code-block class and no Fit button
+  const pyHtml = ctx.renderMarkdown(fence + "python\nprint('─' * 20)\n" + fence);
+  assert.match(pyHtml, /<div class="code-block">/);
+  assert.doesNotMatch(pyHtml, /is-diagram/);
+  assert.doesNotMatch(pyHtml, /class="code-fit"/);
+});

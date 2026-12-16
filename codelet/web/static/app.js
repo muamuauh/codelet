@@ -822,6 +822,72 @@ function _dedentCodeLine(line, maxIndent) {
   }
   return removed > 0 ? line.slice(removed) : line;
 }
+const _SVG_CODE_ZOOM = `<svg class="ic" viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>`;
+
+function _displayLineWidth(line) {
+  let w = 0;
+  for (let i = 0; i < line.length; i++) {
+    const cp = line.charCodeAt(i);
+    if (
+      (cp >= 0x1100 && cp <= 0x115f) ||
+      (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
+      (cp >= 0xac00 && cp <= 0xd7a3) ||
+      (cp >= 0xf900 && cp <= 0xfaff) ||
+      (cp >= 0xfe10 && cp <= 0xfe6f) ||
+      (cp >= 0xff00 && cp <= 0xff60) ||
+      (cp >= 0xffe0 && cp <= 0xffe6)
+    ) {
+      w += 2;
+    } else {
+      w += 1;
+    }
+  }
+  return w;
+}
+
+function _classifyCodeBlock(code, lang) {
+  const l = String(lang || "").trim().toLowerCase();
+  if (/^(ascii|art|diagram|wireframe|tree|box)$/.test(l)) return "diagram";
+  const isPlain = !l || /^(text|txt|plain|plaintext|none|output|log)$/.test(l);
+  if (!isPlain) return "code";
+  const src = String(code || "");
+  if (!src.trim()) return "code";
+  const nonEmpty = src.split("\n").filter((s) => s.trim().length > 0);
+  if (!nonEmpty.length) return "code";
+
+  // Box-drawing, block elements, geometric chart shapes (─ ═ │ ┌ ┐ └ ┘ ■ █ ▀ ▄)
+  if (/[\u2500-\u257F\u2580-\u259F\u25A0-\u25FF]/.test(src)) {
+    return "diagram";
+  }
+  let asciiArtLines = 0;
+  let alignedColLines = 0;
+  let pipeColLines = 0;
+  let maxCols = 0;
+  for (const line of nonEmpty) {
+    const w = _displayLineWidth(line);
+    if (w > maxCols) maxCols = w;
+    if (/(?:\+[-=]{2,}\+|[-=]{5,}|[-=]{2,}>|<[-=]{2,}|^\s*\|.*\|\s*$)/.test(line)) {
+      asciiArtLines++;
+    }
+    if (/\S[ ]{2,}\S/.test(line)) {
+      alignedColLines++;
+    }
+    if (/\s\|\s/.test(line)) {
+      pipeColLines++;
+    }
+  }
+  if (asciiArtLines >= 2 || (asciiArtLines >= 1 && (alignedColLines >= 1 || pipeColLines >= 1))) {
+    return "diagram";
+  }
+  if ((alignedColLines >= 2 || pipeColLines >= 2) && nonEmpty.length >= 2 && maxCols <= 120) {
+    return "diagram";
+  }
+  if (maxCols >= 72 && l !== "log" && l !== "output") {
+    return "prose";
+  }
+  return "code";
+}
+
 function _extractFencedBlocks(md, blocks) {
   const rawLines = String(md).replace(/\r\n/g, "\n").split("\n");
   const outLines = [];
@@ -847,11 +913,21 @@ function _extractFencedBlocks(md, blocks) {
     const idx = blocks.length;
     const lineCount = code ? code.split("\n").length : 0;
     const isLong = lineCount > 25;
+    const blockKind = _classifyCodeBlock(code, open.lang);
+    const clsList = ["code-block"];
+    if (blockKind === "diagram") clsList.push("is-diagram");
+    else if (blockKind === "prose") clsList.push("is-text-prose", "wrapped");
+    if (isLong) clsList.push("collapsible");
+    const fitBtnHtml = blockKind === "diagram"
+      ? `<button class="code-fit" type="button" title="按容器宽度等比缩放，完整显示示意图">Fit</button>`
+      : "";
     blocks.push(
-      `<div class="code-block${isLong ? " collapsible" : ""}"><div class="code-head">` +
+      `<div class="${clsList.join(" ")}"><div class="code-head">` +
       `<span class="code-lang">${escHtml(open.lang || "text")}${lineCount > 1 ? `<span class="code-lines">${lineCount}L</span>` : ""}</span>` +
       `<div class="code-head-acts">` +
-      `<button class="code-wrap" type="button" title="切换自动换行">Wrap</button>` +
+      fitBtnHtml +
+      `<button class="code-wrap${blockKind === "prose" ? " active" : ""}" type="button" title="切换自动换行">Wrap</button>` +
+      `<button class="code-zoom" type="button" title="在大窗口中查看">${_SVG_CODE_ZOOM}</button>` +
       `<button class="code-copy" type="button">${SVG_COPY}<span>Copy</span></button></div></div>` +
       `<pre><code>${highlightCode(code, open.lang)}</code></pre>` +
       (isLong ? `<button class="code-expand-btn" type="button" data-lines="${lineCount}">展开全部 (${lineCount} 行)</button>` : "") +
@@ -958,7 +1034,9 @@ function advanceMarkdown(state, text) {
   state.scanned = text.length;
 }
 function wireCodeCopies(container) {
-  if (!container || container._codeCopyDelegated) return;
+  if (!container) return;
+  scheduleEnhanceCodeBlocks(container);
+  if (container._codeCopyDelegated) return;
   container._codeCopyDelegated = true;
   container.addEventListener("click", (e) => {
     const btn = e.target && e.target.closest ? e.target.closest(".code-copy") : null;
@@ -966,6 +1044,109 @@ function wireCodeCopies(container) {
     const codeEl = btn.closest(".code-block")?.querySelector("pre code");
     if (codeEl) copyText(codeEl.textContent || "", btn, true);
   });
+}
+const _pendingCodeEnhance = new Set();
+let _codeEnhanceRaf = 0;
+const _codeBlockRO = typeof ResizeObserver !== "undefined"
+  ? new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.target) _pendingCodeEnhance.add(entry.target);
+      }
+      _flushCodeEnhanceSoon();
+    })
+  : null;
+
+function _updateCodeOverflow(blk) {
+  if (!blk || !blk.isConnected) return;
+  const pre = blk.querySelector("pre");
+  if (!pre) return;
+  const hasRight = pre.scrollWidth > pre.clientWidth + 2 && (pre.scrollLeft + pre.clientWidth < pre.scrollWidth - 2);
+  blk.classList.toggle("has-overflow-right", hasRight);
+}
+
+function _measureAndFitCodeBlock(blk) {
+  if (!blk || !blk.isConnected) return;
+  const pre = blk.querySelector("pre");
+  const code = pre && pre.querySelector("code");
+  if (!pre || !code) return;
+
+  if (!pre._codeOverflowBound) {
+    pre._codeOverflowBound = true;
+    pre.addEventListener("scroll", () => _updateCodeOverflow(blk), { passive: true });
+  }
+  if (_codeBlockRO && !blk._codeRoBound) {
+    blk._codeRoBound = true;
+    _codeBlockRO.observe(blk);
+  }
+
+  const fitBtn = blk.querySelector(".code-fit");
+  if (blk.classList.contains("wrapped")) {
+    pre.style.fontSize = "";
+    blk.classList.remove("is-fitted");
+    fitBtn?.classList.remove("active");
+    _updateCodeOverflow(blk);
+    return;
+  }
+
+  const cs = getComputedStyle(pre);
+  const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+  const availW = pre.clientWidth - padX;
+  if (availW <= 40) return;
+
+  if (blk.classList.contains("is-diagram")) {
+    pre.style.fontSize = "";
+    const basePx = parseFloat(getComputedStyle(pre).fontSize) || 12.5;
+    const prevMinW = code.style.minWidth;
+    code.style.minWidth = "0";
+    const contentW = code.scrollWidth;
+    code.style.minWidth = prevMinW;
+
+    const needsFit = contentW > availW + 2;
+    if (fitBtn) {
+      fitBtn.classList.toggle("is-needed", needsFit || blk.dataset.fitManual === "on");
+    }
+    const wantFit = blk.dataset.fitManual === "on"
+      || (blk.dataset.fitManual !== "off" && needsFit && !blk.closest("#md-reader-body"));
+
+    if (wantFit && needsFit) {
+      const targetPx = Math.max(8.5, Math.floor(basePx * (availW / contentW) * 2) / 2);
+      if (targetPx < basePx) {
+        pre.style.fontSize = `${targetPx}px`;
+        blk.classList.add("is-fitted");
+        fitBtn?.classList.add("active");
+      } else {
+        blk.classList.remove("is-fitted");
+        fitBtn?.classList.remove("active");
+      }
+    } else {
+      blk.classList.remove("is-fitted");
+      fitBtn?.classList.remove("active");
+    }
+  }
+  _updateCodeOverflow(blk);
+}
+
+function _flushCodeEnhanceSoon() {
+  if (_codeEnhanceRaf) return;
+  _codeEnhanceRaf = requestAnimationFrame(() => {
+    _codeEnhanceRaf = 0;
+    const targets = Array.from(_pendingCodeEnhance);
+    _pendingCodeEnhance.clear();
+    for (const target of targets) {
+      if (!target || !target.isConnected) continue;
+      if (target.classList && target.classList.contains("code-block")) {
+        _measureAndFitCodeBlock(target);
+      } else if (target.querySelectorAll) {
+        target.querySelectorAll(".code-block").forEach(_measureAndFitCodeBlock);
+      }
+    }
+  });
+}
+
+function scheduleEnhanceCodeBlocks(container) {
+  if (!container) return;
+  _pendingCodeEnhance.add(container);
+  _flushCodeEnhanceSoon();
 }
 function setAssistantMarkdown(a) {
   if (a._mdRaf) { cancelAnimationFrame(a._mdRaf); a._mdRaf = 0; }
@@ -975,6 +1156,7 @@ function setAssistantMarkdown(a) {
   if (a.finalized || text.length <= 400) {
     a._md = null;
     a.bubble.innerHTML = renderMarkdown(text);
+    scheduleEnhanceCodeBlocks(a.bubble);
     return;
   }
   if (!a._md || text.length < a._md.scanned) {
@@ -988,9 +1170,11 @@ function setAssistantMarkdown(a) {
   if (state.stable > previous) {
     state.stableEl.insertAdjacentHTML("beforeend", renderMarkdown(text.slice(previous, state.stable)));
     state.preview = null;
+    scheduleEnhanceCodeBlocks(state.stableEl);
   }
   if (!state.fence) {
     state.tailEl.innerHTML = renderMarkdown(text.slice(state.stable));
+    scheduleEnhanceCodeBlocks(state.tailEl);
     return;
   }
   // Keep the code element alive while streaming. Syntax highlighting runs
@@ -1632,6 +1816,7 @@ function finalizeAssistantTurn(a, { cancelled = false, mode = "", turnCost = 0 }
     }
   }
   a._md = null;
+  scheduleEnhanceCodeBlocks(a.bubble);
   for (const card of a._openTools?.cards() || []) {
     card.classList.remove("is-running");
     const badge = card.querySelector(".badge");
@@ -2951,6 +3136,8 @@ function openMarkdownReader({ title = "", subtitle = "", markdown = "", filename
   const body = $("md-reader-body");
   if (body) {
     body.innerHTML = renderMarkdown(_mdReaderState.markdown);
+    body.querySelectorAll(".code-block.collapsible").forEach((blk) => blk.classList.add("expanded"));
+    wireCodeCopies(body);
     body.scrollTop = 0;
   }
   modal.classList.remove("hidden");
@@ -5347,6 +5534,7 @@ function addCompactionMarker(summary, ts) {
   box.appendChild(sum);
   const body = el("div", "compaction-body md");
   body.innerHTML = renderMarkdown(summary || "");
+  wireCodeCopies(body);
   box.appendChild(body);
   appendLiveHistory(box);
   toggleEmpty();
@@ -5424,6 +5612,7 @@ function appendHistoryItem(m, { container = transcript } = {}) {
       if (rendered || !box.open) return;
       rendered = true;
       body.innerHTML = renderMarkdown(m.text || "");
+      wireCodeCopies(body);
     });
     box.appendChild(body);
     container.appendChild(box);
@@ -6614,12 +6803,50 @@ function openImageLightbox(src, alt = "") {
 }
 
 document.addEventListener("click", (e) => {
+  const fitBtn = e.target && e.target.closest ? e.target.closest(".code-fit") : null;
+  if (fitBtn) {
+    const blk = fitBtn.closest(".code-block");
+    if (blk) {
+      const nextOn = !blk.classList.contains("is-fitted");
+      blk.dataset.fitManual = nextOn ? "on" : "off";
+      if (nextOn && blk.classList.contains("wrapped")) {
+        blk.classList.remove("wrapped");
+        blk.querySelector(".code-wrap")?.classList.remove("active");
+      }
+      _measureAndFitCodeBlock(blk);
+    }
+    return;
+  }
   const wrapBtn = e.target && e.target.closest ? e.target.closest(".code-wrap") : null;
   if (wrapBtn) {
     const blk = wrapBtn.closest(".code-block");
     if (blk) {
       const wrapped = blk.classList.toggle("wrapped");
       wrapBtn.classList.toggle("active", wrapped);
+      _measureAndFitCodeBlock(blk);
+    }
+    return;
+  }
+  const zoomBtn = e.target && e.target.closest ? e.target.closest(".code-zoom") : null;
+  if (zoomBtn) {
+    const blk = zoomBtn.closest(".code-block");
+    const codeEl = blk && blk.querySelector("pre code");
+    if (codeEl) {
+      const raw = codeEl.textContent || "";
+      const lang = blk.querySelector(".code-lang")?.firstChild?.textContent?.trim() || "text";
+      const runs = raw.match(/`+/g) || [];
+      const maxTicks = runs.reduce((m, s) => Math.max(m, s.length), 2);
+      const fence = "`".repeat(maxTicks + 1);
+      const lineCount = raw ? raw.split("\n").length : 0;
+      const isEn = currentLang === "en";
+      openMarkdownReader({
+        title: blk.classList.contains("is-diagram")
+          ? (isEn ? "Diagram Preview" : "示意图预览")
+          : (isEn ? `Code Preview (${lang})` : `代码块预览（${lang}）`),
+        subtitle: `${lang} · ${lineCount}${isEn ? " lines" : " 行"}`,
+        markdown: `${fence}${lang}\n${raw}\n${fence}`,
+        filename: `snippet.${/^[a-z0-9]+$/i.test(lang) ? lang : "txt"}`,
+      });
     }
     return;
   }
@@ -7740,6 +7967,7 @@ function addPluginNote(n, container = null) {
   if (n.ts) box.appendChild(el("span", "pn-time mono", fmtClockTime(n.ts)));
   const body = el("div", "pn-body md");
   body.innerHTML = renderMarkdown(n.text || "");
+  wireCodeCopies(body);
   box.appendChild(body);
   if (container) container.appendChild(box);
   else appendLiveHistory(box, n.ts, "note_count");
@@ -11058,6 +11286,18 @@ function showPlanApprovalCard(ev) {
   let feedbackText = "";
   let chosenTarget = targetMode;
 
+  let dismissTimer = 0;
+  function dismissCardNow() {
+    if (dismissTimer) { clearTimeout(dismissTimer); dismissTimer = 0; }
+    if (!card.isConnected || card.classList.contains("is-fading")) return;
+    card.classList.add("is-fading");
+    setTimeout(() => { if (card.isConnected) card.remove(); }, 380);
+  }
+  function scheduleAutoDismiss(delayMs) {
+    if (dismissTimer) clearTimeout(dismissTimer);
+    dismissTimer = setTimeout(dismissCardNow, delayMs);
+  }
+
   function renderResolved(decision, fb, modeUsed) {
     submitted = true;
     card.classList.add("is-resolved");
@@ -11071,10 +11311,24 @@ function showPlanApprovalCard(ev) {
         : (isEn ? `Staying in PLAN mode (v${version})` : `暂不执行，留在 Plan 模式（v${version}）`);
     head.appendChild(el("span", badgeCls, badgeTxt));
     head.appendChild(el("span", "pa-title-sm", title));
+    const closeBtn = el("button", "pa-dismiss", "×");
+    closeBtn.type = "button";
+    closeBtn.title = isEn ? "Dismiss" : "关闭提示";
+    closeBtn.setAttribute("aria-label", isEn ? "Dismiss" : "关闭提示");
+    closeBtn.onclick = dismissCardNow;
+    head.appendChild(closeBtn);
     card.appendChild(head);
     if (fb) {
       card.appendChild(el("div", "pa-resolved-note", (isEn ? "Note: " : "意见：") + fb));
     }
+    const autoHideMs = decision === "approve" ? 4500 : 6000;
+    card.addEventListener("mouseenter", () => {
+      if (dismissTimer) { clearTimeout(dismissTimer); dismissTimer = 0; }
+    });
+    card.addEventListener("mouseleave", () => {
+      if (!card.classList.contains("is-fading")) scheduleAutoDismiss(1500);
+    });
+    scheduleAutoDismiss(autoHideMs);
   }
 
   function submitDecision(decision) {
@@ -11119,6 +11373,7 @@ function showPlanApprovalCard(ev) {
 
     const body = el("div", "pa-body md");
     body.innerHTML = renderMarkdown(planMd);
+    wireCodeCopies(body);
     card.appendChild(body);
 
     if (revising) {
