@@ -141,11 +141,15 @@ PROMPT_SECTION = (
     "`~/.codelet/skills/`) without creating a full plugin. Keep short single-rule lessons in "
     "`experience` and multi-step procedures in `skill_manage`.\n\n"
     "When the user asks in natural language to review/audit recent conversations, reflect on "
-    "failures, check memory/experience bloat, or self-evolve (e.g. \"复盘最近的对话并自进化\", "
-    "\"audit recent sessions\"), **call the read-only `evolve_audit` tool directly** "
-    "(`action='reflect'` for a full reflection brief + hygiene check, `'audit'` for metrics + "
-    "hygiene, `'hygiene'` for memory/experience GC only, or `'status'` for current inventory). "
-    "NEVER ask the user to manually run `/evolve audit` or `/evolve reflect` in chat. After "
+    "failures, analyze prompt cache hit rate/cost efficiency, check memory/experience bloat, "
+    "or self-evolve (e.g. \"复盘最近的对话并自进化\", \"audit recent sessions\", \"分析最近缓存命中率\"), "
+    "**call the read-only `evolve_audit` tool directly** (`action='reflect'` for a full reflection "
+    "brief + cache analysis + hygiene check, `'audit'` for metrics + cache + hygiene, `'cache'` "
+    "for dedicated prompt cache hit-rate & miss-attribution analysis, `'hygiene'` for memory/experience "
+    "GC only, or `'status'` for current inventory). NEVER ask the user to manually run `/evolve audit` "
+    "or `/evolve reflect` in chat. Treat **improving prompt cache hit rate** (eliminating `system`/`tools` "
+    "prefix drift, curbing bulky tool outputs that trigger premature compactions, and avoiding "
+    "cache-breaking workflows) as a first-class self-evolution goal alongside error reduction. After "
     "analyzing the evidence, if the user asked to evolve and the current turn allows writes, "
     "directly record high-signal, non-duplicate INV/DOM lessons via `experience(action='record', ...)`, "
     "archive stale/duplicate cards via `experience(action='archive', ...)`, create/patch SOPs via "
@@ -1187,10 +1191,12 @@ class EvolveAuditTool(Tool):
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["reflect", "audit", "hygiene", "status"],
+                    "enum": ["reflect", "audit", "cache", "hygiene", "status"],
                     "description": (
-                        "'reflect' (default): full audit + error samples + hygiene check + existing cards/tools "
-                        "brief for self-evolution; 'audit': metrics + error + hygiene summary markdown; "
+                        "'reflect' (default): full audit + prompt-cache hit-rate/miss analysis + error samples "
+                        "+ hygiene check + existing cards/tools brief for self-evolution; "
+                        "'audit': process metrics + prompt-cache analysis + error + hygiene summary markdown; "
+                        "'cache': focused recent prompt-cache hit-rate, trend, model breakdown & zero-read attribution; "
                         "'hygiene': memory & experience library GC audit (duplicates, bloat, stale cards); "
                         "'status': list currently evolved tools and experience cards."
                     ),
@@ -1208,9 +1214,9 @@ class EvolveAuditTool(Tool):
 
     def execute(self, params: dict[str, Any]) -> ToolResult:
         action = str(params.get("action") or "reflect").strip().lower()
-        if action not in ("reflect", "audit", "hygiene", "status"):
+        if action not in ("reflect", "audit", "cache", "hygiene", "status"):
             return ToolResult(
-                output=f"Error: unknown action {action!r} (expected 'reflect', 'audit', 'hygiene', or 'status').",
+                output=f"Error: unknown action {action!r} (expected 'reflect', 'audit', 'cache', 'hygiene', or 'status').",
                 is_error=True,
             )
 
@@ -1237,7 +1243,12 @@ class EvolveAuditTool(Tool):
                 lines.append("(none)")
             return ToolResult(output="\n".join(lines))
 
-        from ...session_audit import audit_recent_sessions, format_audit_markdown, format_reflect_prompt
+        from ...session_audit import (
+            audit_recent_sessions,
+            format_audit_markdown,
+            format_cache_markdown,
+            format_reflect_prompt,
+        )
 
         raw_recent = params.get("recent", 10)
         try:
@@ -1247,6 +1258,16 @@ class EvolveAuditTool(Tool):
         session_id = str(params.get("session_id") or "").strip() or None
 
         report = audit_recent_sessions(recent=recent, session_id=session_id)
+        if action == "cache":
+            cache_findings = [
+                f for f in (report.get("findings") or [])
+                if any(k in f.lower() for k in ("cache", "prefix", "compaction", "ttl"))
+            ]
+            out = format_cache_markdown(report)
+            if cache_findings:
+                out += "\n\n### Cache Findings\n" + "\n".join(f"- {f}" for f in cache_findings)
+            return ToolResult(output=out)
+
         hygiene_md = format_hygiene_markdown(self._lib.audit_hygiene())
         if action == "audit":
             return ToolResult(output=format_audit_markdown(report) + "\n\n---\n\n" + hygiene_md)
@@ -1316,8 +1337,13 @@ class EvolvePlugin:
         if sub == "hygiene":
             return format_hygiene_markdown(library.audit_hygiene())
 
-        if sub in ("audit", "reflect"):
-            from ...session_audit import audit_recent_sessions, format_audit_markdown, format_reflect_prompt
+        if sub in ("audit", "reflect", "cache"):
+            from ...session_audit import (
+                audit_recent_sessions,
+                format_audit_markdown,
+                format_cache_markdown,
+                format_reflect_prompt,
+            )
 
             recent = 10
             session_id = ""
@@ -1327,6 +1353,15 @@ class EvolvePlugin:
                 else:
                     session_id = parts[1]
             report = audit_recent_sessions(recent=recent, session_id=session_id or None)
+            if sub == "cache":
+                cache_findings = [
+                    f for f in (report.get("findings") or [])
+                    if any(k in f.lower() for k in ("cache", "prefix", "compaction", "ttl"))
+                ]
+                out = format_cache_markdown(report)
+                if cache_findings:
+                    out += "\n\n### Cache Findings\n" + "\n".join(f"- {f}" for f in cache_findings)
+                return out
             hygiene_md = format_hygiene_markdown(library.audit_hygiene())
             if sub == "audit":
                 return format_audit_markdown(report) + "\n\n---\n\n" + hygiene_md
@@ -1341,7 +1376,7 @@ class EvolvePlugin:
             base = f"[evolve] {len(files)} evolved tool(s) in {evolved_dir}: {names}"
         return (
             f"{base} | experience cards: {exp_count} "
-            "(subcommands: /evolve audit [N], /evolve reflect [N|session_id], /evolve hygiene, /evolve exp)"
+            "(subcommands: /evolve audit [N], /evolve reflect [N|session_id], /evolve cache [N], /evolve hygiene, /evolve exp)"
         )
 
 

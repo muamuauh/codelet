@@ -209,3 +209,108 @@ def test_evolve_reflect_dispatches_to_agent_prompt(tmp_path, monkeypatch):
     assert len(submitted) == 1
     assert "Self-Evolution Reflection Brief" in submitted[0]
     assert not any(f.get("type") == "turn_done" for f in frames)
+
+
+def test_session_audit_prompt_cache_analysis_and_evolve_cache_action(tmp_path, monkeypatch):
+    from codelet.session_audit import format_cache_markdown
+
+    sdir = tmp_path / "sessions"
+    sdir.mkdir()
+    snap = _sample_snapshot("20261216-100000-lowc")
+    snap["compactions"] = 2
+    snap["telemetry"] = {
+        "cost_usd": 0.25,
+        "turns": [
+            {
+                "kind": "chat",
+                "model": "test-model",
+                "input_tokens": 10000,
+                "cache_read_tokens": 0,
+                "cache_reported": True,
+                "cache_hint": "prefix_changed",
+                "prefix_change": "system,tools",
+            },
+            {
+                "kind": "chat",
+                "model": "test-model",
+                "input_tokens": 10000,
+                "cache_read_tokens": 4000,
+                "cache_reported": True,
+                "prefix_change": "stable",
+            },
+        ],
+    }
+    (sdir / f"{snap['id']}.json").write_text(json.dumps(snap), encoding="utf-8")
+
+    # 8 chat turns so trend (earlier vs recent half) and low-hit findings trigger.
+    usage_rows = [
+        {"kind": "chat", "model": "model-a", "input_tokens": 10000, "cache_read_tokens": 8000, "cache_reported": True, "cost_usd": 0.01, "prefix_change": "stable"},
+        {"kind": "chat", "model": "model-a", "input_tokens": 10000, "cache_read_tokens": 8000, "cache_reported": True, "cost_usd": 0.01, "prefix_change": "stable"},
+        {"kind": "chat", "model": "model-a", "input_tokens": 10000, "cache_read_tokens": 0, "cache_reported": True, "cache_hint": "first_call", "cost_usd": 0.02, "prefix_change": "baseline"},
+        {"kind": "chat", "model": "model-a", "input_tokens": 10000, "cache_read_tokens": 7000, "cache_reported": True, "cost_usd": 0.01, "prefix_change": "stable"},
+        {"kind": "chat", "model": "model-b", "input_tokens": 10000, "cache_read_tokens": 0, "cache_reported": True, "cache_hint": "prefix_changed", "cost_usd": 0.03, "prefix_change": "system"},
+        {"kind": "chat", "model": "model-b", "input_tokens": 10000, "cache_read_tokens": 0, "cache_reported": True, "cache_hint": "prefix_changed", "cost_usd": 0.03, "prefix_change": "tools"},
+        {"kind": "chat", "model": "model-b", "input_tokens": 10000, "cache_read_tokens": 0, "cache_reported": True, "cache_hint": "compacted", "cost_usd": 0.03, "prefix_change": "history"},
+        {"kind": "chat", "model": "model-b", "input_tokens": 10000, "cache_read_tokens": 0, "cache_reported": True, "cache_hint": "compacted", "cost_usd": 0.03, "prefix_change": "history"},
+    ]
+    usage_log = tmp_path / "cockpit_usage.jsonl"
+    usage_log.write_text("\n".join(json.dumps(r) for r in usage_rows) + "\n", encoding="utf-8")
+
+    rep = audit_recent_sessions(
+        recent=5,
+        sessions_dir=sdir,
+        tool_errors_path=tmp_path / "missing_err.jsonl",
+        usage_path=usage_log,
+    )
+    cu = rep["cockpit_usage"]
+    assert cu["reported_calls"] == 8
+    assert cu["long_zero_calls"] == 5
+    assert cu["actionable_zero_calls"] == 4  # excludes first_call
+    assert cu["long_zero_by_hint"]["prefix_changed"] == 2
+    assert cu["long_zero_by_hint"]["compacted"] == 2
+    assert cu["prefix_changes"]["system"] == 1
+    assert cu["prefix_changes"]["tools"] == 1
+    assert cu["trend"] is not None and cu["trend"]["delta"] < 0
+    assert len(cu["by_model"]) == 2
+    assert any("Low prompt cache hit rate" in f for f in rep["findings"])
+    assert any("Prompt prefix instability" in f for f in rep["findings"])
+    assert any("post-compaction" in f for f in rep["findings"])
+
+    cache_md = format_cache_markdown(rep)
+    assert "Prompt Cache Analysis" in cache_md
+    assert "prefix_changed" in cache_md
+    assert "model-b" in cache_md
+
+    brief = format_reflect_prompt(rep)
+    assert "Prompt Cache Optimization" in brief
+    assert "20261216-100000-lowc" in brief
+
+    # Verify /evolve cache slash command and evolve_audit(action='cache')
+    import codelet.session_audit as sa
+
+    monkeypatch.setattr(sa, "SESSION_DIR", sdir)
+    monkeypatch.setattr(sa, "TOOL_ERRORS_LOG", tmp_path / "missing_err.jsonl")
+    monkeypatch.setattr(sa, "DEFAULT_USAGE_LOG", usage_log)
+
+    cfg = Config(
+        permission_mode=PermissionMode.AUTO,
+        plugins={
+            "enabled": ["evolve"],
+            "config": {
+                "evolve": {
+                    "dir": str(tmp_path / "evolved"),
+                    "experience_dir": str(tmp_path / "exp_dom"),
+                    "user_experience_dir": str(tmp_path / "exp_inv"),
+                }
+            },
+        },
+    )
+    agent = AgentLoop(config=cfg, registry=ToolRegistry(), client=_StubClient(), sink=RecordingSink())
+    cmd_out = agent.run_command("evolve", "cache 5")
+    assert "Prompt Cache Analysis" in cmd_out and "Cache Findings" in cmd_out
+
+    tool = agent.registry.get("evolve_audit")
+    assert tool is not None
+    res = tool.execute({"action": "cache", "recent": 5})
+    assert not res.is_error
+    assert "Prompt Cache Analysis" in res.output and "prefix_changed" in res.output
