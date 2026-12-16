@@ -3574,6 +3574,13 @@ function renderPluginPanelData(ev) {
       if (sec.chart && typeof sec.chart === "object") {
         const ch = sec.chart;
         const chWrap = el("div", "pl-chart" + (ch.kind === "diverging" ? " is-diverging" : " is-bar"));
+        if (ch.hero && typeof ch.hero === "object") {
+          const hero = el("div", "pl-ch-hero");
+          hero.appendChild(el("span", "pl-ch-hero-k", String(ch.hero.label || "")));
+          const hvCls = ch.hero.badge === "ok" ? " good" : ch.hero.badge === "err" ? " err" : ch.hero.badge === "warn" ? " warn" : "";
+          hero.appendChild(el("span", "pl-ch-hero-v mono" + hvCls, String(ch.hero.value || "")));
+          chWrap.appendChild(hero);
+        }
         if (Array.isArray(ch.metrics) && ch.metrics.length) {
           const mBar = el("div", "pl-ch-metrics");
           ch.metrics.forEach((m) => {
@@ -3603,6 +3610,9 @@ function renderPluginPanelData(ev) {
         const bars = Array.isArray(ch.bars) ? ch.bars : [];
         if (bars.length) {
           const plot = el("div", "pl-ch-plot");
+          const grid = el("div", "pl-ch-grid");
+          if (ch.kind === "diverging") grid.appendChild(el("div", "pl-ch-zero"));
+          plot.appendChild(grid);
           if (ch.axis && typeof ch.axis === "object") {
             const axis = el("div", "pl-ch-axis mono");
             if (ch.axis.top) axis.appendChild(el("span", "pl-ch-ax-top", String(ch.axis.top)));
@@ -3626,23 +3636,21 @@ function renderPluginPanelData(ev) {
               const pct = Math.round(Math.abs(ratio) * 100);
               if (ratio > 0) {
                 const fill = el("span", "pl-ch-fill pos");
-                fill.style.height = `${Math.max(4, pct)}%`;
+                fill.style.height = `${Math.max(7, pct)}%`;
                 pos.appendChild(fill);
               } else if (ratio < 0) {
                 const fill = el("span", "pl-ch-fill neg");
-                fill.style.height = `${Math.max(4, pct)}%`;
+                fill.style.height = `${Math.max(7, pct)}%`;
                 neg.appendChild(fill);
               } else {
-                const flat = el("span", "pl-ch-flat");
-                pos.appendChild(flat);
+                track.appendChild(el("span", "pl-ch-flat"));
               }
               track.appendChild(pos);
-              track.appendChild(el("div", "pl-ch-zero"));
               track.appendChild(neg);
             } else {
               const pct = Math.round(Math.max(0, ratio) * 100);
               const fill = el("span", "pl-ch-fill" + (pct === 0 ? " is-zero" : ""));
-              fill.style.height = pct === 0 ? "2px" : `${Math.max(4, pct)}%`;
+              fill.style.height = pct === 0 ? "4px" : `${Math.max(5, pct)}%`;
               track.appendChild(fill);
             }
             col.appendChild(track);
@@ -9925,7 +9933,8 @@ $("st-jev-test")?.addEventListener("click", async () => {
     });
     const out = await res.json();
     if (out && out.ok) {
-      setJevFeedback(`连接成功 · 协议 ${out.protocol} · 延迟 ${fmtMs(out.latency_ms)}（判定：${out.value}，置信度 ${Math.round((out.confidence || 0) * 100)}%）`, "ok");
+      const endpoint = out.url ? ` · ${out.url}` : "";
+      setJevFeedback(`连接成功 · 协议 ${out.protocol}${endpoint} · 延迟 ${fmtMs(out.latency_ms)}（判定：${out.value}，置信度 ${Math.round((out.confidence || 0) * 100)}%）`, "ok");
     } else {
       setJevFeedback((out && out.error) || "连接失败，请检查配置。", "err");
     }
