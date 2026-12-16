@@ -451,7 +451,9 @@ def test_per_workspace_persistence_plugins_tools_skills_and_ui_state(tmp_path, m
         assert ws_frame["ui_state"]["nav_open"]["nav-sessions"] is False
         assert ws_frame["ui_state"]["ws_groups_open"][str(ws_a).lower()] is False
 
-    # Open in ws_b: isolated from ws_a (rag not enabled, sample_tool still enabled, empty ui_state)
+    # Open in ws_b: unseen workspace inherits built-in plugin defaults (rag enabled),
+    # while per-workspace tools and ui_state stay isolated from ws_a; explicitly
+    # disabling rag in ws_b stays scoped to ws_b without turning it off in ws_a.
     monkeypatch.chdir(ws_b)
     with client.websocket_connect("/ws") as ws:
         frames = [ws.receive_json() for _ in range(8)]
@@ -459,9 +461,21 @@ def test_per_workspace_persistence_plugins_tools_skills_and_ui_state(tmp_path, m
         plugins_frame = next(f for f in frames if f["type"] == "plugins")["plugins"]
         tools_frame = next(f for f in frames if f["type"] == "tools")["tools"]
 
-        assert any(p["name"] == "rag" and p["enabled"] is False for p in plugins_frame)
+        assert any(p["name"] == "rag" and p["enabled"] is True for p in plugins_frame)
         assert any(t["name"] == sample_tool and t["enabled"] is True for t in tools_frame)
         assert ws_frame["ui_state"] == {}
+
+        ws.send_json({"type": "set_plugin_enabled", "name": "rag", "enabled": False})
+        while True:
+            f = ws.receive_json()
+            if f["type"] == "cockpit":
+                break
+
+    monkeypatch.chdir(ws_a)
+    with client.websocket_connect("/ws") as ws:
+        frames = [ws.receive_json() for _ in range(8)]
+        plugins_frame = next(f for f in frames if f["type"] == "plugins")["plugins"]
+        assert any(p["name"] == "rag" and p["enabled"] is True for p in plugins_frame)
 
 
 def test_persists_selected_model_and_thinking_effort(tmp_path, monkeypatch):

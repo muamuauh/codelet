@@ -327,3 +327,52 @@ def test_reenabling_app_plugin_from_normal_session_mounts_it_inside_revived_mana
             assert by_ms["duty"] is True
             assert by_ms["cockpit"] is True
             assert by_ms["memory"] is True
+
+
+def test_builtin_plugins_persist_as_global_defaults_for_new_workspaces(env, monkeypatch):
+    """Enabling built-in plugins in one workspace must persist them to `__defaults__`
+    so switching to a brand-new workspace does not drop all built-ins to OFF, while
+    never leaking project-local plugins and still respecting an explicit `[]` list."""
+    from codelet.web.server import _load_workspace_state, _save_workspace_state
+
+    repo: Path = env["repo"]
+    fresh_ws: Path = env["tmp"] / "brand_new_ws"
+    fresh_ws.mkdir()
+    empty_ws: Path = env["tmp"] / "explicitly_empty_ws"
+    empty_ws.mkdir()
+    _save_workspace_state(str(empty_ws), {"plugins_enabled": []})
+
+    with TestClient(env["make_app"]()) as client:
+        with client.websocket_connect("/ws") as ws:
+            _until(ws, lambda f: f["type"] == "plugins")
+            ws.send_json({"type": "set_plugin_enabled", "name": "cockpit", "enabled": True})
+            _until(ws, lambda f: f["type"] == "plugins")
+            ws.send_json({"type": "set_plugin_enabled", "name": "memory", "enabled": True})
+            _until(ws, lambda f: f["type"] == "plugins")
+
+        defaults = _load_workspace_state("__defaults__")
+        assert set(defaults.get("plugins_enabled") or []) == {"cockpit", "memory"}
+        assert "duty" not in (defaults.get("plugins_enabled") or [])
+
+        # Brand-new unseen workspace inherits built-in defaults (no project-local leak).
+        monkeypatch.chdir(fresh_ws)
+        with client.websocket_connect("/ws") as ws_new:
+            pl_new = _until(ws_new, lambda f: f["type"] == "plugins")
+            by_new = {p["name"]: p["enabled"] for p in pl_new["plugins"]}
+            assert by_new["cockpit"] is True
+            assert by_new["memory"] is True
+            assert "duty" not in by_new
+
+        # Workspace with explicit `plugins_enabled: []` stays OFF.
+        monkeypatch.chdir(empty_ws)
+        with client.websocket_connect("/ws") as ws_empty:
+            pl_empty = _until(ws_empty, lambda f: f["type"] == "plugins")
+            assert not any(p["enabled"] for p in pl_empty["plugins"])
+
+        # Turning off a built-in updates `__defaults__` too.
+        monkeypatch.chdir(repo)
+        with client.websocket_connect("/ws") as ws_repo:
+            _until(ws_repo, lambda f: f["type"] == "plugins")
+            ws_repo.send_json({"type": "set_plugin_enabled", "name": "memory", "enabled": False})
+            _until(ws_repo, lambda f: f["type"] == "plugins")
+        assert _load_workspace_state("__defaults__").get("plugins_enabled") == ["cockpit"]

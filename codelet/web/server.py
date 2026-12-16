@@ -571,12 +571,11 @@ class Connection:
         global_defaults = _load_workspace_state("__defaults__")
         self._ws_ui_state = dict(ws_state.get("ui") or {})
         plugins_cfg = self.settings.setdefault("plugins", {})
-        if isinstance(ws_state.get("plugins_enabled"), list):
-            plugins_cfg["enabled"] = [str(x) for x in ws_state["plugins_enabled"] if x]
-        else:
-            plugins_cfg["enabled"] = (
-                list(self._base_plugins_enabled) if self._base_plugins_enabled is not None else None
-            )
+        plugins_cfg["enabled"] = _resolve_plugins_enabled(
+            ws_state,
+            self._base_plugins_enabled,
+            global_defaults=global_defaults,
+        )
 
         saved_model = ws_state.get("model")
         if isinstance(saved_model, str) and saved_model.strip():
@@ -2493,9 +2492,7 @@ class Connection:
         if isinstance(agent_enabled, list):
             plugins_cfg["enabled"] = [str(x) for x in agent_enabled if x]
         else:
-            plugins_cfg["enabled"] = (
-                list(self._base_plugins_enabled) if self._base_plugins_enabled is not None else None
-            )
+            plugins_cfg["enabled"] = _resolve_plugins_enabled(ws_state, self._base_plugins_enabled)
 
     def _push_plugin_state(self) -> None:
         self.send(self._plugins_frame(self.agent))
@@ -2555,8 +2552,16 @@ class Connection:
         else:
             cur = [p["name"] for p in self.agent.plugins_state() if p["enabled"]]
 
+        from ..plugins.loader import _BUILTIN as _BUILTIN_PLUGINS
+
         prev_cur = list(cur)
         prev_ws_enabled = list(ws_enabled) if isinstance(ws_enabled, list) else None
+        prev_defaults = _load_workspace_state("__defaults__")
+        prev_def_enabled = (
+            list(prev_defaults["plugins_enabled"])
+            if isinstance(prev_defaults.get("plugins_enabled"), list)
+            else None
+        )
         prev_cfg_enabled = (
             list(plugins_cfg["enabled"]) if isinstance(plugins_cfg.get("enabled"), list) else plugins_cfg.get("enabled")
         )
@@ -2585,6 +2590,11 @@ class Connection:
             plugins_cfg["enabled"] = list(cur)
             self.agent.config.plugins["enabled"] = list(cur)
             _save_workspace_state(self.workspace, {"plugins_enabled": list(cur)})
+            if name in _BUILTIN_PLUGINS:
+                _save_workspace_state(
+                    "__defaults__",
+                    {"plugins_enabled": [x for x in cur if x in _BUILTIN_PLUGINS]},
+                )
 
             ok, msg = self.agent.mount_plugin(name)
             if not ok:
@@ -2592,6 +2602,8 @@ class Connection:
                 plugins_cfg["enabled"] = prev_cfg_enabled
                 self.agent.config.plugins["enabled"] = prev_agent_enabled
                 _save_workspace_state(self.workspace, {"plugins_enabled": prev_ws_enabled})
+                if name in _BUILTIN_PLUGINS:
+                    _save_workspace_state("__defaults__", {"plugins_enabled": prev_def_enabled})
                 self.send({"type": "notice", "message": msg, "level": "warn"})
             else:
                 changed = True
@@ -2624,6 +2636,11 @@ class Connection:
             plugins_cfg["enabled"] = list(cur)
             self.agent.config.plugins["enabled"] = list(cur)
             _save_workspace_state(self.workspace, {"plugins_enabled": list(cur)})
+            if any(u in _BUILTIN_PLUGINS for u in removed):
+                _save_workspace_state(
+                    "__defaults__",
+                    {"plugins_enabled": [x for x in cur if x in _BUILTIN_PLUGINS]},
+                )
             changed = True
 
             if self._saved_fg is not None and os.path.normcase(self._saved_fg[0]) == norm_ws:
@@ -3146,6 +3163,36 @@ def _save_workspace_state(workspace: str, patch: dict[str, Any]) -> dict[str, An
     return entry
 
 
+def _resolve_plugins_enabled(
+    ws_state: dict[str, Any],
+    base_enabled: list[str] | None,
+    *,
+    global_defaults: dict[str, Any] | None = None,
+) -> list[str] | None:
+    """Resolve effective `plugins.enabled` for a workspace.
+
+    Precedence:
+      1. Explicit per-workspace `plugins_enabled` list (including `[]` so an
+         explicitly cleared workspace stays cleared).
+      2. Explicit `settings.json` `plugins.enabled` list (`base_enabled`).
+      3. Global built-in plugin defaults saved under `__defaults__.plugins_enabled`
+         so entering a new/unseen workspace inherits built-in plugins instead of
+         dropping all built-ins to OFF.
+      4. `None` (no allowlist configured yet).
+    """
+    ws_enabled = ws_state.get("plugins_enabled")
+    if isinstance(ws_enabled, list):
+        return [str(x) for x in ws_enabled if x]
+    if base_enabled is not None:
+        return [str(x) for x in base_enabled if x]
+    defaults = global_defaults if global_defaults is not None else _load_workspace_state("__defaults__")
+    def_enabled = defaults.get("plugins_enabled")
+    if isinstance(def_enabled, list):
+        from ..plugins.loader import _BUILTIN
+        return [str(x) for x in def_enabled if str(x) in _BUILTIN]
+    return None
+
+
 def _load_last_session_id() -> tuple[str | None, bool]:
     """Return `(last_session_id, has_explicit_record)` persisted across restarts."""
     path = _workspace_states_file()
@@ -3317,8 +3364,14 @@ def create_app(
         defaults = _load_workspace_state("__defaults__")
         cfg_settings = dict(settings)
         raw_plugins = dict(settings.get("plugins") or {})
-        if isinstance(ws_state.get("plugins_enabled"), list):
-            raw_plugins["enabled"] = [str(x) for x in ws_state["plugins_enabled"] if x]
+        base_en = raw_plugins.get("enabled")
+        resolved_en = _resolve_plugins_enabled(
+            ws_state,
+            list(base_en) if isinstance(base_en, list) else None,
+            global_defaults=defaults,
+        )
+        if resolved_en is not None:
+            raw_plugins["enabled"] = resolved_en
         cfg_settings["plugins"] = raw_plugins
         model = ws_state.get("model") or defaults.get("model") or None
         effort = ws_state.get("reasoning_effort") or defaults.get("reasoning_effort") or "auto"
@@ -3448,11 +3501,18 @@ def create_app(
     pending_reflections: list[dict[str, Any]] = []
 
     def _plugin_enabled_in(name: str, ws_path: Path) -> bool:
+        from ..plugins.loader import _BUILTIN
         lst = _load_workspace_state(str(ws_path)).get("plugins_enabled")
         if isinstance(lst, list):
             return name in lst
         base = (settings.get("plugins") or {}).get("enabled")
-        return base is None or name in base
+        if base is not None:
+            return name in base
+        if name in _BUILTIN:
+            def_lst = _load_workspace_state("__defaults__").get("plugins_enabled")
+            if isinstance(def_lst, list):
+                return name in def_lst
+        return True
 
     def _app_config_for(name: str, plugin: Any) -> dict[str, Any]:
         from ..plugins.loader import _schema_for, secret_fields
@@ -3701,9 +3761,14 @@ def create_app(
         from ..tools.base import ToolRegistry
         reg = ToolRegistry.default()
         eff_plugins = dict(settings.get("plugins") or {})
-        ws_enabled = _load_workspace_state(str(_ws.current())).get("plugins_enabled")
-        if isinstance(ws_enabled, list):
-            eff_plugins["enabled"] = [str(x) for x in ws_enabled if x]
+        ws_state = _load_workspace_state(str(_ws.current()))
+        base_en = eff_plugins.get("enabled")
+        resolved_en = _resolve_plugins_enabled(
+            ws_state,
+            list(base_en) if isinstance(base_en, list) else None,
+        )
+        if resolved_en is not None:
+            eff_plugins["enabled"] = resolved_en
         applied = None
         with contextlib.suppress(Exception):
             applied = apply_plugins(reg, eff_plugins)
