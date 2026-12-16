@@ -226,3 +226,78 @@ def test_telemetry_cache_write_reported_and_activity_path_normalization() -> Non
     rep.edit("./src\\app.py", (2, 1))
     rep.edit("src/app.py", (3, 0))
     assert rep.data["files"] == {"src/app.py": [5, 1]}
+
+
+def test_resume_background_session_across_workspace_sends_panels_without_error(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from codelet.web import server as srv
+
+    ws_a = tmp_path / "ws_a"
+    ws_b = tmp_path / "ws_b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+
+    frames: list[dict] = []
+    fake_agent = SimpleNamespace(
+        workspace=str(ws_b),
+        context=SimpleNamespace(messages=[], message_timestamps=[]),
+        plan_state=None,
+        tools_state=lambda: [],
+        skills_state=lambda: [],
+        panels_state=lambda: [{"id": "demo", "title": "Demo"}],
+        telemetry=SimpleNamespace(snapshot=lambda: {}),
+        _applied_plugins=SimpleNamespace(names=[], details={}, ui={}, dispose_all=lambda reg: None),
+        registry=None,
+        plugins_state=lambda: [],
+    )
+    bg_sink = SimpleNamespace(_out=None, turn_events=[], pending_meta={}, attached=False)
+    bg_turn = SimpleNamespace(
+        session_id="sess-bg-1",
+        workspace=str(ws_b),
+        agent=fake_agent,
+        store=SimpleNamespace(id="sess-bg-1"),
+        sink=bg_sink,
+        task=SimpleNamespace(done=lambda: False),
+        title_finalized=True,
+        base_msg_count=0,
+        pending_user_text="",
+    )
+
+    conn = srv.Connection.__new__(srv.Connection)
+    conn.workspace = str(ws_a)
+    conn.outbound = None
+    conn.agent = fake_agent
+    conn.store = None
+    conn.sink = None
+    conn.busy = False
+    conn.managed = None
+    conn.managed_mgr = None
+    conn._bg_sessions = {"sess-bg-1": bg_turn}
+    conn._active_turn_task = None
+    conn._title_finalized = False
+    conn._turn_base_msg_count = 0
+    conn._turn_user_text = ""
+    conn.send = lambda f: frames.append(f)
+    conn._leave_managed = lambda **kw: False
+    conn._detach_foreground_if_busy = lambda: False
+    conn._wire_plugin_host = lambda a: None
+    conn._sync_plugins_setting_for_workspace = lambda: None
+    conn._workspace_data = lambda: {"workspace": conn.workspace}
+    conn._running_session_ids = lambda: ["sess-bg-1"]
+    conn._recent_compaction_banner = lambda: None
+    conn._profile_data = lambda: {"profile": "default"}
+    conn._commands_data = lambda: []
+    conn._todos_frame = lambda: {"type": "todos", "todos": []}
+    conn._cockpit_snapshot = lambda: {}
+    conn._plugins_frame = lambda a: {"type": "plugins", "plugins": []}
+
+    monkeypatch.setattr(srv, "_save_last_session_id", lambda sid: None)
+    monkeypatch.setattr(srv, "_paginate_messages", lambda msgs: {"messages": [], "has_more": False, "next_before": 0})
+    monkeypatch.setattr(srv, "_transcript_is_multi_day", lambda h: False)
+    monkeypatch.setattr(srv, "_transcript_has_past_day", lambda h: False)
+
+    asyncio.run(conn._resume("sess-bg-1"))
+    panel_frames = [f for f in frames if f.get("type") == "panels"]
+    assert len(panel_frames) == 1
+    assert panel_frames[0]["panels"] == [{"id": "demo", "title": "Demo"}]

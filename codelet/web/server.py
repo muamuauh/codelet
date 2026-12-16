@@ -2401,7 +2401,7 @@ class Connection:
             if name == "evolve" and rest.strip().lower().startswith("reflect"):
                 self.send({
                     "type": "notice",
-                    "message": "已汇总近期会话审计证据，正在让模型提炼 INV / DOM 经验卡片与改进建议…",
+                    "message": "已汇总近期会话与缓存命中率审计证据，正在让模型提炼 INV / DOM 经验与缓存优化建议…",
                     "level": "dim",
                 })
                 await self._on_prompt(plugin_result)
@@ -2861,7 +2861,7 @@ class Connection:
                 self.send({"type": "skills", "skills": self.agent.skills_state()})
                 self.send(self._plugins_frame(self.agent))
                 self.send({"type": "commands", "commands": self._commands_data()})
-                self.send(self._panels_frame())
+                self._send_panels()
                 self.send({
                     "type": "sessions_changed",
                     "active_session_id": session_id,
