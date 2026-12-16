@@ -120,13 +120,38 @@ class DecisionResult:
     raw: Any = None
 
 
+def _is_systemone_model(model: str) -> bool:
+    low = (model or "").strip().lower()
+    return (
+        low.startswith("typesafe/")
+        or low.startswith("jev")
+        or "/jev" in low
+        or "systemone" in low
+    )
+
+
 def _systemone_url(base_url: str) -> str:
     b = (base_url or "https://api.typesafe.ai/v1").strip().rstrip("/")
     low = b.lower()
     if low.endswith("/systemone") or low.endswith("/decisions"):
         return b
-    if low.endswith("/chat/completions"):
-        return b[: -len("/chat/completions")] + "/systemone"
+    parsed = urlparse(b)
+    host = (parsed.hostname or "").lower()
+    # ZenMux serves System One exclusively at /api/v1/systemone even when the
+    # reused profile points at /api/anthropic, /api/vertex-ai, or the bare host.
+    if parsed.scheme and parsed.netloc and (host == "zenmux.ai" or host.endswith(".zenmux.ai")):
+        return f"{parsed.scheme}://{parsed.netloc}/api/v1/systemone"
+    for suffix in ("/chat/completions", "/v1/messages", "/messages"):
+        if low.endswith(suffix):
+            b = b[: -len(suffix)].rstrip("/")
+            low = b.lower()
+            break
+    if low.endswith("/anthropic/v1"):
+        b = b[: -len("/anthropic/v1")].rstrip("/") + "/v1"
+        low = b.lower()
+    elif low.endswith("/anthropic"):
+        b = b[: -len("/anthropic")].rstrip("/") + "/v1"
+        low = b.lower()
     if low.endswith("/v1") or low.endswith("/api/v1"):
         return b + "/systemone"
     return b + "/v1/systemone"
@@ -137,6 +162,10 @@ def _openai_chat_url(base_url: str) -> str:
     low = b.lower()
     if low.endswith("/chat/completions"):
         return b
+    parsed = urlparse(b)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme and parsed.netloc and (host == "zenmux.ai" or host.endswith(".zenmux.ai")):
+        return f"{parsed.scheme}://{parsed.netloc}/api/v1/chat/completions"
     if low.endswith("/systemone"):
         return b[: -len("/systemone")] + "/chat/completions"
     if low.endswith("/decisions"):
@@ -172,6 +201,8 @@ class DecisionClient:
             self.features.update({k: bool(v) for k, v in features.items() if k in self.features})
         self._detected_protocol: str | None = None
         self._http = http_client
+        self._last_errors: list[str] = []
+        self._last_url: str = ""
 
     @classmethod
     def from_settings(cls, settings_data: dict[str, Any] | None) -> "DecisionClient | None":
@@ -214,6 +245,23 @@ class DecisionClient:
             data = {"_text": resp.text[:400]}
         return resp.status_code, data if isinstance(data, dict) else {}, elapsed_ms
 
+    @staticmethod
+    def _extract_error_detail(data: dict[str, Any]) -> str:
+        if not isinstance(data, dict):
+            return ""
+        err = data.get("error")
+        if isinstance(err, dict):
+            msg = err.get("message") or err.get("detail") or err.get("code") or ""
+            if msg:
+                return str(msg)[:180]
+        elif isinstance(err, str) and err.strip():
+            return err.strip()[:180]
+        for key in ("message", "detail", "_text"):
+            val = data.get(key)
+            if isinstance(val, str) and val.strip():
+                return " ".join(val.split())[:180]
+        return ""
+
     # ---------- Native TypeSafe System One protocol ----------
 
     def _eval_systemone(
@@ -222,6 +270,7 @@ class DecisionClient:
         questions: dict[str, dict[str, Any]],
     ) -> tuple[dict[str, DecisionResult], float] | None:
         url = _systemone_url(self.base_url)
+        self._last_url = url
         payload = {
             "model": self.model,
             "state": state,
@@ -229,9 +278,14 @@ class DecisionClient:
         }
         status, data, elapsed_ms = self._post_json(url, payload)
         if status < 200 or status >= 300:
+            detail = self._extract_error_detail(data)
+            self._last_errors.append(
+                f"systemone POST {url} -> HTTP {status}" + (f": {detail}" if detail else "")
+            )
             return None
         answers = data.get("answers")
         if not isinstance(answers, dict):
+            self._last_errors.append(f"systemone POST {url} -> missing 'answers' object")
             return None
         out: dict[str, DecisionResult] = {}
         for key, qspec in questions.items():
@@ -287,6 +341,7 @@ class DecisionClient:
         questions: dict[str, dict[str, Any]],
     ) -> tuple[dict[str, DecisionResult], float] | None:
         url = _openai_chat_url(self.base_url)
+        self._last_url = url
         schema_lines: list[str] = []
         for key, q in questions.items():
             qtype = q.get("type")
@@ -321,9 +376,14 @@ class DecisionClient:
         }
         status, data, elapsed_ms = self._post_json(url, payload)
         if status < 200 or status >= 300:
+            detail = self._extract_error_detail(data)
+            self._last_errors.append(
+                f"openai_chat POST {url} -> HTTP {status}" + (f": {detail}" if detail else "")
+            )
             return None
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices:
+            self._last_errors.append(f"openai_chat POST {url} -> empty 'choices'")
             return None
         content = ((choices[0].get("message") or {}).get("content") or "").strip()
         parsed = self._parse_chat_json(content, questions)
@@ -419,17 +479,22 @@ class DecisionClient:
     ) -> dict[str, DecisionResult]:
         if not self.base_url or not self.api_key or not questions:
             return {}
+        self._last_errors = []
         mode = self._detected_protocol or self.protocol
         order = (
             ["systemone"] if mode == "systemone"
             else ["openai_chat"] if mode == "openai_chat"
             else ["systemone", "openai_chat"]
         )
-        # Hint: if URL explicitly targets zenmux/openrouter chat/completions, try openai_chat first
-        # only when protocol == "auto" and not yet detected.
+        # In `auto` mode, native System One models (typesafe/jev-*, systemone) MUST
+        # try `/systemone` first — even on ZenMux, where Jev only supports System One.
+        # Non-Jev chat models (e.g. gpt-4o-mini / deepseek-flash) try openai_chat first.
         if mode == "auto":
-            host = (urlparse(self.base_url).hostname or "").lower()
-            if "zenmux" in host or "/chat/completions" in self.base_url.lower():
+            if _is_systemone_model(self.model):
+                order = ["systemone", "openai_chat"]
+            elif "/chat/completions" in self.base_url.lower() or not (
+                "typesafe" in (urlparse(self.base_url).hostname or "").lower()
+            ):
                 order = ["openai_chat", "systemone"]
 
         for proto in order:
@@ -444,7 +509,8 @@ class DecisionClient:
                     if self.protocol == "auto":
                         self._detected_protocol = proto
                     return answers
-            except Exception:
+            except Exception as exc:
+                self._last_errors.append(f"{proto}: {type(exc).__name__}: {str(exc)[:160]}")
                 continue
         return {}
 
@@ -490,13 +556,19 @@ class DecisionClient:
             },
         )
         if res is None:
+            diag = " | ".join(self._last_errors[-2:]) if self._last_errors else ""
             return {
                 "ok": False,
-                "error": f"调用失败：请检查中转站地址、模型 ID（{self.model}）和协议模式。",
+                "error": (
+                    f"调用失败（模型 {self.model}）：{diag}"
+                    if diag
+                    else f"调用失败：请检查中转站地址、模型 ID（{self.model}）和协议模式。"
+                ),
             }
         return {
             "ok": True,
             "protocol": res.protocol,
+            "url": self._last_url,
             "latency_ms": res.latency_ms,
             "value": res.value,
             "confidence": res.confidence,

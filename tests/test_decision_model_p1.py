@@ -195,3 +195,60 @@ def test_agent_loop_dynamic_effort_routing_preserves_model():
     loop.run("what is 2+2?")
     assert captured[0]["model"] == "main-model"
     assert captured[0]["reasoning_effort"] == "low"
+
+
+def test_zenmux_anthropic_base_url_normalizes_to_systemone_first():
+    from codelet.llm.decision import _systemone_url
+
+    assert _systemone_url("https://zenmux.ai/api/anthropic") == "https://zenmux.ai/api/v1/systemone"
+    assert _systemone_url("https://zenmux.ai/api/anthropic/v1") == "https://zenmux.ai/api/v1/systemone"
+    assert _systemone_url("https://zenmux.ai/api/v1") == "https://zenmux.ai/api/v1/systemone"
+    assert _systemone_url("https://zenmux.ai") == "https://zenmux.ai/api/v1/systemone"
+
+    seen_urls: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(req.url))
+        assert str(req.url) == "https://zenmux.ai/api/v1/systemone"
+        return httpx.Response(200, json={
+            "model": "typesafe/jev-1.14",
+            "answers": {
+                "q": {
+                    "type": "choice",
+                    "choice": "question",
+                    "confidence": 0.97,
+                    "probabilities": {"question": 0.97, "edit": 0.03},
+                }
+            },
+        })
+
+    dc = DecisionClient(
+        base_url="https://zenmux.ai/api/anthropic",
+        api_key="zm-key",
+        model="typesafe/jev-1.14",
+        protocol="auto",
+        http_client=_mock_http(handler),
+    )
+    probe = dc.test_connection()
+    assert probe["ok"] is True
+    assert probe["protocol"] == "systemone"
+    assert probe["url"] == "https://zenmux.ai/api/v1/systemone"
+    assert seen_urls == ["https://zenmux.ai/api/v1/systemone"]
+
+
+def test_decision_client_test_connection_surfaces_real_http_error():
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, json={"error": {"message": "invalid api key"}})
+
+    dc = DecisionClient(
+        base_url="https://zenmux.ai/api/anthropic",
+        api_key="bad-key",
+        model="typesafe/jev-1.14",
+        protocol="systemone",
+        http_client=_mock_http(handler),
+    )
+    probe = dc.test_connection()
+    assert probe["ok"] is False
+    assert "https://zenmux.ai/api/v1/systemone" in probe["error"]
+    assert "HTTP 401" in probe["error"]
+    assert "invalid api key" in probe["error"]
