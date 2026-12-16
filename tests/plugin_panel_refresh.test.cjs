@@ -96,3 +96,14 @@ test('plugin panel supports secondary tabs, compact status bar, overflow menu, f
   assert.ok(body.includes('openMarkdownReader'), 'wires Expand button to full-width reader modal');
   assert.ok(app.includes('$("insp-expand-btn")') && app.includes('MAX_INSP_W = 920'), 'supports wide inspector toggle and wider resize cap');
 });
+
+test('plugin panel supports native charts, subtabs, clickable status bar, primary overflow and info badge', () => {
+  const fnIdx = app.indexOf('function renderPluginPanelData(ev)');
+  const fnEnd = app.indexOf('$("toggle-inspector")', fnIdx);
+  const body = app.slice(fnIdx, fnEnd);
+  assert.ok(body.includes('pl-subtabs') && body.includes('pl-subtab-btn'), 'supports segmented subtabs');
+  assert.ok(body.includes('sbClickable') && body.includes('sb.params'), 'supports clickable status_bar');
+  assert.ok(body.includes('pl-chart') && body.includes('pl-ch-plot') && body.includes('pl-ch-zero'), 'supports native bar & diverging charts');
+  assert.ok(body.includes('act.style === "primary" ? " primary"'), 'supports primary overflow items');
+  assert.ok(body.includes('it.badge === "running"'), 'supports running/info badge');
+});

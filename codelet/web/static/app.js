@@ -3287,11 +3287,13 @@ function renderPluginPanelData(ev) {
     }
   }
 
-  // Optional compact status strip (replaces verbose status cards)
+  // Optional compact status strip (replaces verbose status cards; supports optional click params)
   if (ev.status_bar && typeof ev.status_bar === "object") {
     const sb = ev.status_bar;
     const tone = ["ok", "warn", "err"].includes(sb.tone) ? sb.tone : "";
-    const box = el("div", "pl-status-bar" + (tone ? ` tone-${tone}` : ""));
+    const sbClickable = sb.params && typeof sb.params === "object";
+    const box = el("div", "pl-status-bar" + (tone ? ` tone-${tone}` : "") + (sbClickable ? " clickable" : ""));
+    if (sb.title) box.title = String(sb.title);
     const top = el("div", "pl-sb-top");
     const left = el("div", "pl-sb-left");
     left.appendChild(el("span", "pl-sb-dot" + (tone ? ` ${tone}` : "")));
@@ -3304,8 +3306,42 @@ function renderPluginPanelData(ev) {
     if (sb.sub) {
       box.appendChild(el("div", "pl-sb-sub", String(sb.sub)));
     }
+    if (sbClickable) {
+      box.tabIndex = 0;
+      box.setAttribute("role", "button");
+      box.onclick = () => requestPluginPanel(pid, sb.params);
+      box.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); requestPluginPanel(pid, sb.params); } };
+    }
     pane.appendChild(box);
     renderedAny = true;
+  }
+
+  // Optional segmented sub-tabs (cleanly separates view switching from action buttons)
+  if (ev.subtabs && typeof ev.subtabs === "object" && Array.isArray(ev.subtabs.items) && ev.subtabs.items.length) {
+    const st = ev.subtabs;
+    const stParam = String(st.param || "view");
+    const curSub = st.selected != null ? String(st.selected) : String(st.items[0]?.value ?? "");
+    const bar = el("div", "pl-subtabs");
+    bar.setAttribute("role", "tablist");
+    st.items.forEach((item) => {
+      if (!item || typeof item !== "object") return;
+      const val = String(item.value ?? "");
+      const active = val === curSub;
+      const btn = el("button", "pl-subtab-btn" + (active ? " active" : ""), String(item.label || val));
+      btn.type = "button";
+      btn.setAttribute("role", "tab");
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+      if (item.title) btn.title = String(item.title);
+      btn.onclick = () => {
+        const patch = item.params && typeof item.params === "object" ? item.params : { [stParam]: val };
+        requestPluginPanel(pid, patch);
+      };
+      bar.appendChild(btn);
+    });
+    if (bar.childNodes.length) {
+      pane.appendChild(bar);
+      renderedAny = true;
+    }
   }
 
   // Optional interactive action buttons (supports overflow: true for "... 更多" menu)
@@ -3335,7 +3371,8 @@ function renderPluginPanelData(ev) {
       const menu = el("div", "pl-more-menu hidden");
       menu.setAttribute("role", "menu");
       overflowActs.forEach((act) => {
-        const item = el("button", "pl-more-item" + (act.style === "danger" ? " danger" : ""));
+        const mCls = act.style === "primary" ? " primary" : act.style === "danger" ? " danger" : "";
+        const item = el("button", "pl-more-item" + mCls);
         item.type = "button";
         item.setAttribute("role", "menuitem");
         if (act.title) item.title = String(act.title);
@@ -3533,6 +3570,121 @@ function renderPluginPanelData(ev) {
       const allItems = Array.isArray(sec.items) ? sec.items : [];
       const rowNodes = [];
 
+      // Optional native lightweight bar / diverging chart (replaces fragile CSS-via-title hacks)
+      if (sec.chart && typeof sec.chart === "object") {
+        const ch = sec.chart;
+        const chWrap = el("div", "pl-chart" + (ch.kind === "diverging" ? " is-diverging" : " is-bar"));
+        if (Array.isArray(ch.metrics) && ch.metrics.length) {
+          const mBar = el("div", "pl-ch-metrics");
+          ch.metrics.forEach((m) => {
+            if (!m || typeof m !== "object") return;
+            const mb = el("button", "pl-ch-metric" + (m.active ? " active" : ""), String(m.label || ""));
+            mb.type = "button";
+            if (m.title) mb.title = String(m.title);
+            if (m.params && typeof m.params === "object") {
+              mb.onclick = () => requestPluginPanel(pid, m.params);
+            }
+            mBar.appendChild(mb);
+          });
+          chWrap.appendChild(mBar);
+        }
+        if (ch.title || ch.right) {
+          const chHead = el("div", "pl-ch-head");
+          chHead.appendChild(el("span", "pl-ch-title", String(ch.title || "")));
+          if (ch.right) {
+            const rtCls = ch.right_badge === "ok" ? " good" : ch.right_badge === "err" ? " err" : ch.right_badge === "warn" ? " warn" : "";
+            chHead.appendChild(el("span", "pl-ch-right mono" + rtCls, String(ch.right)));
+          }
+          chWrap.appendChild(chHead);
+        }
+        if (ch.sub) {
+          chWrap.appendChild(el("div", "pl-ch-sub mono", String(ch.sub)));
+        }
+        const bars = Array.isArray(ch.bars) ? ch.bars : [];
+        if (bars.length) {
+          const plot = el("div", "pl-ch-plot");
+          if (ch.axis && typeof ch.axis === "object") {
+            const axis = el("div", "pl-ch-axis mono");
+            if (ch.axis.top) axis.appendChild(el("span", "pl-ch-ax-top", String(ch.axis.top)));
+            if (ch.axis.mid) axis.appendChild(el("span", "pl-ch-ax-mid", String(ch.axis.mid)));
+            if (ch.axis.bottom) axis.appendChild(el("span", "pl-ch-ax-bot", String(ch.axis.bottom)));
+            plot.appendChild(axis);
+          }
+          const cols = el("div", "pl-ch-cols");
+          bars.forEach((b) => {
+            if (!b || typeof b !== "object") return;
+            const tone = ["ok", "err", "flat", "accent", "muted"].includes(b.tone) ? b.tone : "accent";
+            const col = el("button", "pl-ch-col" + (b.active ? " active" : "") + ` tone-${tone}`);
+            col.type = "button";
+            if (b.tooltip) col.title = String(b.tooltip);
+            const rawR = Number(b.ratio);
+            const ratio = Number.isFinite(rawR) ? Math.max(-1, Math.min(1, rawR)) : 0;
+            const track = el("div", "pl-ch-track");
+            if (ch.kind === "diverging") {
+              const pos = el("div", "pl-ch-half pos");
+              const neg = el("div", "pl-ch-half neg");
+              const pct = Math.round(Math.abs(ratio) * 100);
+              if (ratio > 0) {
+                const fill = el("span", "pl-ch-fill pos");
+                fill.style.height = `${Math.max(4, pct)}%`;
+                pos.appendChild(fill);
+              } else if (ratio < 0) {
+                const fill = el("span", "pl-ch-fill neg");
+                fill.style.height = `${Math.max(4, pct)}%`;
+                neg.appendChild(fill);
+              } else {
+                const flat = el("span", "pl-ch-flat");
+                pos.appendChild(flat);
+              }
+              track.appendChild(pos);
+              track.appendChild(el("div", "pl-ch-zero"));
+              track.appendChild(neg);
+            } else {
+              const pct = Math.round(Math.max(0, ratio) * 100);
+              const fill = el("span", "pl-ch-fill" + (pct === 0 ? " is-zero" : ""));
+              fill.style.height = pct === 0 ? "2px" : `${Math.max(4, pct)}%`;
+              track.appendChild(fill);
+            }
+            col.appendChild(track);
+            const lblBox = el("div", "pl-ch-labels mono");
+            if (b.top_label != null && String(b.top_label) !== "") {
+              lblBox.appendChild(el("span", "pl-ch-top", String(b.top_label)));
+            }
+            if (b.sub_label != null && String(b.sub_label) !== "") {
+              lblBox.appendChild(el("span", "pl-ch-pct", String(b.sub_label)));
+            }
+            lblBox.appendChild(el("span", "pl-ch-day", String(b.label || "")));
+            col.appendChild(lblBox);
+            if (b.params && typeof b.params === "object") {
+              col.onclick = () => requestPluginPanel(pid, b.params);
+            } else {
+              col.disabled = true;
+            }
+            cols.appendChild(col);
+          });
+          plot.appendChild(cols);
+          chWrap.appendChild(plot);
+        }
+        if (ch.nav && typeof ch.nav === "object") {
+          const nav = el("div", "pl-ch-nav");
+          const prevB = el("button", "ck-mini-btn pl-nav-btn", "‹");
+          prevB.type = "button";
+          prevB.title = currentLang === "en" ? "Older window" : "更早窗口";
+          prevB.disabled = !ch.nav.prev;
+          if (ch.nav.prev) prevB.onclick = () => requestPluginPanel(pid, ch.nav.prev);
+          const nextB = el("button", "ck-mini-btn pl-nav-btn", "›");
+          nextB.type = "button";
+          nextB.title = currentLang === "en" ? "Newer window" : "更近窗口";
+          nextB.disabled = !ch.nav.next;
+          if (ch.nav.next) nextB.onclick = () => requestPluginPanel(pid, ch.nav.next);
+          nav.appendChild(prevB);
+          nav.appendChild(el("span", "pl-ch-nav-lbl", String(ch.nav.label || "")));
+          nav.appendChild(nextB);
+          chWrap.appendChild(nav);
+        }
+        body.appendChild(chWrap);
+      }
+
       // Optional client-side filter chips & search box
       const hasFilters = Array.isArray(sec.filters) && sec.filters.length > 0;
       const hasSearch = Boolean(sec.searchable);
@@ -3590,7 +3742,10 @@ function renderPluginPanelData(ev) {
       }
 
       allItems.forEach((it) => {
-        const bCls = it.badge === "ok" ? " good" : it.badge === "warn" ? " warn" : it.badge === "err" ? " err" : "";
+        const bCls = it.badge === "ok" ? " good"
+          : it.badge === "warn" ? " warn"
+          : it.badge === "err" ? " err"
+          : (it.badge === "info" || it.badge === "running") ? " info" : "";
         const hasRich = Boolean(it.sub) || (it.params && typeof it.params === "object") || (Array.isArray(it.actions) && it.actions.length);
         if (!hasRich) {
           const row = el("div", "kv");
