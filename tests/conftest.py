@@ -7,7 +7,7 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def _isolate_global_user_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Redirect default SessionStore and workspace_states away from ~/.codelet."""
+    """Redirect default SessionStore, settings, usage logs, and workspace_states away from ~/.codelet."""
     monkeypatch.setattr("codelet.persistence.session.SESSION_DIR", tmp_path / "_test_sessions")
     monkeypatch.setattr("codelet.persistence.plans.PLANS_DIR", tmp_path / "_test_plans")
     try:
@@ -16,8 +16,17 @@ def _isolate_global_user_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
             "codelet.web.server._workspace_states_file",
             lambda: tmp_path / "_test_workspace_states.json",
         )
+        monkeypatch.setattr(
+            "codelet.web.server._user_settings_file",
+            lambda: tmp_path / "_test_settings.json",
+        )
     except Exception:
         pass
+    # Never append test telemetry/errors/cache into the user's real ~/.codelet logs.
+    monkeypatch.setattr("codelet.plugins.builtin.cockpit.default_usage_path", lambda: tmp_path / "_test_cockpit_usage.jsonl")
+    monkeypatch.setattr("codelet.trajectory.TOOL_ERRORS_LOG", tmp_path / "_test_tool_errors.jsonl")
+    monkeypatch.setattr("codelet.session_audit.DEFAULT_USAGE_LOG", tmp_path / "_test_cockpit_usage.jsonl")
+    monkeypatch.setattr("codelet.llm.models.default_cache_path", lambda: tmp_path / "_test_models_cache.json")
     # App-scope plugins and managed sessions keep registries in ~/.codelet; a test app
     # must never restore (and start) the user's real plugin schedulers.
     monkeypatch.setattr("codelet.plugins.app._registry_path", lambda: tmp_path / "_test_app_plugins.json")
