@@ -191,3 +191,30 @@ def manage(workspace: Path, action: str, ids: list[str], owners: set[str]) -> in
                 folder.rename(target)
             count += 1
     return count
+
+
+def resolve_upload(workspace: Path, upload_id: str) -> Path | None:
+    """Safely resolve a workspace upload by 32-hex `upload_id` (pending or claimed).
+
+    Rejects path traversal, symlinks/reparse points, marker files, and ambiguous folders.
+    """
+    uid = str(upload_id or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{32}", uid):
+        return None
+    try:
+        root = _root(workspace)
+    except (OSError, ValueError):
+        return None
+    folder = root / uid
+    try:
+        if not folder.is_dir() or not _plain(folder):
+            return None
+        files = [
+            p for p in folder.iterdir()
+            if p.name not in (PENDING, RELEASED) and _plain(p) and p.is_file()
+        ]
+    except OSError:
+        return None
+    if len(files) != 1:
+        return None
+    return files[0]

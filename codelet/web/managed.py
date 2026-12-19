@@ -59,6 +59,7 @@ class FanoutSink(TurnEventSink):
 
     def emit(self, frame: dict[str, Any], *, record: bool = True) -> None:
         frame = {**frame, "session_id": self._session.id}
+        self.stamp_seq(frame)
         if record:
             self._record(frame)
         for q in list(self.subscribers):
@@ -105,7 +106,7 @@ class ManagedSession:
         self.unread = False
         self.cancelled_last_turn = False
         self._cancel_requested = False
-        self._queue: asyncio.Queue[tuple[str, str, list[dict[str, Any]], RunStatus | None]] = asyncio.Queue(maxsize=32)
+        self._queue: asyncio.Queue[tuple[str, str, list[dict[str, Any]], RunStatus | None, str]] = asyncio.Queue(maxsize=32)
         self._status: RunStatus | None = None
         self._runner: asyncio.Task[Any] | None = None
         self._current: asyncio.Task[Any] | None = None
@@ -168,13 +169,13 @@ class ManagedSession:
         return self._queue.full()
 
     def submit(self, text: str, *, source: str, attachments: list[dict[str, Any]] | None = None,
-               on_status: RunStatus | None = None) -> None:
-        self.manager.call_soon(lambda: self._enqueue(text, source, attachments or [], on_status))
+               on_status: RunStatus | None = None, origin: str = "local") -> None:
+        self.manager.call_soon(lambda: self._enqueue(text, source, attachments or [], on_status, origin))
 
     def _enqueue(self, text: str, source: str, attachments: list[dict[str, Any]],
-                 on_status: RunStatus | None = None) -> None:
+                 on_status: RunStatus | None = None, origin: str = "local") -> None:
         try:
-            self._queue.put_nowait((text, source, attachments, on_status))
+            self._queue.put_nowait((text, source, attachments, on_status, origin))
         except asyncio.QueueFull:
             _report(on_status, "error", "Session queue full")
             if on_status is None:
@@ -192,7 +193,7 @@ class ManagedSession:
         # Drain pending queued prompts so cancel stops the whole queue, not just the current turn.
         while not self._queue.empty():
             try:
-                *_, status = self._queue.get_nowait()
+                _text, _src, _att, status, _origin = self._queue.get_nowait()
                 self._queue.task_done()
                 _report(status, "cancelled")
             except asyncio.QueueEmpty:
@@ -205,8 +206,9 @@ class ManagedSession:
 
     async def _run_queue(self) -> None:
         while not self._queue.empty() and not self._cancel_requested:
-            text, source, attachments, self._status = await self._queue.get()
+            text, source, attachments, self._status, origin = await self._queue.get()
             self._current = asyncio.current_task()
+            self._current_origin = origin
             _report(self._status, "running")
             try:
                 outcome, error = await self._run_turn(text, source, attachments)
@@ -216,16 +218,24 @@ class ManagedSession:
                 raise
             except Exception as exc:
                 _report(self._status, "error", str(exc))
-                self.sink.emit({"type": "error", "message": str(exc)}, record=False)
+                if getattr(self, "sink", None) is not None:
+                    self.sink.emit({"type": "error", "message": str(exc)}, record=False)
             finally:
                 self.busy = False
                 self._current = None
+                self._current_origin = "local"
                 self._status = None
                 self._queue.task_done()
             if self._cancel_requested:
                 break
 
-    async def _run_turn(self, text: str, source: str, attachments: list[dict[str, Any]]) -> tuple[str, str]:
+    async def _run_turn(
+        self,
+        text: str,
+        source: str,
+        attachments: list[dict[str, Any]],
+    ) -> tuple[str, str]:
+        origin = str(getattr(self, "_current_origin", "local") or "local")
         async with self._turn_lock:
             interactive = source in ("user", "continue_text")
             prompt = text if interactive else f"[auto · plugin {source}]\n{text}"
@@ -243,7 +253,12 @@ class ManagedSession:
             plan_updated = False
             try:
                 images = self.manager.images_for(attachments)
-                final_text = await self.agent.run_async(prompt, images=images or None, turn_source=source)
+                final_text = await self.agent.run_async(
+                    prompt,
+                    images=images or None,
+                    turn_source=source,
+                    turn_origin=origin,
+                )
                 is_plan_turn = (
                     self.agent.config.permission_mode == PermissionMode.PLAN
                     or getattr(getattr(self.agent, "_turn", None), "label", "") == "plan"
@@ -293,6 +308,17 @@ class ManagedSession:
                 self.sink.emit(turn_done(self.agent, cancelled=cancelled, failed=bool(error)), record=False)
                 if not self.sink.subscribers:
                     self.unread = True
+                self.manager.emit_event({
+                    "level": "alert" if error else "turn_done",
+                    "kind": "managed_turn_done",
+                    "session_id": self.id,
+                    "title": self.title,
+                    "workspace": str(self.workspace),
+                    "workspace_name": self.workspace.name,
+                    "cancelled": cancelled,
+                    "failed": bool(error),
+                    "summary": str(error or "已完成"),
+                })
                 self.manager.changed()
 
             if cancelled:
@@ -322,6 +348,17 @@ class ManagedSession:
         self.pending[req_id] = (fut, full)
         _report(self._status, "waiting")
         self.sink.emit(full, record=False)
+        self.manager.emit_event({
+            "level": "critical_hitl",
+            "kind": str(frame.get("type") or "permission_request"),
+            "session_id": self.id,
+            "req_id": req_id,
+            "title": self.title,
+            "workspace": str(self.workspace),
+            "workspace_name": self.workspace.name,
+            "tool": str(frame.get("tool") or ""),
+            "summary": str(frame.get("diff") or frame.get("title") or frame.get("summary") or "")[:300],
+        })
         self.manager.changed(attention_for=self)
         try:
             return await fut
@@ -329,7 +366,9 @@ class ManagedSession:
             self.pending.pop(req_id, None)
             if not self.pending and not self._cancel_requested:
                 _report(self._status, "running")
-            if frame["type"] == "user_question":
+            if frame["type"] == "permission_request":
+                self.sink.emit({"type": "permission_resolved", "id": req_id}, record=False)
+            elif frame["type"] == "user_question":
                 self.sink.emit({"type": "user_question_resolved", "id": req_id}, record=False)
             elif frame["type"] == "plan_approval_request":
                 self.sink.emit({"type": "plan_approval_resolved", "id": req_id}, record=False)
@@ -365,14 +404,21 @@ class ManagedSessionManager:
     """One per web app. `agent_factory(workspace, mode, sink, session)` builds an AgentLoop."""
 
     def __init__(self, agent_factory: Callable[..., Any], *, broadcast: Callable[[dict[str, Any]], None],
-                 images_for: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None) -> None:
+                 images_for: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
+                 on_event: Callable[[dict[str, Any]], None] | None = None) -> None:
         self._agent_factory = agent_factory
         self._broadcast = broadcast
         self._images_for = images_for
+        self._on_event = on_event
         self.sessions: dict[str, ManagedSession] = {}
         self._by_key: dict[str, str] = {}
         self._lock = threading.Lock()
         self.loop: asyncio.AbstractEventLoop | None = None
+
+    def emit_event(self, event: dict[str, Any]) -> None:
+        if callable(self._on_event):
+            with contextlib.suppress(Exception):
+                self._on_event(event)
 
     # ---- loop plumbing ----
     def bind(self, loop: asyncio.AbstractEventLoop) -> None:

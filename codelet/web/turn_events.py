@@ -1,6 +1,7 @@
 """Shared wire events and replay boundaries for foreground and managed turns."""
 from __future__ import annotations
 
+from collections import deque
 import contextlib
 import time
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
@@ -51,9 +52,9 @@ def turn_done(agent: AgentLoop, *, cancelled: bool, failed: bool) -> TurnDone:
 
 
 def delta_metadata(frame: dict[str, Any]) -> dict[str, Any] | None:
-    """Two adjacent text fragments may merge only when all other fields match."""
+    """Two adjacent text fragments may merge only when all non-seq fields match."""
     if frame.get("type") in ("text_delta", "reasoning_delta") and isinstance(frame.get("text"), str):
-        return {k: v for k, v in frame.items() if k != "text"}
+        return {k: v for k, v in frame.items() if k not in ("text", "seq")}
     return None
 
 
@@ -68,11 +69,52 @@ class TurnEventSink:
     wants_stream = True
     handles_max_turns_ui = True
 
-    def __init__(self) -> None:
+    def __init__(self, *, seq_buffer_size: int = 500) -> None:
         self.recording = False
         self._events: list[dict[str, Any]] = []
         self._meta: dict[str, Any] | None = None
         self._chunks: list[str] = []
+        self._seq: int = 0
+        self._seq_ring: deque[dict[str, Any]] = deque(maxlen=max(32, int(seq_buffer_size or 500)))
+
+    @property
+    def latest_seq(self) -> int:
+        return self._seq
+
+    def stamp_seq(self, frame: dict[str, Any]) -> dict[str, Any]:
+        """Assign a monotonically increasing per-sink sequence number and retain
+        a bounded copy for weak-network incremental reconnect (`resume_from`)."""
+        self._seq += 1
+        stamped = {**frame, "seq": self._seq}
+        meta = delta_metadata(stamped)
+        if meta is not None and self._seq_ring:
+            tail = self._seq_ring[-1]
+            if delta_metadata(tail) == meta and len(tail.get("text", "")) + len(stamped["text"]) <= 8192:
+                tail["text"] = tail["text"] + stamped["text"]
+                tail["seq"] = self._seq
+                return stamped
+        self._seq_ring.append(dict(stamped))
+        return stamped
+
+    def events_since(self, last_seq: int) -> tuple[list[dict[str, Any]], bool]:
+        """Return `(events, gap)` after `last_seq`.
+        `gap=True` means `last_seq` fell out of the ring buffer (caller should send full `resumed`)."""
+        try:
+            since = int(last_seq)
+        except (TypeError, ValueError):
+            return [], True
+        if since < 0 or since > self._seq:
+            return [], True
+        if since == self._seq:
+            return [], False
+        if not self._seq_ring:
+            return [], True
+        oldest_seq = int(self._seq_ring[0].get("seq", 0))
+        # If the oldest buffered frame is strictly more than 1 ahead of `since` (and not merged from since+1),
+        # some intermediate events were evicted.
+        if since + 1 < oldest_seq:
+            return [], True
+        return [dict(ev) for ev in self._seq_ring if int(ev.get("seq", 0)) > since], False
 
     def start_turn(self) -> None:
         self.end_turn()

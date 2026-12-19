@@ -26,6 +26,7 @@ class _Batch:
     meta: dict[str, Any] | None = None
     parts: list[str] | None = None
     snapshot: bool = False
+    seq: int | None = None
 
 
 class Outbox:
@@ -62,6 +63,7 @@ class Outbox:
         meta = delta_metadata(frame)
         if meta is not None:
             text = frame["text"]
+            seq = frame.get("seq")
             tail = self._items[-1] if self._items else None
             # JSON string escaping is additive, excluding the surrounding quotes.
             extra = len(_encode(text).encode()) - 2
@@ -72,11 +74,16 @@ class Outbox:
                     return
                 tail.parts.append(text)
                 tail.size += extra
+                if isinstance(seq, int):
+                    tail.seq = seq
                 self.queued_bytes += extra
                 self.peak_bytes = max(self.peak_bytes, self.queued_bytes)
                 return
-            size = len(_encode({**meta, "text": ""}).encode()) + extra
-            batch = _Batch("", size, meta, [text])
+            base_meta = {**meta, "text": ""}
+            if isinstance(seq, int):
+                base_meta["seq"] = seq
+            size = len(_encode(base_meta).encode()) + extra
+            batch = _Batch("", size, meta, [text], seq=seq if isinstance(seq, int) else None)
         else:
             payload = _encode(frame)
             size = len(payload.encode())
@@ -104,5 +111,8 @@ class Outbox:
         else:
             self.queued_bytes -= batch.size
         if batch.parts and batch.meta:
-            return _encode({**batch.meta, "text": "".join(batch.parts)})
+            out_frame = {**batch.meta, "text": "".join(batch.parts)}
+            if batch.seq is not None:
+                out_frame["seq"] = batch.seq
+            return _encode(out_frame)
         return batch.payload

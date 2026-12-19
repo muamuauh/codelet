@@ -22,8 +22,9 @@ def describe(message: dict[str, Any]) -> tuple[str, str]:
     text = "".join(str(b["text"])[:96] for b in blocks if b.get("type") == "text" and b.get("text"))[:96]
     if role == "user":
         has_result = any(b.get("type") == "tool_result" for b in blocks)
-        if text:
-            return ("user_result" if has_result else "user"), text
+        has_image = any(b.get("type") == "image" for b in blocks)
+        if text or has_image:
+            return ("user_result" if has_result else "user"), (text or "[image]")
         return ("skip" if has_result else "reset"), ""
     if role == "assistant":
         if any(b.get("type") == "tool_use" for b in blocks):

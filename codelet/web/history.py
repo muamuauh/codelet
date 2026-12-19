@@ -317,6 +317,7 @@ def _transcript(
                 out.append({"role": "user", "text": _strip_internal_notes(content), "tools": [], "steps": [], "ts": msg_ts})
                 continue
             text_parts: list[str] = []
+            image_meta: list[dict[str, Any]] = []
             has_tool_result = False
             for block in content or []:
                 if not isinstance(block, dict):
@@ -326,10 +327,25 @@ def _transcript(
                     has_tool_result = True
                 elif btype == "text" and block.get("text"):
                     text_parts.append(str(block.get("text")))
-            if text_parts:
+                elif btype == "image":
+                    src = block.get("source") if isinstance(block.get("source"), dict) else {}
+                    b64 = str(src.get("data") or "")
+                    image_meta.append({
+                        "media_type": str(src.get("media_type") or "image/png"),
+                        "size_bytes": (len(b64) * 3) // 4 if b64 else 0,
+                    })
+            if text_parts or image_meta:
                 active_assistant = None
-                out.append({"role": "user", "text": _strip_internal_notes("".join(text_parts)),
-                            "tools": [], "steps": [], "ts": msg_ts})
+                entry: dict[str, Any] = {
+                    "role": "user",
+                    "text": _strip_internal_notes("".join(text_parts)),
+                    "tools": [],
+                    "steps": [],
+                    "ts": msg_ts,
+                }
+                if image_meta:
+                    entry["images"] = image_meta
+                out.append(entry)
             elif not has_tool_result:
                 active_assistant = None
             continue

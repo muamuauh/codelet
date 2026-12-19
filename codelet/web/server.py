@@ -20,6 +20,7 @@ from collections import OrderedDict
 import asyncio
 import base64
 import contextlib
+import hashlib
 import hmac
 import json
 import mimetypes
@@ -271,21 +272,49 @@ def _can_fetch_models(base_url: str | None, api_key: str | None, provider: str) 
 
 
 class WebSocketSink(TurnEventSink):
-    """Detaching a viewer pauses delivery while recording continues."""
+    """Detaching a viewer pauses delivery while recording continues.
+
+    Supports multiple concurrent subscribers (co-viewers) so desktop and remote
+    devices can observe the exact same live ordinary conversation without
+    creating duplicate AgentLoops.
+    """
 
     def __init__(self, outbound: FrameSink) -> None:
         super().__init__()
         self._out = outbound
+        self.subscribers: list[FrameSink] = [outbound]
         self.pending: dict[str, asyncio.Future[bool]] = {}
         self.pending_meta: dict[str, dict[str, Any]] = {}
         self.pending_questions: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self.pending_plan_approvals: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self.attached: bool = True
 
+    def add_subscriber(self, out: FrameSink) -> None:
+        if out not in self.subscribers:
+            self.subscribers.append(out)
+
+    def remove_subscriber(self, out: FrameSink) -> None:
+        with contextlib.suppress(ValueError):
+            self.subscribers.remove(out)
+        if self._out is out and self.subscribers:
+            self._out = self.subscribers[0]
+
+    def deliver(self, frame: dict[str, Any]) -> None:
+        targets: list[FrameSink] = []
+        for s in list(self.subscribers):
+            if s not in targets:
+                targets.append(s)
+        if self._out is not None and self._out not in targets:
+            targets.append(self._out)
+        for q in targets:
+            with contextlib.suppress(Exception):
+                q.put_nowait(frame)
+
     def _emit(self, frame: dict[str, Any]) -> None:
+        self.stamp_seq(frame)
         self._record(frame)
         if self.attached:
-            self._out.put_nowait(frame)
+            self.deliver(frame)
 
 
 _BUILTIN_SLASH_COMMANDS: list[dict[str, str]] = [
@@ -440,15 +469,22 @@ class Connection:
 
     def __init__(
         self,
-        ws: WebSocket,
+        ws: Any,
         settings: dict[str, Any],
         catalog: ModelCatalog | None = None,
         managed: "ManagedSessionManager | None" = None,
         all_connections: "set[Connection] | None" = None,
         bg_registry: "dict[str, _BgSession] | None" = None,
         on_persist_domains: "Callable[[list[str]], None] | None" = None,
+        *,
+        origin: str = "local",
+        device_id: str = "",
+        on_event: "Callable[[dict[str, Any]], None] | None" = None,
     ) -> None:
         self.ws = ws
+        self.origin = str(origin or "local").strip().lower() or "local"
+        self.device_id = str(device_id or "")
+        self._on_event = on_event
         # App-level managed sessions (plugin-owned, run without a viewer) and the one
         # this connection is currently looking at, if any.
         self.managed_mgr = managed
@@ -537,9 +573,40 @@ class Connection:
         self.sink = WebSocketSink(self.outbound)
         return True
 
+    def _emit_bus_event(self, event: dict[str, Any]) -> None:
+        if callable(self._on_event):
+            with contextlib.suppress(Exception):
+                self._on_event(event)
+
+    def _viewers_of(self, sink: WebSocketSink) -> list["Connection"]:
+        peers: list[Connection] = []
+        if self._all_connections is not None:
+            for c in list(self._all_connections):
+                if getattr(c, "sink", None) is sink:
+                    peers.append(c)
+        if getattr(self, "sink", None) is sink and self not in peers:
+            peers.append(self)
+        return peers
+
+    def _detach_if_shared(self) -> bool:
+        """If other connections are still co-viewing this ordinary session,
+        unsubscribe ONLY this connection without disposing the shared agent."""
+        if self.managed is not None or self.sink is None:
+            return False
+        peers = [c for c in self._viewers_of(self.sink) if c is not self]
+        if not peers:
+            return False
+        self.sink.remove_subscriber(self.outbound)
+        self.sink = WebSocketSink(self.outbound)
+        self.busy = False
+        self._active_turn_task = None
+        return True
+
     def _detach_foreground_if_busy(self) -> bool:
         """Move an actively running foreground turn into `_bg_sessions` so switching
         conversations never mutates its live context or interrupts its tools."""
+        if self._detach_if_shared():
+            return True
         if not self.busy or self.store is None:
             return False
         sid = self.store.id
@@ -815,7 +882,7 @@ class Connection:
         return snap
 
     async def _confirm(self, tool_name: str, diff: str, sink: WebSocketSink | None = None) -> Any:
-        """Async diff approval: ask the browser, await the click (tracks source session/workspace)."""
+        """Async diff approval: ask all active viewers, await the click (tracks source session/workspace)."""
         req_id = uuid.uuid4().hex[:8]
         fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         target = sink or self.sink
@@ -826,11 +893,13 @@ class Connection:
         src_sid = viewer.store.id if viewer and viewer.store else (bg.store.id if bg else "")
         src_ws = viewer.workspace if viewer else (bg.workspace if bg else self.workspace)
         ws_name = Path(src_ws).name if src_ws else ""
+        preview_sha256 = hashlib.sha256(str(diff or "").encode("utf-8")).hexdigest()
         frame = {
             "type": "permission_request",
             "id": req_id,
             "tool": tool_name,
             "diff": diff,
+            "preview_sha256": preview_sha256,
             "session_id": src_sid,
             "workspace": src_ws,
             "workspace_name": ws_name,
@@ -838,20 +907,96 @@ class Connection:
             "ts": time.time(),
         }
         target.pending_meta[req_id] = frame
-        # Push to current outbound (or active connections if original WS disconnected).
+        # Push to all active viewers of this sink (or all connections if background).
         if not is_bg:
-            target._out.put_nowait(frame)
+            target.deliver(frame)
         elif self._all_connections:
             for c in list(self._all_connections):
                 with contextlib.suppress(Exception):
                     c.outbound.put_nowait({**frame, "type": "bg_permission_request"})
         else:
             self.outbound.put_nowait(frame)
+        self._emit_bus_event({
+            "level": "critical_hitl",
+            "kind": "permission_request",
+            "req_id": req_id,
+            "session_id": src_sid,
+            "workspace": src_ws,
+            "workspace_name": ws_name,
+            "tool": tool_name,
+            "preview_sha256": preview_sha256,
+            "summary": str(diff or "")[:300],
+        })
         try:
             return await fut
         finally:
             target.pending.pop(req_id, None)
             target.pending_meta.pop(req_id, None)
+            resolved_frame = {
+                "type": "permission_resolved",
+                "id": req_id,
+                "session_id": src_sid,
+            }
+            target.deliver(resolved_frame)
+            if self._all_connections:
+                for c in list(self._all_connections):
+                    if c.outbound not in target.subscribers and c.outbound is not target._out:
+                        with contextlib.suppress(Exception):
+                            c.outbound.put_nowait(resolved_frame)
+
+    def _resolve_permission(
+        self,
+        req_id: str,
+        decision: Any,
+        *,
+        expected_sha256: str = "",
+    ) -> str:
+        """Resolve a pending tool permission across this connection, background turns,
+        sibling connections, or managed sessions.
+
+        Returns `'resolved'`, `'hash_mismatch'`, or `'expired'`.
+        """
+        if not req_id:
+            return "expired"
+
+        def _try_sink(sink_obj: WebSocketSink) -> str | None:
+            fut = sink_obj.pending.get(req_id)
+            if fut is None or fut.done():
+                return None
+            if expected_sha256:
+                meta = sink_obj.pending_meta.get(req_id) or {}
+                actual = str(meta.get("preview_sha256") or "")
+                if actual and not hmac.compare_digest(actual, expected_sha256):
+                    return "hash_mismatch"
+            fut.set_result(decision)
+            return "resolved"
+
+        res = _try_sink(self.sink)
+        if res is not None:
+            return res
+        for bg in list(self._bg_sessions.values()):
+            res = _try_sink(bg.sink)
+            if res is not None:
+                return res
+        if self._all_connections:
+            for peer in list(self._all_connections):
+                if peer is self:
+                    continue
+                res = _try_sink(peer.sink)
+                if res is not None:
+                    return res
+        if self.managed_mgr is not None:
+            for ms in list(self.managed_mgr.sessions.values()):
+                entry = ms.pending.get(req_id)
+                if entry is not None and not entry[0].done():
+                    if expected_sha256:
+                        diff_txt = str(entry[1].get("diff") or "")
+                        actual = hashlib.sha256(diff_txt.encode("utf-8")).hexdigest()
+                        if not hmac.compare_digest(actual, expected_sha256):
+                            return "hash_mismatch"
+                    if ms.resolve(req_id, decision):
+                        return "resolved"
+        return "expired"
 
     async def _ask_user(
         self,
@@ -1108,25 +1253,12 @@ class Connection:
                         decision["persist_domain"] = True
                     if remember:
                         decision["remember"] = True
-            req_key = str(frame.get("id"))
-            fut = self.pending.get(req_key)
-            if fut is None:
-                fut = next((b.sink.pending[req_key] for b in self._bg_sessions.values() if req_key in b.sink.pending), None)
-            if fut is not None and not fut.done():
-                fut.set_result(decision)
-            else:
-                resolved = False
-                if self._all_connections:
-                    for peer in list(self._all_connections):
-                        pfut = peer.pending.get(req_key)
-                        if pfut is not None and not pfut.done():
-                            pfut.set_result(decision)
-                            resolved = True
-                            break
-                if not resolved and self.managed_mgr is not None:
-                    for ms in list(self.managed_mgr.sessions.values()):
-                        if ms.resolve(req_key, decision):
-                            break
+            req_key = str(frame.get("id") or "")
+            self._resolve_permission(
+                req_key,
+                decision,
+                expected_sha256=str(frame.get("preview_sha256") or ""),
+            )
         elif kind == "ping":
             self.send({"type": "pong", "ts": frame.get("ts")})
         elif kind == "answer_question":
@@ -1165,7 +1297,9 @@ class Connection:
             self._set_workspace(str(frame.get("path", "")))
         elif kind == "resume":
             sid = str(frame.get("id", ""))
-            await self._resume(sid)
+            raw_seq = frame.get("last_seq")
+            last_seq = int(raw_seq) if isinstance(raw_seq, int) or (isinstance(raw_seq, str) and raw_seq.isdigit()) else None
+            await self._resume(sid, last_seq=last_seq)
             self.send({"type": "resume_finished", "session_id": self.store.id if self.store else "", "target": sid})
         elif kind == "set_tool_enabled":
             self.agent.set_tool_enabled(str(frame.get("name", "")), bool(frame.get("enabled")))
@@ -1555,17 +1689,23 @@ class Connection:
             return
         if self.managed is not None:
             try:
-                self.managed.submit(prompt, source="continue_text" if text_only else "user",
-                                    attachments=[a for a in attachments if a.get("is_image") and a.get("path")])
+                self.managed.submit(
+                    prompt,
+                    source="continue_text" if text_only else "user",
+                    attachments=[a for a in attachments if a.get("is_image") and a.get("path")],
+                    origin=self.origin,
+                )
             except asyncio.QueueFull:
                 self.send({"type": "error", "message": "Session queue full"})
             return
-        if self.busy:
+        if self.busy or any(v.busy for v in self._viewers_of(self.sink)):
             self.send({"type": "notice", "message": "still working on the previous turn",
                        "level": "warn"})
             return
-        self.busy = True
-        self._active_turn_task = asyncio.current_task()
+        cur_task = asyncio.current_task()
+        for v in self._viewers_of(self.sink):
+            v.busy = True
+            v._active_turn_task = cur_task
 
         # Bind run-scoped references so detaching this session to background while
         # the user views another conversation never cross-contaminates state.
@@ -1605,7 +1745,9 @@ class Connection:
                     self._aux_tasks.add(task_title)
                     task_title.add_done_callback(self._aux_tasks.discard)
 
-            options = {"turn_source": "continue_text"} if text_only else {}
+            options: dict[str, Any] = {"turn_origin": self.origin}
+            if text_only:
+                options["turn_source"] = "continue_text"
             final_text = await run_agent.run_async(prompt, images=images or None, **options)
             plan_updated = False
             is_plan_turn = (
@@ -1625,64 +1767,80 @@ class Connection:
             if run_store is not None:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(run_store.record, run_agent)
-            if (viewer := self._viewer(run_sink)) is not None:
-                if plan_updated:
-                    viewer.send({"type": "plan", "plan": run_agent.plan_state})
-                if just_completed_todos > 0:
-                    viewer.send(viewer._todos_frame(run_agent, just_completed=just_completed_todos))
-                viewer.send({"type": "telemetry", **run_agent.telemetry.snapshot()})
-                if run_store is not None:
-                    viewer.send({
-                        "type": "sessions_changed",
-                        "active_session_id": run_store.id,
-                        "running_sessions": [s for s in viewer._running_session_ids() if s != run_sid],
-                    })
+            if (viewers := self._viewers_of(run_sink)):
+                for v in viewers:
+                    if plan_updated:
+                        v.send({"type": "plan", "plan": run_agent.plan_state})
+                    if just_completed_todos > 0:
+                        v.send(v._todos_frame(run_agent, just_completed=just_completed_todos))
+                    v.send({"type": "telemetry", **run_agent.telemetry.snapshot()})
+                    if run_store is not None:
+                        v.send({
+                            "type": "sessions_changed",
+                            "active_session_id": run_store.id,
+                            "running_sessions": [s for s in v._running_session_ids() if s != run_sid],
+                        })
         except asyncio.CancelledError:
             bg_cancelled = True
             if run_store is not None and run_agent.context.messages:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(run_store.record, run_agent)
-            if (viewer := self._viewer(run_sink)) is not None:
+            for v in self._viewers_of(run_sink):
                 if run_store is not None and run_agent.context.messages:
-                    viewer.send({
+                    v.send({
                         "type": "sessions_changed",
                         "active_session_id": run_store.id,
-                        "running_sessions": [s for s in viewer._running_session_ids() if s != run_sid],
+                        "running_sessions": [s for s in v._running_session_ids() if s != run_sid],
                     })
-                viewer.send({"type": "turn_cancelled"})
-                viewer.send({"type": "notice", "message": "Stopped by user.", "level": "warn"})
+                v.send({"type": "turn_cancelled"})
+                v.send({"type": "notice", "message": "Stopped by user.", "level": "warn"})
         except Exception as exc:  # never kill the socket on a turn error
             bg_error = f"{type(exc).__name__}: {exc}"
             if run_store is not None and run_agent.context.messages:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(run_store.record, run_agent)
-            if (viewer := self._viewer(run_sink)) is not None:
-                viewer.send(error_frame(exc))
+            for v in self._viewers_of(run_sink):
+                v.send(error_frame(exc))
         finally:
             run_sink.end_turn()
             self._bg_sessions.pop(run_sid, None)
-            viewer = self._viewer(run_sink)
+            self._emit_bus_event({
+                "level": "alert" if bg_error else "turn_done",
+                "kind": "turn_done",
+                "session_id": run_sid,
+                "workspace": str(run_agent.workspace),
+                "workspace_name": Path(run_agent.workspace).name,
+                "cancelled": bg_cancelled,
+                "failed": bool(bg_error),
+                "summary": str(bg_error or getattr(run_agent, "last_turn_final_text", "") or "已完成")[:300],
+            })
+            viewers = self._viewers_of(run_sink)
+            viewer = viewers[0] if viewers else None
             if viewer is not None:
-                viewer.busy = False
-                viewer._active_turn_task = None
-                viewer._turn_base_msg_count = 0
-                viewer._turn_user_text = ""
-                # Push updated capability frames only when the sets actually changed.
-                if set(run_agent.registry.names()) != tools_before:
-                    viewer.send({"type": "tools", "tools": run_agent.tools_state()})
+                done_frame = turn_done(run_agent, cancelled=bg_cancelled, failed=bool(bg_error))
+                tools_changed = set(run_agent.registry.names()) != tools_before
                 skills_after = run_agent.skills_state()
-                if {(s["name"], s["source"], s.get("category", "")) for s in skills_after} != skills_before:
-                    viewer.send({"type": "skills", "skills": skills_after})
+                skills_changed = {(s["name"], s["source"], s.get("category", "")) for s in skills_after} != skills_before
                 plugins_changed = list(run_agent._applied_plugins.names) != plugins_before
-                if plugins_changed:
-                    plugins_after = run_agent.plugins_state()
-                    viewer.send(viewer._plugins_frame(run_agent, plugins_after))
-                    viewer.send({"type": "commands", "commands": viewer._commands_data()})
+                plugins_after = run_agent.plugins_state() if plugins_changed else None
                 panels_after = run_agent.panels_state()
-                if panels_after != panels_before:
-                    viewer.send({"type": "panels", "panels": panels_after})
-                viewer.send({"type": "cockpit", **viewer._cockpit_snapshot()})
-                viewer.send(turn_done(run_agent, cancelled=bg_cancelled, failed=bool(bg_error)))
+                panels_changed = panels_after != panels_before
+                for v in viewers:
+                    v.busy = False
+                    v._active_turn_task = None
+                    v._turn_base_msg_count = 0
+                    v._turn_user_text = ""
+                    if tools_changed:
+                        v.send({"type": "tools", "tools": run_agent.tools_state()})
+                    if skills_changed:
+                        v.send({"type": "skills", "skills": skills_after})
+                    if plugins_changed and plugins_after is not None:
+                        v.send(v._plugins_frame(run_agent, plugins_after))
+                        v.send({"type": "commands", "commands": v._commands_data()})
+                    if panels_changed:
+                        v.send({"type": "panels", "panels": panels_after})
+                    v.send({"type": "cockpit", **v._cockpit_snapshot()})
+                    v.send(done_frame)
                 # Phase 2: optional inline health nudges & async next-step suggestion chips
                 auto_cfg = getattr(run_agent.config, "autonomy", None)
                 if auto_cfg is not None and not bg_cancelled and not bg_error:
@@ -1840,6 +1998,7 @@ class Connection:
             "is_managed": True,
             "busy": ms.busy,
             "live_events": ms.live_events(),
+            "latest_seq": ms.sink.latest_seq,
             "running_sessions": self._running_session_ids(),
             "managed": ms.info(),
             "plan": getattr(self.agent, "plan_state", None),
@@ -2789,7 +2948,30 @@ class Connection:
         except Exception as exc:
             self.send({"type": "error", "message": f"profile switch failed: {exc}"})
 
-    async def _resume(self, session_id: str) -> None:
+    async def _resume(self, session_id: str, *, last_seq: int | None = None) -> None:
+        # Incremental reconnect on the currently active session when `last_seq` fits inside
+        # the monotonic ring buffer (avoids re-sending full transcripts on mobile weak-net).
+        if last_seq is not None:
+            active_sink: TurnEventSink | None = None
+            active_busy = False
+            if self.managed is not None and self.managed.id == session_id:
+                active_sink = self.managed.sink
+                active_busy = self.managed.busy
+            elif self.store is not None and self.store.id == session_id:
+                active_sink = self.sink
+                active_busy = self.busy
+            if active_sink is not None:
+                events, gap = active_sink.events_since(last_seq)
+                if not gap:
+                    self.send({
+                        "type": "resumed_delta",
+                        "id": session_id,
+                        "events": events,
+                        "latest_seq": active_sink.latest_seq,
+                        "busy": active_busy,
+                    })
+                    return
+
         # Clicking the currently active running session is a safe no-op (never
         # overwrite its in-flight live context from a stale disk snapshot!).
         if self.busy and self.store is not None and self.store.id == session_id:
@@ -2799,7 +2981,107 @@ class Connection:
 
         ms = self.managed_mgr.get(session_id) if self.managed_mgr is not None else None
         if ms is not None:
+            if last_seq is not None:
+                events, gap = ms.sink.events_since(last_seq)
+                if not gap:
+                    self._leave_managed()
+                    self.agent = ms.agent
+                    self.store = ms.store
+                    self.managed = ms
+                    ms.attach(self.outbound)
+                    self.send({
+                        "type": "resumed_delta",
+                        "id": session_id,
+                        "events": events,
+                        "latest_seq": ms.sink.latest_seq,
+                        "busy": ms.busy,
+                    })
+                    return
             self._view_managed(ms)
+            return
+
+        # Co-view an ordinary session already open on another live connection (e.g. desktop + mobile)
+        # instead of loading a duplicate AgentLoop from disk that would fork & overwrite JSON.
+        live_peer = next(
+            (
+                peer for peer in (getattr(self, "_all_connections", None) or ())
+                if peer is not self
+                and peer.managed is None
+                and peer.store is not None
+                and peer.store.id == session_id
+            ),
+            None,
+        )
+        if live_peer is not None:
+            detached = self._leave_managed() or self._detach_foreground_if_busy()
+            if not detached:
+                with contextlib.suppress(Exception):
+                    self.agent._applied_plugins.dispose_all(self.agent.registry)
+            ws_changed = os.path.normcase(live_peer.workspace) != os.path.normcase(self.workspace)
+            self.workspace = live_peer.workspace
+            self.agent = live_peer.agent
+            self.store = live_peer.store
+            self.sink = live_peer.sink
+            self.sink.add_subscriber(self.outbound)
+            self.busy = live_peer.busy
+            self._active_turn_task = live_peer._active_turn_task
+            self._title_finalized = live_peer._title_finalized
+            self._turn_base_msg_count = live_peer._turn_base_msg_count
+            self._turn_user_text = live_peer._turn_user_text
+            if last_seq is not None:
+                events, gap = self.sink.events_since(last_seq)
+                if not gap:
+                    self.send({
+                        "type": "resumed_delta",
+                        "id": session_id,
+                        "events": events,
+                        "latest_seq": self.sink.latest_seq,
+                        "busy": self.busy,
+                    })
+                    return
+            if self.busy:
+                limit_idx = self._effective_turn_limit(
+                    self.agent.context, self._turn_base_msg_count, self._turn_user_text
+                )
+                base_msgs = HistoryView(self.agent.context, limit=limit_idx)
+                if self._turn_user_text:
+                    ts_list = getattr(self.agent.context, "message_timestamps", []) or []
+                    u_ts = ts_list[limit_idx] if limit_idx < len(ts_list) else 0.0
+                    base_msgs.headers.append({
+                        "role": "user", "text": self._turn_user_text, "tools": [], "steps": [], "ts": u_ts,
+                    })
+                live_events = self.sink.turn_events
+                live_events.extend({**f, "background": False} for f in self.sink.pending_meta.values())
+            else:
+                base_msgs = self._history_transcript()
+                live_events = []
+            page = _paginate_messages(base_msgs)
+            self.send({
+                "type": "resumed",
+                "workspace": self.workspace,
+                "id": session_id,
+                **page,
+                "multi_day": _transcript_is_multi_day(base_msgs.headers),
+                "has_past_day": _transcript_has_past_day(base_msgs.headers),
+                "is_managed": False,
+                "busy": self.busy,
+                "live_events": live_events,
+                "latest_seq": getattr(self.sink, "latest_seq", 0),
+                "running_sessions": self._running_session_ids(),
+                "plan": getattr(self.agent, "plan_state", None),
+                "last_compaction": self._recent_compaction_banner(),
+            })
+            if ws_changed:
+                self.send({"type": "workspace", **self._workspace_data()})
+                self.send({"type": "profile", **self._profile_data()})
+                self.send({"type": "tools", "tools": self.agent.tools_state()})
+                self.send({"type": "skills", "skills": self.agent.skills_state()})
+                self.send(self._plugins_frame(self.agent))
+                self.send({"type": "commands", "commands": self._commands_data()})
+                self._send_panels()
+            self.send(self._todos_frame())
+            self.send({"type": "telemetry", **self.agent.telemetry.snapshot()})
+            self.send({"type": "cockpit", **self._cockpit_snapshot()})
             return
 
         # Re-attaching to a session that is still actively running in the background.
@@ -2820,6 +3102,8 @@ class Connection:
             self.store = bg.store
             self.sink = bg.sink
             self.sink._out = self.outbound
+            if hasattr(self.sink, "add_subscriber"):
+                self.sink.add_subscriber(self.outbound)
             self._wire_plugin_host(self.agent)
             self._sync_plugins_setting_for_workspace()
             self._active_turn_task = bg.task
@@ -2851,6 +3135,7 @@ class Connection:
                 "is_managed": False,
                 "busy": self.busy,
                 "live_events": live_events,
+                "latest_seq": getattr(self.sink, "latest_seq", 0),
                 "running_sessions": self._running_session_ids(),
                 "plan": getattr(self.agent, "plan_state", None),
                 "last_compaction": self._recent_compaction_banner(),
@@ -2926,6 +3211,7 @@ class Connection:
             "is_managed": bool(snapshot.get("owner")),
             "busy": False,
             "live_events": [],
+            "latest_seq": getattr(self.sink, "latest_seq", 0),
             "running_sessions": self._running_session_ids(),
             "plan": getattr(self.agent, "plan_state", None),
             "last_compaction": self._recent_compaction_banner(),
@@ -3351,6 +3637,21 @@ def create_app(
 
     connections: set[Connection] = set()
     receipts: OrderedDict[tuple[str, str], None] = OrderedDict()
+    event_subscribers: list[Any] = []
+
+    def _emit_event(event: dict[str, Any]) -> None:
+        payload = {"ts": time.time(), **event}
+        for cb in list(event_subscribers):
+            with contextlib.suppress(Exception):
+                cb(payload)
+
+    def _subscribe_events(cb: Any) -> Any:
+        if cb not in event_subscribers:
+            event_subscribers.append(cb)
+        def _unsub() -> None:
+            with contextlib.suppress(ValueError):
+                event_subscribers.remove(cb)
+        return _unsub
 
     def _broadcast(frame: dict[str, Any]) -> None:
         for c in list(connections):
@@ -3429,7 +3730,12 @@ def create_app(
                 blocks.append(b)
         return blocks
 
-    managed = ManagedSessionManager(_managed_agent, broadcast=_broadcast, images_for=_images_for)
+    managed = ManagedSessionManager(
+        _managed_agent,
+        broadcast=_broadcast,
+        images_for=_images_for,
+        on_event=_emit_event,
+    )
     from ..autonomy import GoalRunManager, WatcherManager
     goal_mgr = GoalRunManager(managed)
 
@@ -5066,6 +5372,16 @@ def create_app(
         except (ValueError, OSError) as exc:
             return JSONResponse({"detail": str(exc)}, status_code=400)
 
+    @app.get("/api/uploads/{upload_id}")
+    def api_download_upload(upload_id: str, request: Request) -> Any:
+        target = storage.resolve_upload(_ws.current(), upload_id)
+        if target is None:
+            return JSONResponse({"detail": "Upload not found"}, status_code=404)
+        media = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        resp = FileResponse(str(target), media_type=media, filename=target.name)
+        resp.headers["Cache-Control"] = "private, max-age=300"
+        return resp
+
     @app.get("/api/storage")
     def api_storage(request: Request) -> Any:
         try:
@@ -5730,6 +6046,67 @@ def create_app(
                 return res
         return {"id": panel_id, "error": "panel not found"}
 
+    @app.post("/api/permissions/{req_id}/respond")
+    async def api_respond_permission(req_id: str, request: Request) -> Any:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "Body must be an object"}, status_code=400)
+        allow = bool(body.get("allow", False))
+        decision: Any = allow
+        if allow:
+            allow_domains = (
+                [str(d).strip().lower() for d in body["allow_domains"] if str(d).strip()]
+                if isinstance(body.get("allow_domains"), list) else []
+            )
+            remember = bool(body.get("remember"))
+            persist_domain = bool(body.get("persist_domain"))
+            if allow_domains or remember or persist_domain:
+                decision = {"allow": True}
+                if allow_domains:
+                    decision["allow_domains"] = allow_domains
+                if persist_domain:
+                    decision["persist_domain"] = True
+                if remember:
+                    decision["remember"] = True
+        expected_sha = str(body.get("preview_sha256") or "").strip().lower()
+        for conn in list(connections):
+            status = conn._resolve_permission(req_id, decision, expected_sha256=expected_sha)
+            if status == "resolved":
+                return {"ok": True, "resolved": True}
+            if status == "hash_mismatch":
+                return JSONResponse(
+                    {"ok": False, "resolved": False, "error": "Approval preview hash mismatch"},
+                    status_code=409,
+                )
+        for bg in list(shared_bg_registry.values()):
+            fut = bg.sink.pending.get(req_id)
+            if fut is not None and not fut.done():
+                if expected_sha:
+                    actual = str((bg.sink.pending_meta.get(req_id) or {}).get("preview_sha256") or "")
+                    if actual and not hmac.compare_digest(actual, expected_sha):
+                        return JSONResponse(
+                            {"ok": False, "resolved": False, "error": "Approval preview hash mismatch"},
+                            status_code=409,
+                        )
+                fut.set_result(decision)
+                return {"ok": True, "resolved": True}
+        for ms in list(managed.sessions.values()):
+            entry = ms.pending.get(req_id)
+            if entry is not None and not entry[0].done():
+                if expected_sha:
+                    actual = hashlib.sha256(str(entry[1].get("diff") or "").encode("utf-8")).hexdigest()
+                    if not hmac.compare_digest(actual, expected_sha):
+                        return JSONResponse(
+                            {"ok": False, "resolved": False, "error": "Approval preview hash mismatch"},
+                            status_code=409,
+                        )
+                if ms.resolve(req_id, decision):
+                    return {"ok": True, "resolved": True}
+        return JSONResponse({"ok": False, "resolved": False, "expired": True}, status_code=404)
+
     @app.post("/api/questions/{req_id}/answer")
     async def api_answer_question(req_id: str, request: Request) -> Any:
         try:
@@ -5772,18 +6149,12 @@ def create_app(
                 return {"ok": True, "resolved": True}
         return JSONResponse({"ok": False, "resolved": False, "expired": True}, status_code=404)
 
-    @app.websocket("/ws")
-    async def ws(websocket: WebSocket) -> None:
-        if token:
-            ws_tok = (
-                websocket.cookies.get(DESKTOP_COOKIE)
-                or websocket.headers.get("x-codelet-token")
-                or websocket.query_params.get("desktop_token")
-            )
-            if not _token_ok(ws_tok):
-                await websocket.close(code=1008)
-                return
-        await websocket.accept()
+    async def _serve_ws_transport(
+        websocket: Any,
+        *,
+        origin: str = "local",
+        device_id: str = "",
+    ) -> None:
         conn = Connection(
             websocket,
             settings,
@@ -5792,6 +6163,9 @@ def create_app(
             all_connections=connections,
             bg_registry=shared_bg_registry,
             on_persist_domains=_persist_sandbox_domains,
+            origin=origin,
+            device_id=device_id,
+            on_event=_emit_event,
         )
         conn.receipts = receipts
         conn._pending_reflections = pending_reflections
@@ -5831,6 +6205,8 @@ def create_app(
         try:
             while True:
                 frame = await websocket.receive_json()
+                if not isinstance(frame, dict):
+                    continue
                 # Long-running frames run as background tasks so approvals, cancel,
                 # and concurrent `/btw` side questions can flow freely.
                 ftype = frame.get("type")
@@ -5847,7 +6223,7 @@ def create_app(
                     except Exception as exc:
                         print(f"[ws] handler error for {ftype}: {exc}", file=sys.stderr)
                         conn.send({"type": "error", "message": f"internal error: {exc}"})
-        except WebSocketDisconnect:
+        except (WebSocketDisconnect, StopAsyncIteration, EOFError, ConnectionError, asyncio.CancelledError):
             pass
         finally:
             connections.discard(conn)
@@ -5855,9 +6231,10 @@ def create_app(
             conn.outbound.close()
             # Keep actively running foreground turns alive in shared_bg_registry across
             # transient WS disconnects or page refreshes instead of killing them.
-            detached_fg = False
+            detached_fg = conn._detach_if_shared()
             fg_task = conn._active_turn_task
-            if conn.busy and conn.managed is None and conn.store is not None and fg_task is not None and not fg_task.done():
+            if (not detached_fg and conn.busy and conn.managed is None and conn.store is not None
+                    and fg_task is not None and not fg_task.done()):
                 detached_fg = conn._detach_foreground_if_busy()
             for t in tasks:
                 if detached_fg and t is fg_task:
@@ -5874,5 +6251,96 @@ def create_app(
             elif not detached_fg:
                 with contextlib.suppress(Exception):
                     conn.agent._applied_plugins.dispose_all(conn.agent.registry)
+
+    @app.websocket("/ws")
+    async def ws(websocket: WebSocket) -> None:
+        if token:
+            ws_tok = (
+                websocket.cookies.get(DESKTOP_COOKIE)
+                or websocket.headers.get("x-codelet-token")
+                or websocket.query_params.get("desktop_token")
+            )
+            if not _token_ok(ws_tok):
+                await websocket.close(code=1008)
+                return
+        await websocket.accept()
+        await _serve_ws_transport(websocket, origin="local", device_id="")
+
+    # ---- Plugin API v5: bind kernel-guarded gateway capabilities ----
+
+    def _gateway_open_ws(
+        transport: Any,
+        *,
+        origin: str = "remote_mobile",
+        device_id: str = "",
+    ) -> asyncio.Task[None]:
+        loop = managed.loop or asyncio.get_running_loop()
+        return loop.create_task(_serve_ws_transport(transport, origin=origin, device_id=device_id))
+
+    async def _gateway_proxy_http(
+        method: str,
+        path: str,
+        *,
+        query: str = "",
+        headers: dict[str, str] | None = None,
+        body: bytes = b"",
+        origin: str = "remote_mobile",
+    ) -> tuple[int, dict[str, str], bytes]:
+        from .remote_guard import check_remote_http_route
+        import httpx
+
+        if origin != "local":
+            allowed, reason = check_remote_http_route(method, path)
+            if not allowed:
+                err_body = json.dumps({"detail": reason, "code": "remote_forbidden"}, ensure_ascii=False).encode("utf-8")
+                return 403, {"content-type": "application/json"}, err_body
+
+        clean_headers: dict[str, str] = {}
+        for k, v in (headers or {}).items():
+            kl = str(k).lower()
+            if kl in ("host", "cookie", "x-codelet-token", "content-length"):
+                continue
+            clean_headers[str(k)] = str(v)
+        if token:
+            clean_headers["x-codelet-token"] = token
+
+        target_url = "/" + str(path or "").lstrip("/")
+        if query:
+            target_url = f"{target_url}?{str(query).lstrip('?')}"
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://codelet.local",
+        ) as client:
+            resp = await client.request(
+                method=str(method or "GET").upper(),
+                url=target_url,
+                headers=clean_headers,
+                content=body or b"",
+            )
+        return resp.status_code, dict(resp.headers), resp.content
+
+    def _gateway_start_prompt(
+        workspace: Path,
+        prompt: str,
+        *,
+        title: str | None = None,
+        mode: str = "normal",
+        origin: str = "local",
+    ) -> str:
+        ws_path = Path(workspace).expanduser().resolve()
+        if not ws_path.is_dir():
+            ws_path = Path.cwd().resolve()
+        eff_mode = mode if mode in ("normal", "ask", "plan", "auto") else "normal"
+        key = f"task-{uuid.uuid4().hex[:8]}"
+        ms = managed.ensure("remote", key, workspace=ws_path, title=title or "远程待办任务", mode=eff_mode)
+        ms.submit(str(prompt or ""), source="user", origin=origin)
+        return ms.id
+
+    app_plugins.bind_gateway(
+        open_ws_channel=_gateway_open_ws,
+        proxy_http=_gateway_proxy_http,
+        subscribe_events=_subscribe_events,
+        start_session_prompt=_gateway_start_prompt,
+    )
 
     return app

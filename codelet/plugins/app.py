@@ -13,17 +13,27 @@ started). The CLI has no app host, so `setup_app` is simply not called there.
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import math
 import os
 import sys
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable, Protocol, runtime_checkable
 from urllib.parse import quote
 
 from .. import workspace as _ws
 from .runtime import CAPABILITIES, PLUGIN_API_VERSION, BackgroundTask
+
+
+@runtime_checkable
+class WebSocketTransport(Protocol):
+    """Minimal transport accepted by `app.open_ws_channel(...)` (Plugin API v5)."""
+
+    async def send_text(self, data: str) -> None: ...
+    async def receive_json(self) -> dict[str, Any]: ...
+    async def close(self, code: int = 1000, reason: str = "") -> None: ...
 
 _HOST: "AppPluginHost | None" = None
 
@@ -98,6 +108,17 @@ class AppContext:
         register_redaction(value)
         return value
 
+    def set_secret(self, key: str, value: str) -> None:
+        """Persist a secret scoped to this plugin in DPAPI / OS keychain (never settings.json)."""
+        from ..secret_store import default_store, register_redaction, secret_key
+        default_store().set(secret_key(self.plugin_name, key), str(value or ""))
+        if value:
+            register_redaction(str(value))
+
+    def delete_secret(self, key: str) -> None:
+        from ..secret_store import default_store, secret_key
+        default_store().delete(secret_key(self.plugin_name, key))
+
     def secret_env(self, mapping: dict[str, str]) -> dict[str, str]:
         out: dict[str, str] = {}
         for var, key in (mapping or {}).items():
@@ -145,6 +166,99 @@ class AppContext:
                                        title=title, mode=mode)
         return SessionHandle(ms)
 
+    # ---- Plugin API v5: gateway capability ----
+
+    @property
+    def loop(self) -> asyncio.AbstractEventLoop | None:
+        """Backend asyncio event loop (available when running inside the Web backend)."""
+        return getattr(self._host.managed, "loop", None)
+
+    def open_ws_channel(
+        self,
+        transport: WebSocketTransport,
+        *,
+        origin: str = "remote_mobile",
+        device_id: str = "",
+    ) -> asyncio.Task[None]:
+        """Attach a virtual WebSocket client into the live Web backend.
+
+        The channel is tracked and automatically cancelled/closed when this plugin
+        is disabled or reloaded (physical kill switch).
+        """
+        opener = self._host._gateway_open_ws
+        if opener is None:
+            raise RuntimeError("gateway capability is not bound on this host")
+        eff_origin = str(origin or "remote_mobile").strip().lower() or "remote_mobile"
+        task = opener(transport, origin=eff_origin, device_id=str(device_id or ""))
+
+        def _cleanup() -> None:
+            if not task.done():
+                loop = self.loop
+                if loop is not None and not loop.is_closed():
+                    with contextlib.suppress(RuntimeError):
+                        loop.call_soon_threadsafe(task.cancel)
+                else:
+                    task.cancel()
+
+        self.disposers.append(_cleanup)
+        return task
+
+    async def proxy_http(
+        self,
+        method: str,
+        path: str,
+        *,
+        query: str = "",
+        headers: dict[str, str] | None = None,
+        body: bytes = b"",
+        origin: str = "remote_mobile",
+    ) -> tuple[int, dict[str, str], bytes]:
+        """Execute an in-process HTTP request against the FastAPI app through the
+        kernel-enforced remote route allowlist."""
+        proxier = self._host._gateway_proxy_http
+        if proxier is None:
+            raise RuntimeError("gateway capability is not bound on this host")
+        eff_origin = str(origin or "remote_mobile").strip().lower() or "remote_mobile"
+        return await proxier(
+            method,
+            path,
+            query=query,
+            headers=dict(headers or {}),
+            body=body,
+            origin=eff_origin,
+        )
+
+    def subscribe_events(self, callback: Callable[[dict[str, Any]], None]) -> Callable[[], None]:
+        """Subscribe to backend NotificationBus events (`critical_hitl`, `alert`, `turn_done`)."""
+        sub = self._host._gateway_subscribe_events
+        if sub is None:
+            return lambda: None
+        unsub = sub(callback)
+        self.disposers.append(unsub)
+        return unsub
+
+    def start_session_prompt(
+        self,
+        workspace: str | os.PathLike[str],
+        prompt: str,
+        *,
+        title: str | None = None,
+        mode: str = "normal",
+        origin: str = "local",
+    ) -> str:
+        """Create and launch a managed session for a manually-triggered task (e.g.
+        an offline task queued from mobile) and return its `session_id`."""
+        starter = self._host._gateway_start_prompt
+        if starter is None:
+            raise RuntimeError("gateway capability is not bound on this host")
+        return starter(
+            Path(workspace) if workspace else self.workspace,
+            str(prompt or ""),
+            title=title,
+            mode=mode,
+            origin=origin,
+        )
+
 
 class AppPluginHost:
     """Runs `setup_app` for enabled plugins. Created once by the web app."""
@@ -159,6 +273,25 @@ class AppPluginHost:
         # setup_app -> app.session() builds the session's agent, which mounts this same
         # plugin and would call ensure() again before setup_app returned: ignore re-entry.
         self._starting: set[str] = set()
+        # Plugin API v5 gateway hooks (bound by `codelet.web.server.create_app`).
+        self._gateway_open_ws: Callable[..., asyncio.Task[None]] | None = None
+        self._gateway_proxy_http: Callable[..., Awaitable[tuple[int, dict[str, str], bytes]]] | None = None
+        self._gateway_subscribe_events: Callable[[Callable[[dict[str, Any]], None]], Callable[[], None]] | None = None
+        self._gateway_start_prompt: Callable[..., str] | None = None
+
+    def bind_gateway(
+        self,
+        *,
+        open_ws_channel: Callable[..., asyncio.Task[None]],
+        proxy_http: Callable[..., Awaitable[tuple[int, dict[str, str], bytes]]],
+        subscribe_events: Callable[[Callable[[dict[str, Any]], None]], Callable[[], None]],
+        start_session_prompt: Callable[..., str],
+    ) -> None:
+        """Bind Web backend gateway primitives for Plugin API v5 app-scope plugins."""
+        self._gateway_open_ws = open_ws_channel
+        self._gateway_proxy_http = proxy_http
+        self._gateway_subscribe_events = subscribe_events
+        self._gateway_start_prompt = start_session_prompt
 
     # ---- registry ----
     def _read(self) -> dict[str, Any]:
@@ -227,7 +360,11 @@ class AppPluginHost:
         started: list[str] = []
         for name, entry in self._read().items():
             ws_path = Path(str((entry or {}).get("workspace") or ""))
-            if not ws_path.is_dir() or not self._is_enabled(name, ws_path):
+            if not ws_path.is_dir():
+                # Global app plugins (e.g. external remote bridge) should still restore
+                # even if the workspace where they were first enabled was later removed.
+                ws_path = Path.home()
+            if not self._is_enabled(name, ws_path):
                 continue
             with _ws.use(ws_path):
                 plugin = resolve_plugin(name)
