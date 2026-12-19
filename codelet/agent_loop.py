@@ -436,6 +436,7 @@ class AgentLoop:
         images: list[dict[str, Any]] | None = None,
         *,
         turn_source: str = "user",
+        turn_origin: str = "local",
     ) -> str:
         """Run one user turn inside this agent's workspace (see `_run_turn`)."""
         from .plugins.runtime import use_turn_context
@@ -444,7 +445,7 @@ class AgentLoop:
         status = "error"
         token = _ws.set(self.workspace)
         try:
-            with use_turn_context(turn_source, self.config.permission_mode.value):
+            with use_turn_context(turn_source, self.config.permission_mode.value, origin=turn_origin):
                 result = await self._run_turn(user_message, images, turn_source=turn_source)
                 status = self.last_stop_reason
                 return result
@@ -2385,6 +2386,26 @@ class AgentLoop:
         )
         proactive_bypass = sbx_active and bool(exec_input.get("bypass_sandbox"))
 
+        # Kernel-enforced remote redline guard (cannot be bypassed by plugins or AUTO mode).
+        from .plugins.runtime import current_turn_origin
+        turn_origin = current_turn_origin()
+        remote_force_confirm_reason = ""
+        if turn_origin != "local":
+            from .web.remote_guard import evaluate_remote_tool
+            verdict = evaluate_remote_tool(
+                call.name,
+                exec_input,
+                workspace=self.workspace,
+                proactive_bypass=proactive_bypass,
+            )
+            if verdict.action == "deny":
+                msg = f"Remote redline blocked: {verdict.reason}"
+                self._sink.notice(msg, level="error")
+                self._emit_tool("tool_result", call.id, call.name, msg, True)
+                return self._error_result(call.id, msg), "remote_redline_blocked", msg
+            if verdict.action == "confirm":
+                remote_force_confirm_reason = verdict.reason
+
         # Proactive sandbox bypass ALWAYS requires explicit user confirmation, even in AUTO mode.
         if proactive_bypass:
             if self._confirm_callback is None:
@@ -2405,10 +2426,38 @@ class AgentLoop:
                 return self._error_result(call.id, msg), "user_rejected", msg
             exec_input["_sandbox_bypass_approved"] = True
 
+        # Remote side-effect confirmation (even in AUTO mode, never skipped by memory/supervisor).
+        if remote_force_confirm_reason:
+            if self._confirm_callback is None:
+                msg = f"{remote_force_confirm_reason} (non-interactive remote session denied)."
+                self._emit_tool("tool_result", call.id, call.name, msg, True)
+                return self._error_result(call.id, msg), "remote_confirm_denied", msg
+            cmd_preview = str(exec_input.get("command") or "").strip()
+            preview = f"[REMOTE CONFIRM · {remote_force_confirm_reason}]\n" + (
+                f"$ {cmd_preview}" if cmd_preview else str(exec_input)
+            )
+            if self.report:
+                self.report.event("approval", tool_use_id=call.id)
+            approved, _meta = await self._resolve_approval(
+                call.name,
+                exec_input,
+                preview,
+                category="remote_side_effect",
+                allow_memory=False,
+                allow_supervisor=False,
+            )
+            if self.report:
+                self.report.event("decision", tool_use_id=call.id, approved=approved)
+            if not approved:
+                self._sink.notice("remote side-effect rejected by user", level="warn")
+                msg = "User rejected the remote side-effect operation."
+                self._emit_tool("tool_result", call.id, call.name, msg, True)
+                return self._error_result(call.id, msg), "user_rejected", msg
+
         # Diff preview + confirmation for destructive writes (ASK / NORMAL) and
         # non-whitelisted bash commands. Routed through the sync/async callback
         # so the Web GUI never blocks on terminal `input()`.
-        if self._confirm_callback is not None and not proactive_bypass:
+        if self._confirm_callback is not None and not proactive_bypass and not remote_force_confirm_reason:
             preview: str | None = None
             if (
                 self.config.permission_mode in (PermissionMode.ASK, PermissionMode.NORMAL)

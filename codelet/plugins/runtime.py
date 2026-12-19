@@ -27,7 +27,7 @@ from typing import Any, Callable
 
 # Bumped whenever the PluginContext surface grows. Plugins can feature-detect
 # with `ctx.api_version >= 2` or, more precisely, `ctx.has("background")`.
-PLUGIN_API_VERSION = 4
+PLUGIN_API_VERSION = 5
 
 CAPABILITIES: frozenset[str] = frozenset({
     # v1
@@ -49,8 +49,10 @@ CAPABILITIES: frozenset[str] = frozenset({
     "app_schedule_view",  # app.register_schedule_view(): read-only schedule metadata
     "panel_auto_refresh",  # ctx.register_panel(..., auto_refresh_seconds=...)
     "sessions",        # app.session(key, workspace=...): a plugin-owned managed conversation
-    "turn_context",    # current_turn_context(): turn source & active permission_mode
+    "turn_context",    # current_turn_context(): turn source, origin & active permission_mode
     "confirm",         # await ctx.confirm(title, preview) -> bool (interactive approval modal)
+    # v5
+    "gateway",         # app.open_ws_channel / proxy_http / subscribe_events / start_session_prompt
 })
 
 
@@ -60,23 +62,41 @@ _TURN_CTX: ContextVar[dict[str, Any]] = ContextVar(
     "codelet_turn_ctx",
     default={"source": "user", "permission_mode": "ask"},
 )
+_TURN_ORIGIN: ContextVar[str] = ContextVar("codelet_turn_origin", default="local")
 
 
 def current_turn_context() -> dict[str, Any]:
-    """Return a copy of the active turn metadata (`source`, `permission_mode`)."""
+    """Return a copy of the active turn metadata (`source`, `permission_mode`,
+    plus `origin` when non-local)."""
     return dict(_TURN_CTX.get())
 
 
+def current_turn_origin() -> str:
+    """Return the active turn origin (`'local'` or e.g. `'remote_mobile'`)."""
+    return _TURN_ORIGIN.get()
+
+
 @contextlib.contextmanager
-def use_turn_context(source: str = "user", permission_mode: str = "ask"):
-    """Bind per-turn metadata for plugin turn policies and tool middleware."""
-    tok = _TURN_CTX.set({
+def use_turn_context(
+    source: str = "user",
+    permission_mode: str = "ask",
+    *,
+    origin: str = "local",
+):
+    """Bind per-turn metadata for plugin turn policies, tool middleware, and remote guards."""
+    eff_origin = str(origin or "local").strip().lower() or "local"
+    payload: dict[str, Any] = {
         "source": str(source or "user"),
         "permission_mode": str(permission_mode or "ask").lower(),
-    })
+    }
+    if eff_origin != "local":
+        payload["origin"] = eff_origin
+    tok = _TURN_CTX.set(payload)
+    otok = _TURN_ORIGIN.set(eff_origin)
     try:
         yield
     finally:
+        _TURN_ORIGIN.reset(otok)
         _TURN_CTX.reset(tok)
 
 
