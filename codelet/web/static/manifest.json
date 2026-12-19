@@ -1,0 +1,19 @@
+{
+  "name": "Codelet Companion",
+  "short_name": "Codelet",
+  "description": "Codelet mobile companion: remote control your desktop Codelet and run a lightweight local agent on Android.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#f6f3ee",
+  "theme_color": "#c85a32",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

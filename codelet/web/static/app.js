@@ -2100,6 +2100,14 @@ function render(ev) {
       return;
     }
     case "permission_request": setTurnPhase("waiting"); return showDiff(ev);
+    case "permission_resolved": return onPermissionResolved(ev);
+    case "resumed_delta": {
+      if (typeof ev.latest_seq === "number") _lastEventSeq = ev.latest_seq;
+      if (Array.isArray(ev.events)) {
+        for (const item of ev.events) render(item);
+      }
+      return;
+    }
     case "bg_permission_request": {
       if (typeof _enqueueBgApproval === "function") _enqueueBgApproval(ev);
       return;
@@ -6510,7 +6518,12 @@ function _renderApprovalItem(ev) {
   const decide = (ok, extra = {}) => {
     if (busy && !_approvalQueue.length) setTurnPhase("tools");
     $("modal").classList.add("hidden");
-    send({ type: ok ? "approve" : "reject", id: ev.id, ...extra });
+    send({
+      type: ok ? "approve" : "reject",
+      id: ev.id,
+      ...(ev.preview_sha256 ? { preview_sha256: ev.preview_sha256 } : {}),
+      ...extra,
+    });
     _approvalActive = null;
     if (typeof _minimizedApprovals !== "undefined") _minimizedApprovals.delete(ev.id);
     if (_approvalQueue.length > 0) _renderApprovalItem(_approvalQueue.shift());
@@ -6533,6 +6546,26 @@ function _renderApprovalItem(ev) {
     };
   }
 }
+function onPermissionResolved(ev) {
+  const rid = ev && ev.id ? String(ev.id) : "";
+  if (!rid) return;
+  for (let i = _approvalQueue.length - 1; i >= 0; i -= 1) {
+    if (_approvalQueue[i] && String(_approvalQueue[i].id) === rid) {
+      _approvalQueue.splice(i, 1);
+    }
+  }
+  if (typeof _minimizedApprovals !== "undefined") {
+    _minimizedApprovals.delete(rid);
+  }
+  if (_approvalActive && String(_approvalActive.id) === rid) {
+    if (busy && !_approvalQueue.length) setTurnPhase("tools");
+    $("modal").classList.add("hidden");
+    _approvalActive = null;
+    if (_approvalQueue.length > 0) _renderApprovalItem(_approvalQueue.shift());
+    else restoreApprovalFocus();
+  }
+  if (typeof refreshAutonomyInbox === "function") refreshAutonomyInbox({ silent: true });
+}
 function showDiff(ev) {
   if (!ev) return;
   if (_approvalActive) {
@@ -6545,6 +6578,7 @@ function showDiff(ev) {
 }
 
 // ---------- socket & busy/stop button ----------
+let _lastEventSeq = 0;
 let _wsRetryMs = 1500;
 let _wsReconnectTimer = 0;
 let _wsBannerTimer = 0;
@@ -6616,10 +6650,18 @@ function send(o) {
 }
 function connect() {
   if (_wsReconnectTimer) { clearTimeout(_wsReconnectTimer); _wsReconnectTimer = 0; }
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const wsUrl = (window.CodeletPlatform && typeof window.CodeletPlatform.getWsUrl === "function")
+    ? window.CodeletPlatform.getWsUrl(_lastEventSeq)
+    : `${proto}://${location.host}/ws`;
+  if (!wsUrl) {
+    setConnState("off");
+    return;
+  }
   setConnState("wait");
   if (wsPingTimer) { clearInterval(wsPingTimer); wsPingTimer = null; }
-  const proto = location.protocol === "https:" ? "wss" : "ws";
-  ws = new WebSocket(`${proto}://${location.host}/ws`);
+  ws = new WebSocket(wsUrl);
+  window.connect = connect;
   ws.onopen = () => {
     _wsRetryMs = 1500;
     setConnState("on");
@@ -6635,7 +6677,7 @@ function connect() {
       // Always re-attach activeSession after a disconnect (idle or busy) so the
       // new backend Connection never splits into an empty session; clear stale modals.
       if (typeof _dismissStaleApprovalModal === "function") _dismissStaleApprovalModal();
-      send({ type: "resume", id: activeSession });
+      send({ type: "resume", id: activeSession, ...(_lastEventSeq > 0 ? { last_seq: _lastEventSeq } : {}) });
     }
   };
   ws.onclose = (event) => {
@@ -6655,11 +6697,21 @@ function connect() {
   ws.onerror = () => setConnState("err");
   ws.onmessage = (e) => {
     try {
-      render(JSON.parse(e.data));
+      const msg = JSON.parse(e.data);
+      if (msg && typeof msg.latest_seq === "number") _lastEventSeq = msg.latest_seq;
+      if (msg && typeof msg.seq === "number" && msg.seq > _lastEventSeq) _lastEventSeq = msg.seq;
+      render(msg);
     } catch (err) {
       console.error("ws message render error:", err);
     }
   };
+}
+if (window.CodeletPlatform && typeof window.CodeletPlatform.onVisibilityChange === "function") {
+  window.CodeletPlatform.onVisibilityChange((st) => {
+    if (ws && ws.readyState === 1 && window.CodeletPlatform.state.isRemote) {
+      send({ type: "client_presence", state: st });
+    }
+  });
 }
 function _dismissStaleApprovalModal() {
   const m = $("modal");

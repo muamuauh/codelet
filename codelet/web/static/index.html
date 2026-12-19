@@ -2,7 +2,10 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#c85a32" />
+  <link rel="manifest" href="/static/manifest.json" />
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
   <title>codelet</title>
   <script>(function(){try{var t=localStorage.getItem("codelet_theme");if(t==="dark"||t==="light")document.documentElement.dataset.theme=t;var p=localStorage.getItem("codelet_palette");if(p==="warm"||p==="indigo"||p==="nordic"||p==="sage")document.documentElement.dataset.palette=p;var fsMap={compact:"13.5px",standard:"14.5px",comfortable:"15.5px",large:"16.5px"};var fs=localStorage.getItem("codelet_font_size");if(fs&&fsMap[fs])document.documentElement.style.setProperty("--user-fs",fsMap[fs]);}catch(_){}})();</script>
   <link rel="stylesheet" href="/static/style.css" />
@@ -1937,6 +1940,61 @@
     </div>
   </div>
 
+  <header id="remote-bar" class="remote-bar hidden" aria-label="Remote companion bar">
+    <select id="remote-mode-select" class="remote-select" aria-label="切换设备或模式"></select>
+    <span id="remote-pair-code" class="remote-pair-code hidden mono"></span>
+    <div class="remote-bar-acts">
+      <button id="remote-pair-btn" class="btn ghost sm hidden" type="button">配对电脑</button>
+      <button id="remote-auth-btn" class="btn ghost sm" type="button">登录 Relay</button>
+    </div>
+  </header>
+
+  <section id="mobile-local-pane" class="mobile-local-pane hidden" aria-label="手机本地轻量模式">
+    <div class="ml-head">
+      <strong>📱 手机本地模式</strong>
+      <div class="ml-head-acts">
+        <button id="ml-sync-btn" class="btn ghost sm" type="button">同步记忆</button>
+        <button id="ml-cfg-btn" class="btn ghost sm" type="button">本地模型</button>
+      </div>
+    </div>
+    <div id="ml-cfg-box" class="ml-cfg-box hidden">
+      <div class="ml-cfg-row">
+        <label>协议</label>
+        <select id="ml-cfg-proto">
+          <option value="openai">OpenAI 兼容</option>
+          <option value="anthropic">Anthropic 兼容</option>
+        </select>
+      </div>
+      <div class="ml-cfg-row"><label>Base URL</label><input id="ml-cfg-base" type="url" placeholder="https://api.openai.com/v1" /></div>
+      <div class="ml-cfg-row"><label>模型名</label><input id="ml-cfg-model" type="text" placeholder="如 deepseek-chat / qwen-plus" /></div>
+      <div class="ml-cfg-row"><label>独立限额 Key</label><input id="ml-cfg-key" type="password" placeholder="仅存本机安全区，不经过 VPS" /></div>
+      <button id="ml-cfg-save" class="btn primary sm" type="button">保存本地模型配置</button>
+    </div>
+    <div id="ml-messages" class="ml-messages"></div>
+    <div class="ml-composer">
+      <img id="ml-img-preview" class="ml-img-preview hidden" alt="预览图" />
+      <div class="ml-composer-row">
+        <label class="btn ghost sm ml-img-btn" title="拍照或选图">📷<input id="ml-img-input" type="file" accept="image/*" hidden /></label>
+        <textarea id="ml-input" rows="1" placeholder="手机本地直连对话、联网读网页、记共享记忆…"></textarea>
+        <button id="ml-queue-btn" class="btn ghost sm" type="button" title="留给电脑开机后手动执行">留给电脑</button>
+        <button id="ml-send" class="btn primary sm" type="button">发送</button>
+      </div>
+    </div>
+  </section>
+
+  <div id="remote-auth-modal" class="remote-auth-modal hidden" role="dialog" aria-modal="true" aria-label="登录 Codelet Relay">
+    <div class="ra-card">
+      <div class="ra-head"><strong>登录 Codelet Relay</strong><button id="ra-close" class="ut-close" type="button">×</button></div>
+      <div class="ra-field"><label>Relay 地址</label><input id="ra-url" type="url" placeholder="https://codelet.yourdomain.com" /></div>
+      <div class="ra-field"><label>账号</label><input id="ra-user" type="text" autocomplete="username" placeholder="owner" /></div>
+      <div class="ra-field"><label>密码</label><input id="ra-pass" type="password" autocomplete="current-password" /></div>
+      <div class="ra-field"><label>2FA 动态码 (6 位 TOTP)</label><input id="ra-totp" type="text" inputmode="numeric" maxlength="6" placeholder="123456" /></div>
+      <div id="ra-err" class="ra-err"></div>
+      <button id="ra-submit" class="btn primary" type="button">登录</button>
+    </div>
+  </div>
+
+  <script src="/static/platform.js"></script>
   <script src="/static/delivery.js"></script>
   <script src="/static/turn-state.js"></script>
   <script src="/static/queue-tray.js"></script>
@@ -1952,5 +2010,6 @@
   <script src="/static/activity-metrics.js"></script>
   <script src="/static/activity.js"></script>
   <script src="/static/app.js"></script>
+  <script src="/static/mobile-local-agent.js"></script>
 </body>
 </html>
