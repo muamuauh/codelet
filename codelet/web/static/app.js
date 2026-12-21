@@ -3808,6 +3808,66 @@ function renderPluginPanelData(ev) {
         body.appendChild(emptyHint);
         applySectionFilter();
       }
+
+      // Optional copyable secret / code box (e.g. TOTP secret or URI after Relay setup)
+      if (sec.copy_box && typeof sec.copy_box === "object" && sec.copy_box.value) {
+        const cb = sec.copy_box;
+        const box = el("div", "pl-copy-box");
+        if (cb.label) box.appendChild(el("div", "pl-copy-lbl", String(cb.label)));
+        const row = el("div", "pl-copy-row");
+        row.appendChild(el("code", "pl-copy-val mono", String(cb.value)));
+        const cbtn = el("button", "ck-mini-btn", currentLang === "en" ? "Copy" : "复制");
+        cbtn.type = "button";
+        cbtn.onclick = async () => {
+          try {
+            await navigator.clipboard.writeText(String(cb.value));
+            cbtn.textContent = currentLang === "en" ? "Copied" : "已复制";
+            setTimeout(() => { cbtn.textContent = currentLang === "en" ? "Copy" : "复制"; }, 1400);
+          } catch (_) {}
+        };
+        row.appendChild(cbtn);
+        box.appendChild(row);
+        if (cb.hint) box.appendChild(el("div", "pl-copy-hint", String(cb.hint)));
+        body.appendChild(box);
+      }
+
+      // Optional ephemeral interactive form (fields: [{name, label, type, placeholder, value}], params, submit_label)
+      if (sec.form && typeof sec.form === "object" && Array.isArray(sec.form.fields) && sec.form.fields.length) {
+        const fSpec = sec.form;
+        const formEl = document.createElement("form");
+        formEl.className = "pl-form";
+        const inputs = [];
+        fSpec.fields.forEach((field) => {
+          if (!field || typeof field !== "object" || !field.name) return;
+          const wrap = el("label", "pl-form-field");
+          if (field.label) wrap.appendChild(el("span", "pl-form-lbl", String(field.label)));
+          const inp = document.createElement("input");
+          inp.className = "pl-form-input";
+          inp.type = field.type === "password" ? "password" : "text";
+          inp.name = String(field.name);
+          if (field.placeholder) inp.placeholder = String(field.placeholder);
+          if (field.value != null) inp.value = String(field.value);
+          inp.autocomplete = field.type === "password" ? "new-password" : "off";
+          wrap.appendChild(inp);
+          formEl.appendChild(wrap);
+          inputs.push(inp);
+        });
+        const submitBtn = el("button", "pl-act-btn primary pl-form-submit", String(fSpec.submit_label || (currentLang === "en" ? "Submit" : "提交")));
+        submitBtn.type = "submit";
+        formEl.appendChild(submitBtn);
+        formEl.addEventListener("submit", (e) => {
+          e.preventDefault();
+          const payload = { ...(fSpec.params && typeof fSpec.params === "object" ? fSpec.params : {}) };
+          inputs.forEach((inp) => {
+            payload[inp.name] = inp.value;
+            if (inp.type === "password") inp.value = "";
+          });
+          submitBtn.disabled = true;
+          requestPluginPanel(pid, payload, { ephemeral: true });
+        });
+        body.appendChild(formEl);
+      }
+
       card.appendChild(body);
       pane.appendChild(card);
     });

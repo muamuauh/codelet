@@ -3710,3 +3710,26 @@ html.page-hidden *, html.page-hidden *::before, html.page-hidden *::after { anim
   background: var(--bg); color: var(--fg); padding: 0 10px; font-size: 14px;
 }
 .ra-err { color: var(--err); font-size: 12px; min-height: 16px; }
+
+/* Plugin panel ephemeral form & copyable secret box */
+.pl-form { display: flex; flex-direction: column; gap: 8px; padding-top: 6px; }
+.pl-form-field { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); }
+.pl-form-lbl { font-weight: 500; }
+.pl-form-input {
+  height: 32px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--bg); color: var(--fg); padding: 0 9px; font-size: 13px;
+}
+.pl-form-input:focus { outline: none; border-color: var(--accent); }
+.pl-form-submit { align-self: flex-start; margin-top: 2px; }
+.pl-copy-box {
+  margin-top: 6px; padding: 9px 10px; border-radius: 10px;
+  background: var(--code-bg); border: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 5px;
+}
+.pl-copy-lbl { font-size: 11.5px; font-weight: 600; color: var(--muted); }
+.pl-copy-row { display: flex; align-items: center; gap: 8px; }
+.pl-copy-val {
+  flex: 1; font-size: 12.5px; color: var(--accent); font-weight: 600;
+  word-break: break-all; user-select: all;
+}
+.pl-copy-hint { font-size: 11.5px; color: var(--muted); line-height: 1.45; }
