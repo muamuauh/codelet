@@ -212,9 +212,10 @@ def _call_kwargs_with_optional(client: Any, base_kwargs: dict[str, Any], *, no_t
     kwargs = dict(base_kwargs)
     try:
         sig = inspect.signature(client.chat)
-        if "reasoning_effort" in sig.parameters:
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if "reasoning_effort" in sig.parameters or has_varkw:
             kwargs["reasoning_effort"] = "off"
-        if no_tools and "tool_choice" in sig.parameters:
+        if no_tools and ("tool_choice" in sig.parameters or has_varkw):
             kwargs["tool_choice"] = "none"
     except (TypeError, ValueError):
         pass
@@ -268,18 +269,20 @@ async def predict_next_input(
                 "system": system_prompt,
                 "tools": list(tools_schema or []),
                 "model": fork_model,
-                "max_tokens": 64,
+                "max_tokens": 1024,
             },
             no_tools=True,
         )
         try:
-            resp = await asyncio.wait_for(asyncio.to_thread(client.chat, **fork_kwargs), timeout=10.0)
+            resp = await asyncio.wait_for(asyncio.to_thread(client.chat, **fork_kwargs), timeout=12.0)
             if telemetry is not None and getattr(resp, "usage", None):
                 with contextlib.suppress(Exception):
                     telemetry.record_aux(fork_model, resp.usage, "input_prediction")
             raw = " ".join(getattr(resp, "text_blocks", None) or []).strip()
             cleaned = clean_post_turn_prediction(raw)
-            return cleaned, "cache_fork"
+            if cleaned or raw:
+                return cleaned, "cache_fork"
+            # Empty text_blocks (e.g. reasoning consumed budget) -> fall back to aux
         except Exception:
             # Graceful fallback to lightweight aux mode
             pass
@@ -306,11 +309,11 @@ async def predict_next_input(
             "system": _L1_AUX_SYSTEM,
             "tools": [],
             "model": aux_model,
-            "max_tokens": 64,
+            "max_tokens": 1024,
         },
     )
     try:
-        resp = await asyncio.wait_for(asyncio.to_thread(client.chat, **aux_kwargs), timeout=10.0)
+        resp = await asyncio.wait_for(asyncio.to_thread(client.chat, **aux_kwargs), timeout=12.0)
     except Exception:
         return "", ""
 
@@ -363,11 +366,11 @@ async def predict_inline_completion(
             "system": _L2_INLINE_SYSTEM,
             "tools": [],
             "model": model,
-            "max_tokens": 36,
+            "max_tokens": 512,
         },
     )
     try:
-        resp = await asyncio.wait_for(asyncio.to_thread(client.chat, **kwargs), timeout=4.5)
+        resp = await asyncio.wait_for(asyncio.to_thread(client.chat, **kwargs), timeout=6.0)
     except Exception:
         return ""
 

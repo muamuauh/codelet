@@ -144,7 +144,7 @@ async def propose_experience_card(
         "system": _REFLECT_SYSTEM,
         "tools": [],
         "model": model,
-        "max_tokens": 360,
+        "max_tokens": 1024,
     }
     try:
         sig = inspect.signature(client.chat)

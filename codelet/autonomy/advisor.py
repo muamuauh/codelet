@@ -97,7 +97,7 @@ async def generate_next_steps(
         "system": _NEXT_STEPS_SYSTEM,
         "tools": [],
         "model": model,
-        "max_tokens": 260,
+        "max_tokens": 1024,
     }
     try:
         sig = inspect.signature(client.chat)

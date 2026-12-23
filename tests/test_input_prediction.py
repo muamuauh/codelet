@@ -103,6 +103,7 @@ def test_l1_aux_mode_uses_aux_model_and_records_telemetry() -> None:
     assert len(client.calls) == 1
     assert client.calls[0]["model"] == "fast-aux"
     assert client.calls[0]["reasoning_effort"] == "off"
+    assert client.calls[0]["max_tokens"] >= 512
     assert "帮我修一下测试" in client.calls[0]["messages"][0]["content"]
     assert len(tel.aux) == 1
     assert tel.aux[0].kind == "input_prediction"
