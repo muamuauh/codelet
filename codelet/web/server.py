@@ -4053,6 +4053,17 @@ def create_app(
     app.state.catalog = model_catalog
     app.state.desktop_token = token
 
+    _SESSION_AGNOSTIC_GET_PATHS = frozenset({
+        "/api/sessions",
+        "/api/settings",
+        "/api/health",
+        "/api/models",
+        "/api/skills",
+        "/api/commands",
+        "/api/schedules",
+        "/api/panels",
+    })
+
     @app.middleware("http")
     async def _no_cache_ui_assets(request: Request, call_next: Any) -> Any:
         # Localhost serves UI assets in <1ms; disabling HTTP disk caching ensures
@@ -4060,7 +4071,8 @@ def create_app(
         connection_id = request.headers.get("x-codelet-connection")
         sid = request.headers.get("x-codelet-session")
         viewer = next((c for c in connections if c.connection_id == connection_id), None)
-        if connection_id and (not viewer or (sid and (not viewer.store or viewer.store.id != sid))):
+        is_global_read = request.method == "GET" and request.url.path in _SESSION_AGNOSTIC_GET_PATHS
+        if connection_id and not is_global_read and (not viewer or (sid and (not viewer.store or viewer.store.id != sid))):
             return JSONResponse({"detail": "Conversation changed, retry in the original tab"}, status_code=409)
         if not viewer and len(connections) == 1:
             viewer = next(iter(connections))

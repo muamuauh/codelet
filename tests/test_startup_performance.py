@@ -140,3 +140,34 @@ def test_mcp_http_servers_connect_in_background_without_blocking_setup(monkeypat
     finally:
         for fn in ctx.disposers:
             fn()
+
+
+def test_global_read_endpoints_do_not_409_during_session_switch_race(tmp_path: Path, monkeypatch) -> None:
+    """Regression: GET /api/sessions and /api/settings must return 200 even if the
+    client's X-Codelet-Session header momentarily lags behind the server's active store
+    during startup auto-resume or background app-plugin restore."""
+    from fastapi.testclient import TestClient
+    import codelet.web.server as srv_mod
+
+    monkeypatch.setattr(srv_mod, "_user_settings_file", lambda: tmp_path / "settings.json")
+    app = srv_mod.create_app(auto_refresh=False)
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws") as ws:
+            ws_info = None
+            for _ in range(20):
+                ev = ws.receive_json()
+                if ev.get("type") == "workspace":
+                    ws_info = ev
+                    break
+            assert ws_info is not None
+            stale_headers = {
+                "X-Codelet-Connection": ws_info["connection_id"],
+                "X-Codelet-Session": "stale-session-id-during-resume",
+            }
+            r_sess = client.get("/api/sessions", headers=stale_headers)
+            assert r_sess.status_code == 200
+            assert "groups" in r_sess.json()
+
+            r_set = client.get("/api/settings", headers=stale_headers)
+            assert r_set.status_code == 200
+            assert "general" in r_set.json()

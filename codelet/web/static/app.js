@@ -8227,7 +8227,15 @@ $("ws-open").addEventListener("click", () => {
 });
 
 // ---------- left sidebar lists ----------
-async function safe(url) { try { return await (await workspaceFetch(url)).json(); } catch (_) { return null; } }
+async function safe(url) {
+  try {
+    const res = await workspaceFetch(url);
+    if (!res || !res.ok) return null;
+    return await res.json();
+  } catch (_) {
+    return null;
+  }
+}
 function startInlineRename(li, r) {
   const titleEl = li.querySelector(".title");
   if (!titleEl || li.querySelector(".s-rename-input")) return;
@@ -8345,12 +8353,22 @@ function buildSessionRow(r) {
   li._id = r.id;
   return li;
 }
-async function loadSessions() {
+let _loadSessionsRetryTimer = null;
+async function loadSessions(retryCount = 0) {
+  clearTimeout(_loadSessionsRetryTimer);
+  _loadSessionsRetryTimer = null;
   const s = await safe("/api/sessions");
-  if (s) lastSessionsPayload = s;
-  if (s && Array.isArray(s.managed)) syncManagedSessions(s.managed);
+  if (!s || (!Array.isArray(s.groups) && !Array.isArray(s.project))) {
+    // Transient fetch error (e.g. 409 during session switch): never wipe the visible sidebar!
+    if (retryCount < 2) {
+      _loadSessionsRetryTimer = setTimeout(() => loadSessions(retryCount + 1), 400);
+    }
+    return;
+  }
+  lastSessionsPayload = s;
+  if (Array.isArray(s.managed)) syncManagedSessions(s.managed);
   const ul = $("sessions"); ul.innerHTML = "";
-  const groups = (s && Array.isArray(s.groups) && s.groups.length) ? s.groups : null;
+  const groups = (Array.isArray(s.groups) && s.groups.length) ? s.groups : null;
   cockpitSessionGroups = groups || [];
   renderCockpitToolbar();
   if (groups) {
