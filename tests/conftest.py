@@ -27,9 +27,11 @@ def _isolate_global_user_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
     monkeypatch.setattr("codelet.trajectory.TOOL_ERRORS_LOG", tmp_path / "_test_tool_errors.jsonl")
     monkeypatch.setattr("codelet.session_audit.DEFAULT_USAGE_LOG", tmp_path / "_test_cockpit_usage.jsonl")
     monkeypatch.setattr("codelet.llm.models.default_cache_path", lambda: tmp_path / "_test_models_cache.json")
-    # App-scope plugins and managed sessions keep registries in ~/.codelet; a test app
-    # must never restore (and start) the user's real plugin schedulers.
+    # App-scope plugins, user plugins, user settings, and managed sessions keep state in ~/.codelet;
+    # tests must never load or start the user's real installed plugins (e.g. codelet-remote).
     monkeypatch.setattr("codelet.plugins.app._registry_path", lambda: tmp_path / "_test_app_plugins.json")
+    monkeypatch.setattr("codelet.plugins.loader._user_plugins_dir", lambda: tmp_path / "_test_user_plugins")
+    monkeypatch.setattr("codelet.settings._default_user_settings_path", lambda: tmp_path / "_test_settings.json")
     monkeypatch.setattr("codelet.web.managed._registry_path", lambda: tmp_path / "_test_managed_sessions.json")
     # ...nor read or write the user's real secret vault or autonomy state.
     from codelet import secret_store

@@ -311,8 +311,12 @@ class MemoryPlugin:
     name = "memory"
 
     def setup(self, ctx: PluginContext) -> None:
+        from ... import workspace as _ws
+
+        raw_proj = Path(str(ctx.config.get("dir") or DEFAULT_DIR)).expanduser()
+        proj_dir = raw_proj if raw_proj.is_absolute() else _ws.resolve(raw_proj)
         store = MemoryStore({
-            "project": Path(str(ctx.config.get("dir") or DEFAULT_DIR)).expanduser(),
+            "project": proj_dir,
             "user": Path(str(ctx.config.get("user_dir") or DEFAULT_USER_DIR)).expanduser(),
         })
         ctx.register_tool(MemoryTool(store))

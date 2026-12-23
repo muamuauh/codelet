@@ -839,6 +839,7 @@ class AgentLoop:
                         is_progress=is_progress,
                         enable_stuck=enable_stuck,
                         enable_periodic_nudge=enable_mid_nudge,
+                        output_text=str(tr.get("content") or ""),
                     )
                     if hit is not None:
                         stuck_directive = hit["directive"]

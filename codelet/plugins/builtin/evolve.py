@@ -1285,13 +1285,24 @@ class EvolveAuditTool(Tool):
         return ToolResult(output=brief + inventory)
 
 
+def _resolve_workspace_dir(raw: str) -> Path:
+    """Resolve a project-scoped directory against the active workspace rather than
+    the process's startup cwd, while honoring explicit absolute or `~` paths."""
+    p = Path(str(raw)).expanduser()
+    return p if p.is_absolute() else _ws.resolve(p)
+
+
 class EvolvePlugin:
     name = "evolve"
 
     def setup(self, ctx: PluginContext) -> None:
-        evolved_dir = Path(str(ctx.config.get("dir") or DEFAULT_DIR))
-        plugins_dir = Path(str(ctx.config["plugins_dir"])) if ctx.config.get("plugins_dir") else None
-        exp_proj = Path(str(ctx.config.get("experience_dir") or DEFAULT_EXP_PROJECT_DIR))
+        evolved_dir = _resolve_workspace_dir(str(ctx.config.get("dir") or DEFAULT_DIR))
+        plugins_dir = (
+            _resolve_workspace_dir(str(ctx.config["plugins_dir"]))
+            if ctx.config.get("plugins_dir")
+            else None
+        )
+        exp_proj = _resolve_workspace_dir(str(ctx.config.get("experience_dir") or DEFAULT_EXP_PROJECT_DIR))
         exp_user_raw = ctx.config.get("user_experience_dir")
         exp_user = Path(str(exp_user_raw)).expanduser() if exp_user_raw else Path(DEFAULT_EXP_USER_DIR).expanduser()
         index_max = int(ctx.config.get("always_on_max_chars") or DEFAULT_SURFACE.always_on_max_chars)

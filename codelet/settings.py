@@ -197,13 +197,17 @@ def load_env_files(
 
 # ---------- settings.json ----------
 
+def _default_user_settings_path() -> Path:
+    return Path.home() / ".codelet" / "settings.json"
+
+
 def load_settings(
     project_dir: str | Path | None = None,
     user_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Load and merge user + project settings.json. Missing files are silently ignored."""
     if user_path is None:
-        user_path = Path.home() / ".codelet" / "settings.json"
+        user_path = _default_user_settings_path()
     else:
         user_path = Path(user_path)
 

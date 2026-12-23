@@ -557,6 +557,10 @@ def _load_from_file_cached(entry: Path) -> Plugin | None:
     return p
 
 
+def _user_plugins_dir() -> Path:
+    return Path.home() / ".codelet" / "plugins"
+
+
 def discover_plugins(
     *, extra: list[Plugin] | None = None, plugin_dirs: list[Path] | None = None
 ) -> list[Plugin]:
@@ -591,7 +595,7 @@ def discover_plugins(
     # 2. local files & directory bundle plugins (`*.py` and `<name>/`)
     dirs = plugin_dirs if plugin_dirs is not None else [
         _ws.current() / ".codelet" / "plugins",
-        Path.home() / ".codelet" / "plugins",
+        _user_plugins_dir(),
     ]
     for base in dirs:
         if not base.is_dir():

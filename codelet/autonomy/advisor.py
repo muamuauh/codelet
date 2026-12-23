@@ -119,9 +119,36 @@ async def generate_next_steps(
     return _parse_json_list(raw_text)
 
 
+_SEARCH_ENGINE_URL_RE = re.compile(
+    r"https?://(?:www\.|cn\.|html\.|lite\.|search\.)?"
+    r"(?:bing\.com/search|baidu\.com/s\b|duckduckgo\.com/(?:html|lite)|"
+    r"yahoo\.com/search|yahoo\.co\.jp/search|brave\.com/search|"
+    r"so\.com/s\b|sogou\.com/web|ecosia\.org/search|mojeek\.com/search)",
+    re.I,
+)
+_ANTI_BOT_OUTPUT_RE = re.compile(
+    r"安全验证码|人机验证|confirm you['’]?re not a robot|unusual traffic|"
+    r"bots use duckduckgo too|select all squares containing|"
+    r"appears to be sending automated queries|gated by .*?(?:captcha|anti-bot)|"
+    r"blocked by .*?(?:captcha|anti-bot|waf)|rate limited \(http 429\)",
+    re.I,
+)
+
+
+def _is_search_engine_scrape(tool_name: str, tool_input: dict[str, Any]) -> bool:
+    if tool_name == "web_fetch":
+        return bool(_SEARCH_ENGINE_URL_RE.search(str(tool_input.get("url") or "")))
+    if tool_name == "bash":
+        cmd = str(tool_input.get("command") or "")
+        if re.search(r"\b(?:curl(?:\.exe)?|wget|invoke-webrequest|iwr)\b", cmd, re.I):
+            return bool(_SEARCH_ENGINE_URL_RE.search(cmd))
+    return False
+
+
 class StuckDetector:
     """Detect repeated identical tool calls, consecutive tool failure loops,
-    and periodic long-horizon drift within a turn (zero-cache-cost mid-turn nudges)."""
+    search-engine scraping / anti-bot loops, and periodic long-horizon drift
+    within a turn (zero-cache-cost mid-turn nudges)."""
 
     def __init__(self, threshold: int = 3, nudge_interval: int = 12) -> None:
         self.threshold = max(2, int(threshold or 3))
@@ -129,6 +156,8 @@ class StuckDetector:
         self._last_sig: str = ""
         self._same_sig_streak: int = 0
         self._error_streak: int = 0
+        self._scrape_streak: int = 0
+        self._anti_bot_streak: int = 0
         self._steps_since_progress: int = 0
         self._recent_errors: int = 0
         self._cooldown: int = 0
@@ -143,6 +172,8 @@ class StuckDetector:
         self._last_sig = ""
         self._same_sig_streak = 0
         self._error_streak = 0
+        self._scrape_streak = 0
+        self._anti_bot_streak = 0
         self._steps_since_progress = 0
         self._recent_errors = 0
         self._cooldown = 0
@@ -158,6 +189,7 @@ class StuckDetector:
         is_progress: bool = False,
         enable_stuck: bool = True,
         enable_periodic_nudge: bool = False,
+        output_text: str = "",
     ) -> dict[str, str] | None:
         """Record one tool execution; return an intervention directive dict if stuck or drifting."""
         if self._cooldown > 0:
@@ -181,6 +213,16 @@ class StuckDetector:
         else:
             self._error_streak = 0
 
+        if _is_search_engine_scrape(tool_name, tool_input):
+            self._scrape_streak += 1
+        else:
+            self._scrape_streak = 0
+
+        if output_text and _ANTI_BOT_OUTPUT_RE.search(output_text[:4000]):
+            self._anti_bot_streak += 1
+        elif not is_error:
+            self._anti_bot_streak = 0
+
         if is_progress and not is_error:
             self._steps_since_progress = 0
             self._recent_errors = 0
@@ -189,6 +231,34 @@ class StuckDetector:
 
         if self._cooldown > 0:
             return None
+
+        if enable_stuck and self._scrape_streak >= 2:
+            self.interventions += 1
+            self._scrape_streak = 0
+            self._cooldown = 2
+            return {
+                "kind": "search_scrape_loop",
+                "reason": f"检测到连续用 `{tool_name}` 抓取搜索引擎页面，已提示改用 `web_search`",
+                "directive": (
+                    f"<stuck_detector>STOP scraping search-engine HTML pages via `{tool_name}` — "
+                    "search engines serve CAPTCHAs or junk pages to raw HTTP fetches. "
+                    "Call the native `web_search` tool directly (and batch independent queries in parallel).</stuck_detector>"
+                ),
+            }
+
+        if enable_stuck and self._anti_bot_streak >= self.threshold:
+            self.interventions += 1
+            self._anti_bot_streak = 0
+            self._cooldown = 2
+            return {
+                "kind": "anti_bot_loop",
+                "reason": f"连续 {self.threshold} 次网页抓取命中反爬/验证码拦截",
+                "directive": (
+                    f"<stuck_detector>Web fetches hit anti-bot/CAPTCHA blocks {self.threshold} times in a row. "
+                    "STOP probing blocked search/web endpoints. Use `web_search` (or switch to another authoritative "
+                    "source), or note the item as unverified if no accessible source is available.</stuck_detector>"
+                ),
+            }
 
         if enable_stuck and self._same_sig_streak >= self.threshold:
             self.interventions += 1
