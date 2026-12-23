@@ -391,6 +391,7 @@ test('extractReplySuggestion extracts explicit reply cues and confirmation defau
   assert.equal(ctx.extractReplySuggestion('要我推送到 `origin/feat/quant-ops-plugin` 吗？'), '推送吧');
   assert.equal(ctx.extractReplySuggestion('需要我现在提交并推送吗？'), '提交并推送吧');
   assert.equal(ctx.extractReplySuggestion('要我把 1+2 改掉并补一条单测吗？'), '确认，按你说的做吧');
+  assert.equal(ctx.extractReplySuggestion('要不要我把 2.4.1.2 表格再压缩成一句注释？'), '确认，按你说的做吧');
   // Code blocks and plain statements must NOT trigger ghost suggestions
   assert.equal(ctx.extractReplySuggestion('```txt\n回复「不要提取代码里的词」\n```\n已完成所有修改。'), '');
   assert.equal(ctx.extractReplySuggestion('已推送到远端 origin/main，CI 全部通过。'), '');

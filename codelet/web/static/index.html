@@ -1120,90 +1120,209 @@
             <details class="st-sec st-sec-collapsible" data-st-sec="agent" open>
               <summary class="st-sec-title st-sec-sum">
                 <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
-                <span data-i18n="st.gen.agent_sec">Agent 与上下文运行参数</span>
+                <span>对话与输入预测</span>
               </summary>
               <div class="st-sec-body">
               <div class="st-grid">
                 <div class="st-field">
-                  <label class="st-lbl" for="st-gen-max-turns" data-i18n="st.gen.max_turns">单轮最大工具步数 (max_turns)</label>
-                  <input id="st-gen-max-turns" class="st-input mono" type="number" min="1" max="200" />
+                  <label class="st-lbl" for="st-gen-pred-mode">回合后输入预测引擎</label>
+                  <select id="st-gen-pred-mode" class="st-input">
+                    <option value="aux">轻量模型（推荐 · 省钱快速）</option>
+                    <option value="cache_fork">缓存复用（Codex 风格 · 上下文最准）</option>
+                  </select>
                 </div>
                 <div class="st-field">
-                  <label class="st-lbl" for="st-gen-auto-continue-max" data-i18n="st.gen.auto_continue_max">每轮最多自动继续次数 (auto_continue_max)</label>
-                  <input id="st-gen-auto-continue-max" class="st-input mono" type="number" min="0" max="50" />
-                </div>
-                <div class="st-field">
-                  <label class="st-lbl" for="st-gen-max-tokens" data-i18n="st.gen.max_tokens">单次最大输出 Token (max_tokens)</label>
-                  <input id="st-gen-max-tokens" class="st-input mono" type="number" min="256" max="131072" step="256" />
-                </div>
-                <div class="st-field">
-                  <label class="st-lbl" for="st-gen-ctx-win" data-i18n="st.gen.ctx_win">默认上下文窗口 (context_window)</label>
-                  <input id="st-gen-ctx-win" class="st-input mono" type="number" min="4096" max="2000000" step="4096" />
-                </div>
-                <div class="st-field">
-                  <label class="st-lbl" for="st-gen-compact-ratio" data-i18n="st.gen.compact_ratio">自动压缩阈值比例 (0.30 ~ 0.95)</label>
-                  <input id="st-gen-compact-ratio" class="st-input mono" type="number" min="0.3" max="0.95" step="0.05" />
-                </div>
-                <div class="st-field">
-                  <label class="st-lbl">压缩策略一键预设</label>
+                  <label class="st-lbl">上下文压缩预设</label>
                   <div class="st-compact-presets" style="display:flex;gap:6px;flex-wrap:wrap;">
                     <button type="button" class="btn ghost sm st-cp-preset" data-cp="saving">省钱激进</button>
                     <button type="button" class="btn ghost sm st-cp-preset" data-cp="balanced">均衡（推荐）</button>
                     <button type="button" class="btn ghost sm st-cp-preset" data-cp="gentle">长记忆温和</button>
                   </div>
                 </div>
-                <div class="st-field">
-                  <label class="st-lbl" for="st-gen-keep-recent" data-i18n="st.gen.keep_recent">压缩保留最近消息数 (compact_keep_recent)</label>
-                  <input id="st-gen-keep-recent" class="st-input mono" type="number" min="1" max="100" />
-                </div>
-                <div class="st-field">
-                  <label class="st-lbl" for="st-gen-keep-recent-tok">L2 尾部 Token 预算 (compact_keep_recent_tokens)</label>
-                  <input id="st-gen-keep-recent-tok" class="st-input mono" type="number" min="0" max="500000" step="5000" />
-                </div>
-                <div class="st-field">
-                  <label class="st-lbl" for="st-gen-clear-max-tok">L1 工具清理上限 (compact_clear_max_tokens，0=不限)</label>
-                  <input id="st-gen-clear-max-tok" class="st-input mono" type="number" min="0" max="1000000" step="10000" />
-                </div>
-                <div class="st-field">
-                  <label class="st-lbl" for="st-gen-max-ctx-msgs" data-i18n="st.gen.max_ctx_msgs">上下文消息条数上限 (max_context_messages)</label>
-                  <input id="st-gen-max-ctx-msgs" class="st-input mono" type="number" min="40" max="4000" step="40" />
-                </div>
-                <div class="st-field">
-                  <label class="st-lbl" for="st-gen-cache-ttl" data-i18n="st.gen.cache_ttl">模型目录缓存时间（秒）</label>
-                  <input id="st-gen-cache-ttl" class="st-input mono" type="number" min="60" max="604800" step="60" />
-                </div>
               </div>
               <label class="st-check-row">
+                <input id="st-gen-pred-on" type="checkbox" checked />
+                <span>开启输入预测（回合后预测下一步 + 本地历史补全）</span>
+              </label>
+              <label class="st-check-row">
+                <input id="st-gen-pred-inline" type="checkbox" checked />
+                <span>打字停顿自动 AI 续写（Tab 接受 · Ctrl+→ 按词接受）</span>
+              </label>
+              <label class="st-check-row">
                 <input id="st-gen-auto-continue" type="checkbox" />
-                <span data-i18n="st.gen.auto_continue">AUTO 模式下，任务清单未完成时自动继续执行 (auto_continue)</span>
+                <span data-i18n="st.gen.auto_continue">AUTO 模式下，任务清单未完成时自动继续执行</span>
               </label>
               <label class="st-check-row">
                 <input id="st-gen-auto-refresh" type="checkbox" />
-                <span data-i18n="st.gen.auto_refresh">启动及缓存过期后自动从接口拉取模型列表 (models_auto_refresh)</span>
+                <span data-i18n="st.gen.auto_refresh">启动及缓存过期后自动拉取模型列表</span>
               </label>
-              <div class="st-grid" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border);">
-                <div class="st-field">
-                  <label class="st-lbl" for="st-gen-pred-mode">输入预测引擎（回合后下一步预测）</label>
-                  <select id="st-gen-pred-mode" class="st-input">
-                    <option value="aux">轻量模型（推荐 · 省钱快速，支持所有模型）</option>
-                    <option value="cache_fork">缓存复用（Codex 风格 · 复用主对话前缀，精度最高）</option>
-                  </select>
+              <details class="st-sub-details">
+                <summary class="st-sub-sum">高级运行与压缩参数</summary>
+                <div class="st-grid" style="margin-top:10px;">
+                  <div class="st-field">
+                    <label class="st-lbl" for="st-gen-max-turns" data-i18n="st.gen.max_turns">单轮最大工具步数</label>
+                    <input id="st-gen-max-turns" class="st-input mono" type="number" min="1" max="200" />
+                  </div>
+                  <div class="st-field">
+                    <label class="st-lbl" for="st-gen-auto-continue-max" data-i18n="st.gen.auto_continue_max">每轮最多自动继续次数</label>
+                    <input id="st-gen-auto-continue-max" class="st-input mono" type="number" min="0" max="50" />
+                  </div>
+                  <div class="st-field">
+                    <label class="st-lbl" for="st-gen-max-tokens" data-i18n="st.gen.max_tokens">单次最大输出 Token</label>
+                    <input id="st-gen-max-tokens" class="st-input mono" type="number" min="256" max="131072" step="256" />
+                  </div>
+                  <div class="st-field">
+                    <label class="st-lbl" for="st-gen-ctx-win" data-i18n="st.gen.ctx_win">默认上下文窗口</label>
+                    <input id="st-gen-ctx-win" class="st-input mono" type="number" min="4096" max="2000000" step="4096" />
+                  </div>
+                  <div class="st-field">
+                    <label class="st-lbl" for="st-gen-compact-ratio" data-i18n="st.gen.compact_ratio">自动压缩阈值比例 (0.30 ~ 0.95)</label>
+                    <input id="st-gen-compact-ratio" class="st-input mono" type="number" min="0.3" max="0.95" step="0.05" />
+                  </div>
+                  <div class="st-field">
+                    <label class="st-lbl" for="st-gen-keep-recent" data-i18n="st.gen.keep_recent">压缩保留最近消息数</label>
+                    <input id="st-gen-keep-recent" class="st-input mono" type="number" min="1" max="100" />
+                  </div>
+                  <div class="st-field">
+                    <label class="st-lbl" for="st-gen-keep-recent-tok">L2 尾部 Token 预算</label>
+                    <input id="st-gen-keep-recent-tok" class="st-input mono" type="number" min="0" max="500000" step="5000" />
+                  </div>
+                  <div class="st-field">
+                    <label class="st-lbl" for="st-gen-clear-max-tok">L1 工具清理上限 (0 = 不限)</label>
+                    <input id="st-gen-clear-max-tok" class="st-input mono" type="number" min="0" max="1000000" step="10000" />
+                  </div>
+                  <div class="st-field">
+                    <label class="st-lbl" for="st-gen-max-ctx-msgs" data-i18n="st.gen.max_ctx_msgs">上下文消息条数上限</label>
+                    <input id="st-gen-max-ctx-msgs" class="st-input mono" type="number" min="40" max="4000" step="40" />
+                  </div>
+                  <div class="st-field">
+                    <label class="st-lbl" for="st-gen-cache-ttl" data-i18n="st.gen.cache_ttl">模型目录缓存时间（秒）</label>
+                    <input id="st-gen-cache-ttl" class="st-input mono" type="number" min="60" max="604800" step="60" />
+                  </div>
                 </div>
-                <div class="st-field" style="display:flex;flex-direction:column;justify-content:center;gap:6px;">
-                  <label class="st-check-row" style="margin:0;">
-                    <input id="st-gen-pred-on" type="checkbox" checked />
-                    <span>开启输入预测（回合后预测 + 本地历史补全）</span>
-                  </label>
-                  <label class="st-check-row" style="margin:0;">
-                    <input id="st-gen-pred-inline" type="checkbox" checked />
-                    <span>打字停顿自动 AI 续写（Tab 接受 · Ctrl+→ 按词接受）</span>
-                  </label>
-                </div>
-              </div>
+              </details>
               </div>
             </details>
 
-            <details class="st-sec st-sec-collapsible" data-st-sec="subagent" open>
+            <details class="st-sec st-sec-collapsible" data-st-sec="web_search">
+              <summary class="st-sec-title st-sec-sum">
+                <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+                <span>联网搜索</span>
+              </summary>
+              <div class="st-sec-body">
+              <div id="st-ws-summary" class="st-hint" style="margin-bottom:8px;">未配置专用 API Key 时自动使用内置免 Key 多引擎兜底；密钥加密保存，绝不写明文。</div>
+              <div id="st-ws-badges" class="st-ws-badges"></div>
+
+              <div class="st-grid">
+                <div class="st-field">
+                  <label class="st-lbl" for="st-ws-provider">默认搜索引擎</label>
+                  <select id="st-ws-provider" class="st-input">
+                    <option value="auto">自动选择（推荐 · 优先已配置 API）</option>
+                    <option value="bocha">博查 Bocha（国内政务/中文极佳）</option>
+                    <option value="tavily">Tavily（AI 结构化搜索）</option>
+                    <option value="perplexity">Perplexity Sonar（合成回答 + 引用）</option>
+                    <option value="exa">Exa API（神经语义搜索）</option>
+                    <option value="serper">Serper（Google SERP）</option>
+                    <option value="brave">Brave Search</option>
+                    <option value="searxng">自建 SearXNG</option>
+                    <option value="exa_free">Exa 免费 MCP（免 Key）</option>
+                    <option value="ddg">DuckDuckGo（免 Key）</option>
+                    <option value="yahoo_jp">Yahoo JP（免 Key）</option>
+                    <option value="yahoo">Yahoo（免 Key）</option>
+                    <option value="so360">360 搜索（免 Key）</option>
+                  </select>
+                </div>
+                <div class="st-field" style="display:flex;align-items:flex-end;">
+                  <label class="st-check-row" style="margin:0 0 6px;">
+                    <input id="st-ws-fetch-sum" type="checkbox" checked />
+                    <span>长网页自动使用轻量模型提炼</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="st-grid" style="margin-top:10px;">
+                <div class="st-field">
+                  <label class="st-lbl" for="st-ws-key-engine">配置引擎密钥</label>
+                  <select id="st-ws-key-engine" class="st-input">
+                    <option value="bocha_api_key">博查 Bocha API Key</option>
+                    <option value="tavily_api_key">Tavily API Key</option>
+                    <option value="perplexity_api_key">Perplexity API Key</option>
+                    <option value="exa_api_key">Exa API Key</option>
+                    <option value="serper_api_key">Serper API Key</option>
+                    <option value="brave_api_key">Brave API Key</option>
+                    <option value="searxng_url">自建 SearXNG 地址</option>
+                  </select>
+                </div>
+                <div class="st-field" id="st-ws-key-input-wrap">
+                  <label class="st-lbl" for="st-ws-key-input">API Key <span id="st-ws-key-status" class="st-hint" style="margin-left:6px;"></span></label>
+                  <input id="st-ws-key-input" class="st-input mono" type="password" placeholder="粘贴 API Key 后点保存即可加密存储" autocomplete="new-password" />
+                </div>
+                <div class="st-field hidden" id="st-ws-searxng-wrap">
+                  <label class="st-lbl" for="st-ws-searxng">SearXNG 服务地址</label>
+                  <input id="st-ws-searxng" class="st-input mono" type="text" placeholder="https://search.example.com" autocomplete="off" />
+                </div>
+              </div>
+
+              <details class="st-sub-details">
+                <summary class="st-sub-sum">高级选项（超时与域名白/黑名单）</summary>
+                <div class="st-grid" style="margin-top:10px;">
+                  <div class="st-field">
+                    <label class="st-lbl" for="st-ws-timeout">搜索超时（秒）</label>
+                    <input id="st-ws-timeout" class="st-input mono" type="number" min="3" max="60" step="1" placeholder="15" />
+                  </div>
+                </div>
+                <div class="st-grid" style="margin-top:8px;">
+                  <div class="st-field">
+                    <label class="st-lbl" for="st-ws-allowed-domains">全局白名单域名（每行一个，留空不限）</label>
+                    <textarea id="st-ws-allowed-domains" class="st-input mono" rows="3" spellcheck="false" placeholder="cq.gov.cn&#10;docs.python.org"></textarea>
+                  </div>
+                  <div class="st-field">
+                    <label class="st-lbl" for="st-ws-blocked-domains">全局黑名单域名（同时拦截搜索与抓取）</label>
+                    <textarea id="st-ws-blocked-domains" class="st-input mono" rows="3" spellcheck="false" placeholder="csdn.net&#10;spam.example.com"></textarea>
+                  </div>
+                </div>
+              </details>
+
+              <div style="display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap;">
+                <input id="st-ws-test-query" class="st-input" type="text" style="flex:1;min-width:160px;" placeholder="输入测试关键词，默认：Python latest release" />
+                <button id="st-ws-test" class="btn ghost sm" type="button">测试搜索</button>
+                <button id="st-ws-save" class="btn primary sm" type="button">保存搜索配置</button>
+                <span id="st-ws-feedback" class="st-hint" style="margin:0;"></span>
+              </div>
+              <pre id="st-ws-test-out" class="st-sbx-test-out hidden" style="white-space:pre-wrap;word-break:break-word;margin-top:8px;max-height:220px;overflow:auto;"></pre>
+              </div>
+            </details>
+
+            <details class="st-sec st-sec-collapsible" data-st-sec="cost">
+              <summary class="st-sec-title st-sec-sum">
+                <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+                <span data-i18n="st.gen.cost_sec">花费与模型路由</span>
+              </summary>
+              <div class="st-sec-body">
+              <datalist id="st-model-datalist"></datalist>
+              <div class="st-grid">
+                <div class="st-field">
+                  <label class="st-lbl" for="st-gen-compact-model" data-i18n="st.gen.compact_model">压缩摘要模型</label>
+                  <input id="st-gen-compact-model" class="st-input mono" type="text" list="st-model-datalist" placeholder="留空则跟随辅助模型/主模型" autocomplete="off" />
+                </div>
+                <div class="st-field">
+                  <label class="st-lbl" for="st-gen-sub-model" data-i18n="st.gen.sub_model">子代理模型</label>
+                  <input id="st-gen-sub-model" class="st-input mono" type="text" list="st-model-datalist" placeholder="留空则继承主模型" autocomplete="off" />
+                </div>
+                <div class="st-field">
+                  <label class="st-lbl" for="st-gen-aux-model" data-i18n="st.gen.aux_model">辅助轻量模型</label>
+                  <input id="st-gen-aux-model" class="st-input mono" type="text" list="st-model-datalist" placeholder="输入预测/网页提炼/标题等轻量任务" autocomplete="off" />
+                </div>
+                <div class="st-field">
+                  <label class="st-lbl" for="st-gen-cost-limit" data-i18n="st.gen.cost_limit">单轮花费保护上限 USD (0 = 不限)</label>
+                  <input id="st-gen-cost-limit" class="st-input mono" type="number" min="0" max="1000" step="0.1" />
+                </div>
+              </div>
+              <div class="st-hint" data-i18n="st.gen.cost_hint">为压缩摘要、子代理、标题生成指定便宜快速的模型（如 Haiku / Sonnet / Mini / Flash），可显著降低复杂任务的单次花费。</div>
+              </div>
+            </details>
+
+            <details class="st-sec st-sec-collapsible" data-st-sec="subagent">
               <summary class="st-sec-title st-sec-sum">
                 <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
                 <span data-i18n="st.gen.subagent_sec">子代理运行参数</span>
@@ -1211,19 +1330,19 @@
               <div class="st-sec-body">
               <div class="st-grid">
                 <div class="st-field">
-                  <label class="st-lbl" for="st-gen-sub-turns" data-i18n="st.gen.sub_turns">子代理最大工具步数 (subagent_max_turns)</label>
+                  <label class="st-lbl" for="st-gen-sub-turns" data-i18n="st.gen.sub_turns">子代理最大工具步数</label>
                   <input id="st-gen-sub-turns" class="st-input mono" type="number" min="1" max="100" />
                 </div>
                 <div class="st-field">
-                  <label class="st-lbl" for="st-gen-sub-depth" data-i18n="st.gen.sub_depth">子代理最大嵌套深度 (subagent_max_depth)</label>
+                  <label class="st-lbl" for="st-gen-sub-depth" data-i18n="st.gen.sub_depth">子代理最大嵌套深度</label>
                   <input id="st-gen-sub-depth" class="st-input mono" type="number" min="0" max="5" />
                 </div>
                 <div class="st-field">
-                  <label class="st-lbl" for="st-gen-sub-summary" data-i18n="st.gen.sub_summary">子代理返回摘要上限字符数 (subagent_max_summary_chars)</label>
+                  <label class="st-lbl" for="st-gen-sub-summary" data-i18n="st.gen.sub_summary">子代理返回摘要上限字符数</label>
                   <input id="st-gen-sub-summary" class="st-input mono" type="number" min="500" max="32000" step="500" />
                 </div>
                 <div class="st-field">
-                  <label class="st-lbl" for="st-gen-sub-effort" data-i18n="st.gen.sub_effort">子代理思考深度 (subagent_reasoning_effort)</label>
+                  <label class="st-lbl" for="st-gen-sub-effort" data-i18n="st.gen.sub_effort">子代理思考深度</label>
                   <select id="st-gen-sub-effort" class="st-input">
                     <option value="low" data-i18n="st.gen.effort_low">Low（推荐，省花费）</option>
                     <option value="off" data-i18n="st.gen.effort_off">Off（关闭思考）</option>
@@ -1236,36 +1355,7 @@
               </div>
             </details>
 
-            <details class="st-sec st-sec-collapsible" data-st-sec="cost" open>
-              <summary class="st-sec-title st-sec-sum">
-                <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
-                <span data-i18n="st.gen.cost_sec">花费与模型路由</span>
-              </summary>
-              <div class="st-sec-body">
-              <datalist id="st-model-datalist"></datalist>
-              <div class="st-grid">
-                <div class="st-field">
-                  <label class="st-lbl" for="st-gen-compact-model" data-i18n="st.gen.compact_model">压缩摘要模型 (compact_model)</label>
-                  <input id="st-gen-compact-model" class="st-input mono" type="text" list="st-model-datalist" placeholder="留空则跟随辅助模型/主模型" autocomplete="off" />
-                </div>
-                <div class="st-field">
-                  <label class="st-lbl" for="st-gen-sub-model" data-i18n="st.gen.sub_model">子代理模型 (subagent_model)</label>
-                  <input id="st-gen-sub-model" class="st-input mono" type="text" list="st-model-datalist" placeholder="留空则继承主模型" autocomplete="off" />
-                </div>
-                <div class="st-field">
-                  <label class="st-lbl" for="st-gen-aux-model" data-i18n="st.gen.aux_model">辅助轻量模型 (aux_model)</label>
-                  <input id="st-gen-aux-model" class="st-input mono" type="text" list="st-model-datalist" placeholder="标题/合成等轻量任务，留空跟随主模型" autocomplete="off" />
-                </div>
-                <div class="st-field">
-                  <label class="st-lbl" for="st-gen-cost-limit" data-i18n="st.gen.cost_limit">单轮花费保护上限 USD (0 = 不限)</label>
-                  <input id="st-gen-cost-limit" class="st-input mono" type="number" min="0" max="1000" step="0.1" />
-                </div>
-              </div>
-              <div class="st-hint" data-i18n="st.gen.cost_hint">为压缩摘要、子代理、标题生成指定便宜快速的模型（如 Haiku / Sonnet / Mini / Flash），可显著降低复杂任务的单次花费。</div>
-              </div>
-            </details>
-
-            <details class="st-sec st-sec-collapsible" data-st-sec="sandbox" open>
+            <details class="st-sec st-sec-collapsible" data-st-sec="sandbox">
               <summary class="st-sec-title st-sec-sum">
                 <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
                 <span>安全与沙盒</span>
@@ -1321,114 +1411,6 @@
                 <button id="st-sbx-save" class="btn primary sm" type="button">保存沙盒配置</button>
                 <span id="st-sbx-feedback" class="st-hint" style="margin:0;"></span>
               </div>
-              </div>
-            </details>
-
-            <details class="st-sec st-sec-collapsible" data-st-sec="web_search">
-              <summary class="st-sec-title st-sec-sum">
-                <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
-                <span>联网搜索与网页提炼 (Web Search)</span>
-              </summary>
-              <div class="st-sec-body">
-              <div id="st-ws-summary" class="st-hint" style="margin-bottom:10px;">未配置专用 API Key 时，默认自动使用 Exa 免费 MCP / DDG / Yahoo / 360 多引擎兜底；配置 API Key 后会优先走对应引擎（密钥加密存储，绝不写明文）。</div>
-              <div class="st-grid">
-                <div class="st-field">
-                  <label class="st-lbl" for="st-ws-provider">默认搜索引擎</label>
-                  <select id="st-ws-provider" class="st-input">
-                    <option value="auto">自动选择（推荐 · 优先已配置 API，其次免费兜底）</option>
-                    <option value="bocha">博查 Bocha（国内政务/政策/中文极佳）</option>
-                    <option value="tavily">Tavily（AI 结构化搜索 + 摘要）</option>
-                    <option value="perplexity">Perplexity Sonar（合成回答 + 权威引用）</option>
-                    <option value="exa">Exa API（语义搜索，需 API Key）</option>
-                    <option value="serper">Serper（Google SERP）</option>
-                    <option value="brave">Brave Search</option>
-                    <option value="searxng">自建 SearXNG</option>
-                    <option value="exa_free">Exa 免费 MCP（零 Key 语义搜索）</option>
-                    <option value="ddg">DuckDuckGo（免 Key）</option>
-                    <option value="yahoo_jp">Yahoo JP（免 Key）</option>
-                    <option value="yahoo">Yahoo（免 Key）</option>
-                    <option value="so360">360 搜索（免 Key）</option>
-                  </select>
-                </div>
-                <div class="st-field">
-                  <label class="st-lbl" for="st-ws-timeout">搜索超时 (秒)</label>
-                  <input id="st-ws-timeout" class="st-input mono" type="number" min="3" max="60" step="1" placeholder="15" />
-                </div>
-                <div class="st-field">
-                  <label class="st-lbl" for="st-ws-searxng">自建 SearXNG 地址（可选）</label>
-                  <input id="st-ws-searxng" class="st-input mono" type="text" placeholder="https://search.example.com" autocomplete="off" />
-                </div>
-                <div class="st-field" style="display:flex;align-items:flex-end;">
-                  <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;padding:6px 0;">
-                    <input id="st-ws-fetch-sum" type="checkbox" checked />
-                    <span>长网页使用轻量模型提炼（<code>web_fetch prompt</code>）</span>
-                  </label>
-                </div>
-              </div>
-
-              <div class="st-grid" style="margin-top:10px;">
-                <div class="st-field">
-                  <label class="st-lbl" for="st-ws-key-bocha">博查 Bocha API Key <span id="st-ws-st-bocha" class="st-hint" style="margin-left:6px;"></span></label>
-                  <div style="display:flex;gap:6px;align-items:center;">
-                    <input id="st-ws-key-bocha" class="st-input mono" type="password" placeholder="留空保持不变" autocomplete="new-password" />
-                    <label style="font-size:12px;white-space:nowrap;display:flex;align-items:center;gap:4px;"><input id="st-ws-clr-bocha" type="checkbox" />清除</label>
-                  </div>
-                </div>
-                <div class="st-field">
-                  <label class="st-lbl" for="st-ws-key-tavily">Tavily API Key <span id="st-ws-st-tavily" class="st-hint" style="margin-left:6px;"></span></label>
-                  <div style="display:flex;gap:6px;align-items:center;">
-                    <input id="st-ws-key-tavily" class="st-input mono" type="password" placeholder="留空保持不变" autocomplete="new-password" />
-                    <label style="font-size:12px;white-space:nowrap;display:flex;align-items:center;gap:4px;"><input id="st-ws-clr-tavily" type="checkbox" />清除</label>
-                  </div>
-                </div>
-                <div class="st-field">
-                  <label class="st-lbl" for="st-ws-key-perplexity">Perplexity API Key <span id="st-ws-st-perplexity" class="st-hint" style="margin-left:6px;"></span></label>
-                  <div style="display:flex;gap:6px;align-items:center;">
-                    <input id="st-ws-key-perplexity" class="st-input mono" type="password" placeholder="留空保持不变" autocomplete="new-password" />
-                    <label style="font-size:12px;white-space:nowrap;display:flex;align-items:center;gap:4px;"><input id="st-ws-clr-perplexity" type="checkbox" />清除</label>
-                  </div>
-                </div>
-                <div class="st-field">
-                  <label class="st-lbl" for="st-ws-key-exa">Exa API Key <span id="st-ws-st-exa" class="st-hint" style="margin-left:6px;"></span></label>
-                  <div style="display:flex;gap:6px;align-items:center;">
-                    <input id="st-ws-key-exa" class="st-input mono" type="password" placeholder="留空保持不变（自动走免费 MCP）" autocomplete="new-password" />
-                    <label style="font-size:12px;white-space:nowrap;display:flex;align-items:center;gap:4px;"><input id="st-ws-clr-exa" type="checkbox" />清除</label>
-                  </div>
-                </div>
-                <div class="st-field">
-                  <label class="st-lbl" for="st-ws-key-serper">Serper API Key <span id="st-ws-st-serper" class="st-hint" style="margin-left:6px;"></span></label>
-                  <div style="display:flex;gap:6px;align-items:center;">
-                    <input id="st-ws-key-serper" class="st-input mono" type="password" placeholder="留空保持不变" autocomplete="new-password" />
-                    <label style="font-size:12px;white-space:nowrap;display:flex;align-items:center;gap:4px;"><input id="st-ws-clr-serper" type="checkbox" />清除</label>
-                  </div>
-                </div>
-                <div class="st-field">
-                  <label class="st-lbl" for="st-ws-key-brave">Brave API Key <span id="st-ws-st-brave" class="st-hint" style="margin-left:6px;"></span></label>
-                  <div style="display:flex;gap:6px;align-items:center;">
-                    <input id="st-ws-key-brave" class="st-input mono" type="password" placeholder="留空保持不变" autocomplete="new-password" />
-                    <label style="font-size:12px;white-space:nowrap;display:flex;align-items:center;gap:4px;"><input id="st-ws-clr-brave" type="checkbox" />清除</label>
-                  </div>
-                </div>
-              </div>
-
-              <div class="st-grid" style="margin-top:10px;">
-                <div class="st-field">
-                  <label class="st-lbl" for="st-ws-allowed-domains">全局白名单域名（可选，每行一个，留空不限）</label>
-                  <textarea id="st-ws-allowed-domains" class="st-input mono" rows="3" spellcheck="false" placeholder="cq.gov.cn&#10;docs.python.org"></textarea>
-                </div>
-                <div class="st-field">
-                  <label class="st-lbl" for="st-ws-blocked-domains">全局黑名单域名（每行一个，同时拦截 search 与 fetch）</label>
-                  <textarea id="st-ws-blocked-domains" class="st-input mono" rows="3" spellcheck="false" placeholder="csdn.net&#10;spam.example.com"></textarea>
-                </div>
-              </div>
-
-              <div style="display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap;">
-                <input id="st-ws-test-query" class="st-input" type="text" style="flex:1;min-width:180px;" placeholder="测试关键词，默认：Python latest release" />
-                <button id="st-ws-test" class="btn ghost sm" type="button">一键测试搜索</button>
-                <button id="st-ws-save" class="btn primary sm" type="button">保存搜索配置</button>
-                <span id="st-ws-feedback" class="st-hint" style="margin:0;"></span>
-              </div>
-              <pre id="st-ws-test-out" class="st-sbx-test-out hidden" style="white-space:pre-wrap;word-break:break-word;margin-top:8px;max-height:220px;overflow:auto;"></pre>
               </div>
             </details>
 
@@ -1492,7 +1474,7 @@
               </div>
             </details>
 
-            <details class="st-sec st-sec-collapsible" data-st-sec="app" open>
+            <details class="st-sec st-sec-collapsible" data-st-sec="app">
               <summary class="st-sec-title st-sec-sum">
                 <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
                 <span data-i18n="st.gen.app_sec">应用与服务</span>

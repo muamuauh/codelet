@@ -514,13 +514,36 @@ class MCPPlugin:
                 }
             sections = []
             for r in rows:
-                items = [
-                    {"label": "Transport", "value": r["transport"]},
-                    {"label": "Status", "value": "Connected" if r["connected"] else (r["error"] or "Disconnected"),
-                     "badge": "ok" if r["connected"] else "err"},
+                cl = runtime.clients.get(r["name"])
+                tool_specs = list(cl.tools) if cl is not None else []
+                ver = str((r.get("server_info") or {}).get("version") or "").strip()
+                transport_lbl = str(r["transport"] or "").upper()
+                status_val = f"Connected · {transport_lbl}" if r["connected"] else "Disconnected"
+                items: list[dict[str, Any]] = [
+                    {
+                        "label": "状态",
+                        "value": status_val,
+                        "badge": "ok" if r["connected"] else "err",
+                        "sub": (r["error"] or "") if not r["connected"] else (f"v{ver} · {len(tool_specs)} 个工具" if ver else f"{len(tool_specs)} 个工具"),
+                    },
                 ]
-                for tname in r["tools"]:
-                    items.append({"label": tname, "value": f"mcp__{_safe_ident(r['name'])}__{_safe_ident(tname)}", "mono": True})
+                for tspec in tool_specs:
+                    tname = str(tspec.get("name") or "")
+                    if not tname:
+                        continue
+                    full_name = f"mcp__{_safe_ident(r['name'])}__{_safe_ident(tname)}"
+                    ann = tspec.get("annotations") or {}
+                    is_ro = isinstance(ann, dict) and ann.get("readOnlyHint") is True
+                    raw_desc = " ".join(str(tspec.get("description") or "").split())
+                    if len(raw_desc) > 84:
+                        raw_desc = raw_desc[:83].rstrip() + "…"
+                    sub_text = f"{full_name} — {raw_desc}" if raw_desc else full_name
+                    items.append({
+                        "label": tname,
+                        "value": "只读" if is_ro else "工具",
+                        "badge": "ok" if is_ro else "info",
+                        "sub": sub_text,
+                    })
                 sections.append({"title": r["name"], "items": items})
             return {"sections": sections}
 

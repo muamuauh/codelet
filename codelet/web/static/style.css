@@ -1427,9 +1427,10 @@ details.note.compact-summary-card > .compaction-body { padding: 8px 16px 12px; m
 .pop-foot { font-size: 11.5px; color: var(--faint); }
 
 .ck-meta { flex: 1; display: flex; flex-direction: column; gap: 5px; min-width: 0; }
-.kv { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; }
-.kv-k { font-size: 13px; color: var(--muted); }
-.kv-v { font-size: 13.5px; font-weight: 600; }
+.kv { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; min-width: 0; }
+.kv-k { font-size: 13px; color: var(--muted); flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.kv-v { font-size: 13.5px; font-weight: 600; flex: 0 1 auto; min-width: 0; max-width: 100%; text-align: right; overflow-wrap: anywhere; }
+.kv-v.mono { font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ck-cache-info { display: flex; flex-direction: column; gap: 6px; }
 .ck-cache-pills { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
 .ck-cache-pill {
@@ -2538,6 +2539,68 @@ sup.plan-hl-tag.submitted {
 .st-pl-secret-status.set { color: var(--ok); }
 .st-pl-secret-status.unset { color: var(--faint); }
 
+/* Collapsible sub-details & Web Search active key badges */
+.st-sub-details {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+}
+.st-sub-sum {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--muted);
+  user-select: none;
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.st-sub-sum::-webkit-details-marker { display: none; }
+.st-sub-sum::before {
+  content: "▸";
+  font-size: 11px;
+  transition: transform .15s ease;
+}
+.st-sub-details[open] > .st-sub-sum::before { transform: rotate(90deg); }
+.st-sub-sum:hover { color: var(--text); }
+
+.st-ws-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.st-ws-badges:empty { display: none; }
+.st-ws-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: color-mix(in srgb, var(--ok) 11%, var(--panel-2));
+  border: 1px solid color-mix(in srgb, var(--ok) 35%, var(--border));
+  color: var(--text);
+}
+.st-ws-badge .dot-ok {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ok);
+  flex: none;
+}
+.st-ws-badge-del {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1;
+}
+.st-ws-badge-del:hover { color: var(--err); }
+
 /* Managed (plugin-owned) sessions: sidebar badge + attention/unread, notes, toasts */
 .session .s-owner { font-size: 10.5px; font-weight: 600; color: var(--info); margin-right: 5px; padding: 0 4px;
   border: 1px solid color-mix(in srgb, var(--info) 35%, transparent); border-radius: 4px; vertical-align: 1px; }
@@ -3132,13 +3195,13 @@ details.st-sec-collapsible[open] > .st-sec-sum .st-sec-chev { transform: rotate(
 .pl-tone-warn { border-color: color-mix(in srgb, var(--warn) 42%, var(--border)); }
 .pl-tone-err { border-color: color-mix(in srgb, var(--err) 45%, var(--border)); }
 .pl-row {
-  display: flex; flex-direction: column; gap: 4px;
+  display: flex; flex-direction: column; gap: 4px; min-width: 0;
   padding: 6px 8px; margin: 0 -4px; border-radius: 7px; border: 1px solid transparent;
   transition: background .12s, border-color .12s;
 }
 .pl-row.clickable { cursor: pointer; }
 .pl-row.clickable:hover { background: var(--panel-2); border-color: var(--border); }
-.pl-row-sub { font-size: 11.5px; color: var(--muted); line-height: 1.45; }
+.pl-row-sub { font-size: 11.5px; color: var(--muted); line-height: 1.45; min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
 .pl-row-acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
 .pl-row-btn { padding: 2px 8px; font-size: 11.5px; }
 

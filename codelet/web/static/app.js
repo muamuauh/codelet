@@ -3774,6 +3774,7 @@ function renderPluginPanelData(ev) {
           const row = el("div", "kv");
           row.appendChild(el("span", "kv-k", it.label || ""));
           const val = el("span", "kv-v" + (it.mono ? " mono" : "") + bCls, it.value || "");
+          if (it.mono || String(it.value || "").length > 18) val.title = String(it.value || "");
           row.appendChild(val);
           body.appendChild(row);
           rowNodes.push({ node: row, item: it });
@@ -3783,7 +3784,9 @@ function renderPluginPanelData(ev) {
         const wrap = el("div", "pl-row" + (clickable ? " clickable" : ""));
         const top = el("div", "kv");
         top.appendChild(el("span", "kv-k", it.label || ""));
-        top.appendChild(el("span", "kv-v" + (it.mono ? " mono" : "") + bCls, it.value || ""));
+        const topVal = el("span", "kv-v" + (it.mono ? " mono" : "") + bCls, it.value || "");
+        if (it.mono || String(it.value || "").length > 18) topVal.title = String(it.value || "");
+        top.appendChild(topVal);
         wrap.appendChild(top);
         if (it.sub) wrap.appendChild(el("div", "pl-row-sub", String(it.sub)));
         if (Array.isArray(it.actions) && it.actions.length) {
@@ -9493,17 +9496,81 @@ $("st-sbx-test")?.addEventListener("click", async () => {
 });
 
 // ---------- Web Search & WebFetch Settings ----------
-const _WS_KEY_MAP = [
-  { id: "bocha", field: "bocha_api_key" },
-  { id: "tavily", field: "tavily_api_key" },
-  { id: "perplexity", field: "perplexity_api_key" },
-  { id: "exa", field: "exa_api_key" },
-  { id: "serper", field: "serper_api_key" },
-  { id: "brave", field: "brave_api_key" },
-];
+const _WS_KEY_META = {
+  bocha_api_key: { label: "博查 Bocha", placeholder: "粘贴 Bocha API Key（留空保持不变）" },
+  tavily_api_key: { label: "Tavily", placeholder: "粘贴 Tavily API Key（留空保持不变）" },
+  perplexity_api_key: { label: "Perplexity", placeholder: "粘贴 Perplexity API Key（留空保持不变）" },
+  exa_api_key: { label: "Exa", placeholder: "粘贴 Exa API Key（留空则自动走免费 MCP）" },
+  serper_api_key: { label: "Serper", placeholder: "粘贴 Serper API Key（留空保持不变）" },
+  brave_api_key: { label: "Brave", placeholder: "粘贴 Brave API Key（留空保持不变）" },
+};
+let _wsSnapshot = null;
+const _wsPendingClearKeys = new Set();
+
+function _syncWebSearchKeyField() {
+  const engine = $("st-ws-key-engine")?.value || "bocha_api_key";
+  const isSearx = engine === "searxng_url";
+  $("st-ws-key-input-wrap")?.classList.toggle("hidden", isSearx);
+  $("st-ws-searxng-wrap")?.classList.toggle("hidden", !isSearx);
+  if (isSearx) return;
+  const meta = _WS_KEY_META[engine] || { label: engine, placeholder: "粘贴 API Key" };
+  const inp = $("st-ws-key-input");
+  if (inp) {
+    inp.value = "";
+    inp.placeholder = meta.placeholder;
+  }
+  const st = $("st-ws-key-status");
+  const info = (_wsSnapshot && _wsSnapshot.keys && _wsSnapshot.keys[engine]) || {};
+  if (st) {
+    if (_wsPendingClearKeys.has(engine)) {
+      st.textContent = "待清除（保存生效）";
+    } else if (info.configured) {
+      const src = info.source === "env" ? "环境变量" : "已加密保存";
+      st.textContent = `✓ ${info.preview || "已配置"} (${src})`;
+    } else {
+      st.textContent = "未配置";
+    }
+  }
+}
+
+function _renderWebSearchBadges() {
+  const box = $("st-ws-badges");
+  if (!box) return;
+  box.innerHTML = "";
+  const keys = (_wsSnapshot && _wsSnapshot.keys) || {};
+  Object.entries(_WS_KEY_META).forEach(([field, meta]) => {
+    const info = keys[field] || {};
+    if (!info.configured || _wsPendingClearKeys.has(field)) return;
+    const chip = el("span", "st-ws-badge");
+    chip.appendChild(el("span", "dot-ok"));
+    chip.appendChild(el("span", null, `${meta.label}${info.preview ? ` · ${info.preview}` : ""}`));
+    if (info.source !== "env") {
+      const del = el("button", "st-ws-badge-del", "×");
+      del.type = "button";
+      del.title = `清除 ${meta.label} API Key`;
+      del.addEventListener("click", async () => {
+        _wsPendingClearKeys.add(field);
+        _renderWebSearchBadges();
+        _syncWebSearchKeyField();
+        // Immediately persist key deletion so user sees instant confirmation
+        await _saveWebSearchSettings({ silent: false });
+      });
+      chip.appendChild(del);
+    }
+    box.appendChild(chip);
+  });
+  if (_wsSnapshot && _wsSnapshot.searxng_configured) {
+    const chip = el("span", "st-ws-badge");
+    chip.appendChild(el("span", "dot-ok"));
+    chip.appendChild(el("span", null, "SearXNG · 已配置"));
+    box.appendChild(chip);
+  }
+}
 
 function populateWebSearchSection(ws) {
   if (!ws || typeof ws !== "object") return;
+  _wsSnapshot = ws;
+  _wsPendingClearKeys.clear();
   if ($("st-ws-provider")) $("st-ws-provider").value = ws.provider || "auto";
   if ($("st-ws-timeout")) $("st-ws-timeout").value = ws.timeout_seconds ?? 15;
   if ($("st-ws-searxng")) $("st-ws-searxng").value = ws.searxng_url || "";
@@ -9511,30 +9578,15 @@ function populateWebSearchSection(ws) {
   if ($("st-ws-allowed-domains")) $("st-ws-allowed-domains").value = (ws.allowed_domains || []).join("\n");
   if ($("st-ws-blocked-domains")) $("st-ws-blocked-domains").value = (ws.blocked_domains || []).join("\n");
 
-  const keys = ws.keys || {};
-  _WS_KEY_MAP.forEach(({ id, field }) => {
-    const inp = $(`st-ws-key-${id}`);
-    const clr = $(`st-ws-clr-${id}`);
-    const st = $(`st-ws-st-${id}`);
-    if (inp) inp.value = "";
-    if (clr) clr.checked = false;
-    const info = keys[field] || {};
-    if (st) {
-      if (info.configured) {
-        const srcLabel = info.source === "env" ? "环境变量" : "已加密保存";
-        st.textContent = `✓ ${info.preview || "已配置"} (${srcLabel})`;
-      } else {
-        st.textContent = "未配置";
-      }
-    }
-  });
+  _renderWebSearchBadges();
+  _syncWebSearchKeyField();
 
   const sumEl = $("st-ws-summary");
   if (sumEl) {
     const active = Array.isArray(ws.configured_providers) ? ws.configured_providers : [];
     sumEl.textContent = active.length
-      ? `当前已激活专用引擎：${active.join(" · ")}（自动模式按优先级依次尝试，失败后自动回退到免费引擎；密钥加密存储，绝不写明文）。`
-      : "当前未配置专用 API Key，自动模式将使用 Exa 免费 MCP / DDG / Yahoo / 360 多引擎兜底；填入任意 API Key 即可立即加速。";
+      ? "自动模式将优先使用下方已激活的专用引擎，失败后自动回退到免 Key 引擎（密钥加密存储，绝不写明文）。"
+      : "未配置专用 API Key 时自动使用内置免 Key 多引擎兜底；选择下方任意引擎粘贴 Key 并保存即可生效。";
   }
   if ($("st-ws-feedback")) $("st-ws-feedback").textContent = "";
 }
@@ -9546,13 +9598,12 @@ function _readWebSearchFormPayload() {
       .map((s) => s.trim())
       .filter(Boolean);
   const keys = {};
-  const clear_keys = [];
-  _WS_KEY_MAP.forEach(({ id, field }) => {
-    const clr = Boolean($(`st-ws-clr-${id}`)?.checked);
-    const val = String($(`st-ws-key-${id}`)?.value || "").trim();
-    if (clr) clear_keys.push(field);
-    else if (val) keys[field] = val;
-  });
+  const clear_keys = Array.from(_wsPendingClearKeys);
+  const engine = $("st-ws-key-engine")?.value || "bocha_api_key";
+  if (engine !== "searxng_url") {
+    const val = String($("st-ws-key-input")?.value || "").trim();
+    if (val) keys[engine] = val;
+  }
   return {
     provider: $("st-ws-provider")?.value || "auto",
     timeout_seconds: Number($("st-ws-timeout")?.value || 15),
@@ -9565,11 +9616,13 @@ function _readWebSearchFormPayload() {
   };
 }
 
-$("st-ws-save")?.addEventListener("click", async () => {
+async function _saveWebSearchSettings({ silent = false } = {}) {
   const fb = $("st-ws-feedback");
   const btn = $("st-ws-save");
-  if (btn) btn.disabled = true;
-  if (fb) fb.textContent = currentLang === "en" ? "Saving…" : "正在保存…";
+  if (!silent) {
+    if (btn) btn.disabled = true;
+    if (fb) fb.textContent = currentLang === "en" ? "Saving…" : "正在保存…";
+  }
   try {
     const res = await workspaceFetch("/api/settings/web-search", {
       method: "POST",
@@ -9578,18 +9631,39 @@ $("st-ws-save")?.addEventListener("click", async () => {
     });
     const data = await res.json();
     if (!res.ok || !data.ok) {
-      if (fb) fb.textContent = data.error || "保存失败";
-      return;
+      if (!silent && fb) fb.textContent = data.error || "保存失败";
+      return null;
     }
     settingsState = data;
     if (data.web_search) populateWebSearchSection(data.web_search);
-    if (fb) fb.textContent = currentLang === "en" ? "Saved & applied." : "已保存并实时生效。";
+    if (!silent && fb) fb.textContent = currentLang === "en" ? "Saved & applied." : "✓ 已加密保存并立即生效";
+    return data;
   } catch (err) {
-    if (fb) fb.textContent = String(err);
+    if (!silent && fb) fb.textContent = String(err);
+    return null;
   } finally {
-    if (btn) btn.disabled = false;
+    if (!silent && btn) btn.disabled = false;
+  }
+}
+
+$("st-ws-key-engine")?.addEventListener("change", _syncWebSearchKeyField);
+$("st-ws-provider")?.addEventListener("change", () => {
+  const p = $("st-ws-provider")?.value || "";
+  const map = {
+    bocha: "bocha_api_key",
+    tavily: "tavily_api_key",
+    perplexity: "perplexity_api_key",
+    exa: "exa_api_key",
+    serper: "serper_api_key",
+    brave: "brave_api_key",
+    searxng: "searxng_url",
+  };
+  if (map[p] && $("st-ws-key-engine")) {
+    $("st-ws-key-engine").value = map[p];
+    _syncWebSearchKeyField();
   }
 });
+$("st-ws-save")?.addEventListener("click", () => _saveWebSearchSettings({ silent: false }));
 
 $("st-ws-test")?.addEventListener("click", async () => {
   const out = $("st-ws-test-out");
@@ -10485,27 +10559,25 @@ $("st-gen-save")?.addEventListener("click", async () => {
       setGeneralFeedback("✕ " + (r.error || (currentLang === "en" ? "Save failed" : "保存失败")), "err");
       return;
     }
-    // Also persist sandbox section if user edited sandbox fields and clicked the sticky General Save button.
-    if ($("st-sbx-mode")) {
+    // Also persist Web Search & Sandbox sections whenever the sticky General Save button is clicked,
+    // so users never lose keys/config edited in sub-sections before clicking the main Save button.
+    let latestState = r;
+    if ($("st-ws-provider")) {
+      const wsSaved = await _saveWebSearchSettings({ silent: true });
+      if (wsSaved) latestState = wsSaved;
+    }
+    if ($("st-sbx-backend")) {
       try {
-        const sbxMode = $("st-sbx-mode").value || "workspace-write";
-        const sbxPayload = {
-          enabled: sbxMode !== "off",
-          mode: sbxMode,
-          backend: $("st-sbx-backend")?.value || "auto",
-          network: $("st-sbx-network")?.value || "allowlist",
-          allowed_domains: ($("st-sbx-domains")?.value || "").split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean),
-          extra_write_dirs: ($("st-sbx-extra-dirs")?.value || "").split(/\n+/).map((s) => s.trim()).filter(Boolean),
-        };
-        await workspaceFetch("/api/settings/sandbox", {
+        const sbxRes = await (await workspaceFetch("/api/settings/sandbox", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(sbxPayload),
-        });
+          body: JSON.stringify(_readSandboxFormPayload()),
+        })).json();
+        if (sbxRes && sbxRes.ok) latestState = sbxRes;
       } catch (_) {}
     }
-    settingsState = r;
-    populateGeneralSettings(r.general);
+    settingsState = latestState;
+    populateGeneralSettings(latestState.general);
     setGeneralFeedback(currentLang === "en" ? "✓ General settings saved and applied" : "✓ 通用设置已保存并立即生效", "ok");
   } catch (err) {
     setGeneralFeedback((currentLang === "en" ? "✕ Request failed: " : "✕ 保存请求失败: ") + err.message, "err");
@@ -13063,7 +13135,7 @@ function extractReplySuggestion(assistantText) {
   if (/(?:要我推送|需要推送|是否推送|推送到\s*`?origin|push\s+to\s+origin)/i.test(lastLines)) return "推送吧";
   if (/(?:要我提交|需要提交|是否提交|本地提交)/.test(lastLines)) return "提交吧";
   if (/(?:要继续吗|是否继续|继续吗[?？]|shall\s+i\s+continue)/i.test(lastLines)) return "继续";
-  if (/(?:要我.*?(?:改|修|做|加|执行|实施|实现|开始|处理|发版)|确认后.*?(?:执行|开始|实施)|want\s+me\s+to\s+(?:fix|apply|implement|proceed|do)|shall\s+i\s+(?:proceed|apply|implement|fix))/i.test(lastLines)) {
+  if (/(?:(?:要不要|要|需要|是否)我.*?(?:改|修|做|加|补|写|列|压缩|整理|执行|实施|实现|开始|处理|发版)|确认后.*?(?:执行|开始|实施)|want\s+me\s+to\s+(?:fix|apply|implement|proceed|do)|shall\s+i\s+(?:proceed|apply|implement|fix))/i.test(lastLines)) {
     return "确认，按你说的做吧";
   }
   return "";
