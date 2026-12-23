@@ -611,7 +611,7 @@ def _parse_exa_mcp_text(text: str, max_results: int) -> list[SearchHit]:
         url = m_url.group(1).strip().rstrip(".,;)")
         m_title = re.search(r"(?mi)^Title:\s*(.+)$", blk)
         title = m_title.group(1).strip() if m_title else (urlparse(url).hostname or url)
-        m_text = re.search(r"(?mis)^Text:\s*(.+)$", blk)
+        m_text = re.search(r"(?mis)^(?:Text|Highlights):\s*(.+)$", blk)
         snippet = m_text.group(1).strip() if m_text else ""
         hits.append(SearchHit(title=title, url=url, snippet=snippet))
     if hits:
