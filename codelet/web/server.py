@@ -515,6 +515,7 @@ class Connection:
         self._btw_history: list[dict[str, str]] = []
         self._plugin_prompt_queue: list[tuple[str, str]] = []
         self._aux_tasks: set[asyncio.Task[Any]] = set()
+        self._input_pred_seq: int = 0
         # State that survives an agent rebuild (new chat / workspace switch).
         self.model: str | None = None      # None -> restore workspace/default pref or .env/profile default
         self.mode: str | None = None       # None -> restore workspace/default pref or "ask"
@@ -1600,6 +1601,55 @@ class Connection:
         if items and self.agent is run_agent and (self.store is None or self.store.id == session_id):
             self.send({"type": "suggestions", "session_id": session_id, "items": items})
 
+    async def _generate_input_prediction(
+        self,
+        *,
+        run_agent: AgentLoop,
+        session_id: str,
+        user_text: str,
+        assistant_text: str,
+        edited_files: list[str],
+        ran_tests: bool,
+        git_dirty_count: int,
+        seq: int,
+    ) -> None:
+        from ..input_prediction import predict_next_input
+        pred_cfg = self.settings.get("input_prediction")
+        ctx_tok = 0
+        with contextlib.suppress(Exception):
+            ctx_tok = int(run_agent.context.estimate_tokens())
+        tools_schema: list[dict[str, Any]] = []
+        with contextlib.suppress(Exception):
+            tools_schema = list(run_agent.registry.schemas())
+        text_pred, used_mode = await predict_next_input(
+            client=run_agent.client,
+            config=run_agent.config,
+            telemetry=run_agent.telemetry,
+            assistant_text=assistant_text,
+            user_text=user_text,
+            messages=list(run_agent.context.messages),
+            system_prompt=str(getattr(run_agent.context, "system_prompt", "") or ""),
+            tools_schema=tools_schema,
+            context_tokens=ctx_tok,
+            edited_files=edited_files,
+            ran_tests=ran_tests,
+            git_dirty_count=git_dirty_count,
+            pred_cfg=pred_cfg,
+        )
+        if (
+            text_pred
+            and seq == self._input_pred_seq
+            and self.agent is run_agent
+            and (self.store is None or self.store.id == session_id)
+        ):
+            self.send({
+                "type": "input_prediction",
+                "session_id": session_id,
+                "text": text_pred,
+                "mode": used_mode,
+                "seq": seq,
+            })
+
     async def _run_auto_reflect(
         self,
         *,
@@ -1718,6 +1768,7 @@ class Connection:
         run_sink.start_turn()
 
         # Snapshot tool, skill & panel sets (O(1) plugin-name check avoids 2x full discover_plugins per turn).
+        self._input_pred_seq += 1
         tools_before = set(run_agent.registry.names())
         skills_before = {(s["name"], s["source"], s.get("category", "")) for s in run_agent.skills_state()}
         panels_before = run_agent.panels_state()
@@ -1843,10 +1894,23 @@ class Connection:
                     v.send(done_frame)
                 # Phase 2: optional inline health nudges & async next-step suggestion chips
                 auto_cfg = getattr(run_agent.config, "autonomy", None)
-                if auto_cfg is not None and not bg_cancelled and not bg_error:
+                if not bg_cancelled and not bg_error:
                     edited = list(getattr(run_agent, "last_edited_files", None) or [])
                     ran_tests = bool(getattr(run_agent, "last_ran_tests", False))
-                    if auto_cfg.inline_nudges_enabled:
+                    dirty_cnt = 0
+                    if edited:
+                        with contextlib.suppress(Exception):
+                            r_git = await asyncio.to_thread(
+                                subprocess.run,
+                                ["git", "status", "--porcelain"],
+                                cwd=str(run_agent.workspace),
+                                capture_output=True,
+                                text=True, errors="replace",
+                                timeout=2,
+                            )
+                            if r_git.returncode == 0:
+                                dirty_cnt = len([ln for ln in (r_git.stdout or "").splitlines() if ln.strip()])
+                    if auto_cfg is not None and auto_cfg.inline_nudges_enabled:
                         from ..autonomy import collect_inline_nudges
                         ctx_win = max(1, int(getattr(run_agent.config, "context_window", 200_000) or 200_000))
                         turns_list = getattr(run_agent.telemetry, "turns", None) or []
@@ -1854,19 +1918,6 @@ class Connection:
                             ctx_tok = int(getattr(turns_list[-1], "input_tokens", 0) or 0)
                         else:
                             ctx_tok = int(run_agent.context.estimate_tokens())
-                        dirty_cnt = 0
-                        if edited:
-                            with contextlib.suppress(Exception):
-                                r_git = await asyncio.to_thread(
-                                    subprocess.run,
-                                    ["git", "status", "--porcelain"],
-                                    cwd=str(run_agent.workspace),
-                                    capture_output=True,
-                                    text=True, errors="replace",
-                                    timeout=2,
-                                )
-                                if r_git.returncode == 0:
-                                    dirty_cnt = len([ln for ln in (r_git.stdout or "").splitlines() if ln.strip()])
                         nudges = collect_inline_nudges(
                             edited_files=edited,
                             ran_tests=ran_tests,
@@ -1875,7 +1926,7 @@ class Connection:
                         )
                         if nudges:
                             viewer.send({"type": "inline_nudges", "session_id": run_sid, "items": nudges})
-                    if auto_cfg.proactive_suggestions_enabled:
+                    if auto_cfg is not None and auto_cfg.proactive_suggestions_enabled:
                         sug_task = asyncio.create_task(viewer._generate_proactive_suggestions(
                             run_agent=run_agent,
                             session_id=run_sid,
@@ -1886,7 +1937,24 @@ class Connection:
                         ))
                         viewer._aux_tasks.add(sug_task)
                         sug_task.add_done_callback(viewer._aux_tasks.discard)
-                    if auto_cfg.auto_reflect_enabled:
+                    from ..input_prediction import normalize_input_prediction_config
+                    pred_cfg = normalize_input_prediction_config(viewer.settings.get("input_prediction"))
+                    if pred_cfg["enabled"]:
+                        viewer._input_pred_seq += 1
+                        pred_seq = viewer._input_pred_seq
+                        pred_task = asyncio.create_task(viewer._generate_input_prediction(
+                            run_agent=run_agent,
+                            session_id=run_sid,
+                            user_text=text,
+                            assistant_text=str(getattr(run_agent, "last_turn_final_text", "") or ""),
+                            edited_files=edited,
+                            ran_tests=ran_tests,
+                            git_dirty_count=dirty_cnt,
+                            seq=pred_seq,
+                        ))
+                        viewer._aux_tasks.add(pred_task)
+                        pred_task.add_done_callback(viewer._aux_tasks.discard)
+                    if auto_cfg is not None and auto_cfg.auto_reflect_enabled:
                         ref_task = asyncio.create_task(viewer._run_auto_reflect(
                             run_agent=run_agent,
                             session_id=run_sid,
@@ -4182,6 +4250,7 @@ def create_app(
             "models_cache_ttl": int(resolve_ttl_seconds(settings)),
             "startup_view": str(settings.get("startup_view") or "last_session").strip().lower(),
             "windows_wake": bool(settings.get("windows_wake", False)),
+            "input_prediction": (lambda: __import__("codelet.input_prediction", fromlist=["normalize_input_prediction_config"]).normalize_input_prediction_config(settings.get("input_prediction")))(),
         }
         def _decision_model_view() -> dict[str, Any]:
             from ..llm.decision import normalize_decision_config, resolve_decision_credentials
@@ -4834,6 +4903,68 @@ def create_app(
             "error": res.output if res.is_error else "",
         }
 
+    @app.post("/api/input/predict")
+    async def api_predict_inline_input(request: Request) -> Any:
+        from ..input_prediction import normalize_input_prediction_config, predict_inline_completion
+
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "suffix": "", "error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "suffix": "", "error": "Body must be an object"}, status_code=400)
+
+        prefix = str(body.get("prefix") or "")
+        if len(prefix.strip()) < 4 or len(prefix) > 400:
+            return {"ok": True, "suffix": ""}
+
+        pred_cfg = normalize_input_prediction_config(settings.get("input_prediction"))
+        if not pred_cfg["enabled"] or not pred_cfg["inline_ai_enabled"]:
+            return {"ok": True, "suffix": ""}
+
+        sid = str(body.get("session_id") or "").strip()
+        target_agent: AgentLoop | None = None
+        for conn in list(connections):
+            if conn.agent is None:
+                continue
+            if sid and conn.store is not None and conn.store.id == sid:
+                target_agent = conn.agent
+                break
+            if target_agent is None:
+                target_agent = conn.agent
+        if target_agent is None and sid:
+            ms = managed.sessions.get(sid)
+            if ms is not None:
+                target_agent = ms.agent
+        if target_agent is None:
+            return {"ok": True, "suffix": ""}
+
+        last_asst = str(getattr(target_agent, "last_turn_final_text", "") or "")
+        if not last_asst:
+            for msg in reversed(target_agent.context.messages):
+                if isinstance(msg, dict) and msg.get("role") == "assistant":
+                    c = msg.get("content")
+                    if isinstance(c, str) and c.strip():
+                        last_asst = c.strip()
+                        break
+                    if isinstance(c, list):
+                        pts = [str(b.get("text") or "").strip() for b in c if isinstance(b, dict) and b.get("type") == "text"]
+                        joined = " ".join(p for p in pts if p).strip()
+                        if joined:
+                            last_asst = joined
+                            break
+
+        suffix = await predict_inline_completion(
+            client=target_agent.client,
+            config=target_agent.config,
+            telemetry=target_agent.telemetry,
+            prefix=prefix,
+            messages=list(target_agent.context.messages),
+            last_assistant_text=last_asst,
+            pred_cfg=pred_cfg,
+        )
+        return {"ok": True, "suffix": suffix}
+
     @app.post("/api/settings/general")
     async def api_apply_general_settings(request: Request) -> Any:
         try:
@@ -4936,6 +5067,16 @@ def create_app(
             except (TypeError, ValueError):
                 return JSONResponse({"ok": False, "error": "Invalid turn_cost_limit_usd"}, status_code=400)
             user_raw["turn_cost_limit_usd"] = round(max(0.0, min(1000.0, lim)), 4)
+        if isinstance(body.get("input_prediction"), dict):
+            from ..input_prediction import INPUT_PREDICTION_MODES, normalize_input_prediction_config
+            ip_in = body["input_prediction"]
+            if "mode" in ip_in and str(ip_in["mode"]).strip().lower() not in INPUT_PREDICTION_MODES:
+                return JSONResponse(
+                    {"ok": False, "error": f"Invalid input_prediction.mode: {ip_in['mode']}"}, status_code=400
+                )
+            prev_ip = normalize_input_prediction_config(user_raw.get("input_prediction"))
+            merged_ip = {**prev_ip, **{k: v for k, v in ip_in.items() if v is not None}}
+            user_raw["input_prediction"] = normalize_input_prediction_config(merged_ip)
 
         _write_user_settings_raw(user_raw)
         fresh = load_settings(user_path=_user_settings_file())

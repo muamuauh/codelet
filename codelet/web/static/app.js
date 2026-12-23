@@ -2117,6 +2117,13 @@ function render(ev) {
       return;
     }
     case "suggestions": return renderNextStepSuggestions(ev.items || []);
+    case "input_prediction": {
+      if (!ev || !ev.text) return;
+      if (ev.session_id && activeSession && ev.session_id !== activeSession) return;
+      if (busy) return;
+      setGhostSuggestion(ev.text, "pred");
+      return;
+    }
     case "inline_nudges": return renderInlineNudges(ev.items || []);
     case "reflect_proposal": return renderReflectProposal(ev.proposal);
     case "watcher_alert": {
@@ -7850,7 +7857,10 @@ function submit({ modeOverride = null, fromStopButton = false } = {}) {
   // `/btw` runs in the isolated Side panel without polluting main transcript or busy lock.
   if (/^\/btw(?:\s|$)/i.test(text)) {
     const q = text.replace(/^\/btw\s*/i, "").trim();
-    const atts = attachments.slice();
+    if (text && !text.startsWith("/")) {
+    recordInputHistory(text);
+  }
+  const atts = attachments.slice();
     $("input").value = ""; $("input").style.height = "auto";
     if (typeof updateComposerTokens === "function") updateComposerTokens();
     attachments = []; renderAttachments();
@@ -7861,6 +7871,9 @@ function submit({ modeOverride = null, fromStopButton = false } = {}) {
     return;
   }
 
+  if (text && !text.startsWith("/")) {
+    recordInputHistory(text);
+  }
   const atts = attachments.slice();
   const item = newMessage(text, atts);
   if (!busy) {
@@ -7921,6 +7934,30 @@ $("input").addEventListener("keydown", (e) => {
       return;
     }
   }
+  if (!menuOpen && $("input").value && inlineGhostSuffix && _isCaretAtEnd($("input"))) {
+    if (e.key === "Tab" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      acceptInlineGhost({ wordOnly: false });
+      return;
+    }
+    if (e.key === "ArrowRight") {
+      if (e.ctrlKey || e.altKey) {
+        e.preventDefault();
+        acceptInlineGhost({ wordOnly: true });
+        return;
+      }
+      if (!e.shiftKey && !e.metaKey) {
+        e.preventDefault();
+        acceptInlineGhost({ wordOnly: false });
+        return;
+      }
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      clearInlineGhost();
+      return;
+    }
+  }
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
     if (busy) {
@@ -7933,6 +7970,18 @@ $("input").addEventListener("keydown", (e) => {
     }
   }
 });
+$("input").addEventListener("compositionstart", () => {
+  inputIsComposing = true;
+  clearInlineGhost();
+});
+$("input").addEventListener("compositionend", () => {
+  inputIsComposing = false;
+  scheduleInlinePrediction();
+});
+$("input").addEventListener("scroll", () => {
+  const ghost = $("input-ghost");
+  if (ghost) ghost.scrollTop = $("input").scrollTop;
+});
 $("input").addEventListener("input", (e) => {
   e.target.style.height = "auto";
   e.target.style.height = Math.min(e.target.scrollHeight, 220) + "px";
@@ -7942,14 +7991,19 @@ $("input").addEventListener("input", (e) => {
   updateQueueSendBtn();
   clearTimeout(draftTimer);
   draftTimer = setTimeout(saveDraft, 250);
+  if (!inputIsComposing && !e.isComposing) {
+    scheduleInlinePrediction();
+  }
 });
 $("input").addEventListener("keyup", (e) => {
   if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) {
     renderSlashMenu();
+    if (!_isCaretAtEnd($("input"))) clearInlineGhost();
   }
 });
 $("input").addEventListener("click", () => {
   renderSlashMenu();
+  if (!_isCaretAtEnd($("input"))) clearInlineGhost();
 });
 $("btw-input")?.addEventListener("input", (e) => {
   e.target.style.height = "auto";
@@ -9286,6 +9340,15 @@ function populateGeneralSettings(gen) {
   if ($("st-gen-auto-refresh")) $("st-gen-auto-refresh").checked = g.models_auto_refresh !== false;
   if ($("st-gen-auto-continue")) $("st-gen-auto-continue").checked = g.auto_continue !== false;
   if ($("st-gen-auto-continue-max")) $("st-gen-auto-continue-max").value = g.auto_continue_max ?? 5;
+  const ip = (g.input_prediction && typeof g.input_prediction === "object") ? g.input_prediction : {};
+  inputPredictionCfg = {
+    enabled: ip.enabled !== false,
+    mode: ip.mode === "cache_fork" ? "cache_fork" : "aux",
+    inline_ai_enabled: ip.inline_ai_enabled !== false,
+  };
+  if ($("st-gen-pred-on")) $("st-gen-pred-on").checked = inputPredictionCfg.enabled;
+  if ($("st-gen-pred-mode")) $("st-gen-pred-mode").value = inputPredictionCfg.mode;
+  if ($("st-gen-pred-inline")) $("st-gen-pred-inline").checked = inputPredictionCfg.inline_ai_enabled;
   if (settingsState && settingsState.sandbox) populateSandboxSection(settingsState.sandbox);
   if (settingsState && settingsState.web_search) populateWebSearchSection(settingsState.web_search);
   setGeneralFeedback("");
@@ -10407,6 +10470,11 @@ $("st-gen-save")?.addEventListener("click", async () => {
       models_auto_refresh: Boolean($("st-gen-auto-refresh").checked),
       auto_continue: Boolean($("st-gen-auto-continue")?.checked),
       auto_continue_max: Number($("st-gen-auto-continue-max")?.value ?? 5),
+      input_prediction: {
+        enabled: $("st-gen-pred-on") ? Boolean($("st-gen-pred-on").checked) : inputPredictionCfg.enabled,
+        mode: $("st-gen-pred-mode")?.value || inputPredictionCfg.mode,
+        inline_ai_enabled: $("st-gen-pred-inline") ? Boolean($("st-gen-pred-inline").checked) : inputPredictionCfg.inline_ai_enabled,
+      },
     };
     const r = await (await workspaceFetch("/api/settings/general", {
       method: "POST",
@@ -12231,6 +12299,14 @@ safe("/api/settings").then((d) => {
       try { localStorage.setItem("codelet_palette", d.general.color_palette); } catch (_) {}
       applyPalette(d.general.color_palette);
     }
+    if (d.general.input_prediction && typeof d.general.input_prediction === "object") {
+      const ip = d.general.input_prediction;
+      inputPredictionCfg = {
+        enabled: ip.enabled !== false,
+        mode: ip.mode === "cache_fork" ? "cache_fork" : "aux",
+        inline_ai_enabled: ip.inline_ai_enabled !== false,
+      };
+    }
   }
 });
 updateModeUI("ask");
@@ -12866,9 +12942,89 @@ function triggerProactivePrompt(promptText, slashCmd = "", fillOnly = false) {
   submit({ fromStopButton: false });
 }
 
-// ---------- Claude Code-style Ghost Prompt Suggestion (Tab to fill / Enter to send) ----------
+// ---------- Three-Tier Input Prediction (L0 Local + L1 Post-turn + L2 Inline AI) ----------
 let ghostSuggestion = "";
-let ghostSource = ""; // "reply" | "llm"
+let ghostSource = ""; // "reply" | "pred" | "llm"
+let inlineGhostSuffix = "";
+let inlineGhostBase = "";
+let inlineGhostSource = ""; // "history" | "ai"
+let inputIsComposing = false;
+let _inlinePredTimer = null;
+let _inlinePredAbort = null;
+let _inlinePredSeq = 0;
+let inputPredictionCfg = { enabled: true, mode: "aux", inline_ai_enabled: true };
+
+const INPUT_HISTORY_MAX = 200;
+
+function _inputHistoryStorageKey() {
+  const ws = String(activeWorkspace || "__default__").trim() || "__default__";
+  return `codelet_input_history_v1:${ws}`;
+}
+
+function loadInputHistory() {
+  try {
+    const raw = localStorage.getItem(_inputHistoryStorageKey());
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.filter((x) => typeof x === "string" && x.trim()) : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+function recordInputHistory(text) {
+  const clean = String(text || "").replace(/\s+/g, " ").trim();
+  if (clean.length < 2 || clean.length > 140 || clean.startsWith("/")) return;
+  try {
+    const list = loadInputHistory().filter((item) => item !== clean);
+    list.unshift(clean);
+    if (list.length > INPUT_HISTORY_MAX) list.length = INPUT_HISTORY_MAX;
+    localStorage.setItem(_inputHistoryStorageKey(), JSON.stringify(list));
+  } catch (_) {}
+}
+
+function matchInputHistoryPrefix(prefix, historyList) {
+  const raw = String(prefix || "");
+  if (raw.trim().length < 2 || raw.includes("\n") || raw.lstrip?.()?.startsWith?.("/") || raw.trimStart().startsWith("/")) {
+    return "";
+  }
+  const low = raw.toLowerCase();
+  for (const item of historyList || []) {
+    if (typeof item !== "string" || item.length <= raw.length) continue;
+    if (item.toLowerCase().startsWith(low)) {
+      return item.slice(raw.length);
+    }
+  }
+  return "";
+}
+
+function takeNextPredictionChunk(suffix) {
+  const s = String(suffix || "");
+  if (!s) return "";
+  // English word / identifier / punctuation chunk
+  const en = s.match(/^(\s*[A-Za-z0-9_./:-]+[\s,.;:!?]*)/);
+  if (en && en[1]) return en[1];
+  // Chinese / CJK phrase up to punctuation or 3 chars
+  const zh = s.match(/^(\s*[^\sA-Za-z0-9]{1,3}[，。、；：！？,\s]?)/);
+  if (zh && zh[1]) return zh[1];
+  return s.slice(0, 1);
+}
+
+function advanceInlineSuffix(prevBase, prevSuffix, newVal) {
+  if (!prevSuffix || !newVal || newVal.length <= prevBase.length) return "";
+  if (!newVal.startsWith(prevBase)) return "";
+  const typed = newVal.slice(prevBase.length);
+  if (prevSuffix.startsWith(typed) && typed.length < prevSuffix.length) {
+    return prevSuffix.slice(typed.length);
+  }
+  return "";
+}
+
+function _isCaretAtEnd(inp) {
+  if (!inp) return false;
+  const len = (inp.value || "").length;
+  return inp.selectionStart === len && inp.selectionEnd === len;
+}
 
 function extractReplySuggestion(assistantText) {
   const raw = String(assistantText || "").trim();
@@ -12915,29 +13071,56 @@ function extractReplySuggestion(assistantText) {
 
 function _renderGhostUI() {
   const ghost = $("input-ghost");
+  const ghostPrefix = $("input-ghost-prefix");
   const ghostTxt = $("input-ghost-text");
   const ghostHint = $("input-ghost-hint");
   const inp = $("input");
   const wrap = inp?.closest?.(".input-ghost-wrap");
   if (!ghost || !ghostTxt || !inp) return;
-  const active = Boolean(ghostSuggestion && !inp.value && !busy);
+
+  const val = inp.value || "";
+  const postActive = Boolean(ghostSuggestion && !val && !busy);
+  const inlineActive = Boolean(
+    !postActive
+    && inlineGhostSuffix
+    && val
+    && val === inlineGhostBase
+    && !inputIsComposing
+    && _isCaretAtEnd(inp)
+  );
+  const active = postActive || inlineActive;
+
   ghost.classList.toggle("hidden", !active);
+  ghost.classList.toggle("is-inline", inlineActive);
   if (wrap) wrap.classList.toggle("has-ghost", active);
-  if (active) {
+  if (!active) return;
+
+  if (inlineActive) {
+    if (ghostPrefix) ghostPrefix.textContent = val;
+    ghostTxt.textContent = inlineGhostSuffix;
+    if (ghostHint) {
+      ghostHint.innerHTML = "<kbd>Tab</kbd>";
+    }
+    ghost.scrollTop = inp.scrollTop;
+  } else {
+    if (ghostPrefix) ghostPrefix.textContent = "";
     ghostTxt.textContent = ghostSuggestion;
     if (ghostHint) {
       ghostHint.innerHTML = currentLang === "en"
         ? "<kbd>Tab</kbd> fill · <kbd>Enter</kbd> send"
         : "<kbd>Tab</kbd> 填入 · <kbd>Enter</kbd> 发送";
     }
+    ghost.scrollTop = 0;
   }
 }
 
 function setGhostSuggestion(text, source = "reply") {
+  if (!inputPredictionCfg.enabled && source !== "reply") return;
   const clean = String(text || "").replace(/\s+/g, " ").trim();
   if (!clean) return;
-  // Never let a generic LLM suggestion overwrite a precise reply cue from the assistant's text.
-  if (source === "llm" && ghostSource === "reply" && ghostSuggestion) return;
+  // Priority: reply > pred > llm
+  const rank = { reply: 3, pred: 2, llm: 1 };
+  if (ghostSuggestion && (rank[source] || 0) < (rank[ghostSource] || 0)) return;
   const inp = $("input");
   if (inp && inp.value.trim()) return;
   ghostSuggestion = clean;
@@ -12951,11 +13134,131 @@ function clearGhostSuggestion() {
   _renderGhostUI();
 }
 
+function clearInlineGhost({ abortPending = true } = {}) {
+  if (abortPending) {
+    clearTimeout(_inlinePredTimer);
+    _inlinePredTimer = null;
+    if (_inlinePredAbort) {
+      try { _inlinePredAbort.abort(); } catch (_) {}
+      _inlinePredAbort = null;
+    }
+    _inlinePredSeq += 1;
+  }
+  inlineGhostSuffix = "";
+  inlineGhostBase = "";
+  inlineGhostSource = "";
+  _renderGhostUI();
+}
+
+function setInlineGhost(base, suffix, source = "history") {
+  const inp = $("input");
+  if (!inp || inp.value !== base || !suffix || inputIsComposing || !_isCaretAtEnd(inp)) return;
+  inlineGhostBase = base;
+  inlineGhostSuffix = suffix;
+  inlineGhostSource = source;
+  _renderGhostUI();
+}
+
+function scheduleInlinePrediction() {
+  clearTimeout(_inlinePredTimer);
+  _inlinePredTimer = null;
+  if (_inlinePredAbort) {
+    try { _inlinePredAbort.abort(); } catch (_) {}
+    _inlinePredAbort = null;
+  }
+
+  const inp = $("input");
+  if (!inp || busy || inputIsComposing || !inputPredictionCfg.enabled) {
+    clearInlineGhost({ abortPending: false });
+    return;
+  }
+  const val = inp.value || "";
+  const menuOpen = !$("slash-menu")?.classList.contains("hidden");
+  if (!val || menuOpen || val.trimStart().startsWith("/") || !_isCaretAtEnd(inp)) {
+    clearInlineGhost({ abortPending: false });
+    return;
+  }
+
+  // Smoothly preserve suffix when user types the exact leading chars of current suggestion
+  const advanced = advanceInlineSuffix(inlineGhostBase, inlineGhostSuffix, val);
+  if (advanced) {
+    setInlineGhost(val, advanced, inlineGhostSource);
+    return;
+  }
+
+  // L0: Instant local workspace history prefix match (0ms)
+  const histSuffix = matchInputHistoryPrefix(val, loadInputHistory());
+  if (histSuffix) {
+    setInlineGhost(val, histSuffix, "history");
+    return;
+  }
+
+  clearInlineGhost({ abortPending: false });
+
+  // L2: Debounced mid-typing AI suffix completion
+  if (!inputPredictionCfg.inline_ai_enabled || val.trim().length < 4 || val.length > 400) return;
+  // Skip when actively typing an `@file` token at the end
+  if (/(?:^|\s)@[^\s]*$/.test(val)) return;
+
+  const seq = ++_inlinePredSeq;
+  const snapshotVal = val;
+  const snapshotSid = activeSession || "";
+  _inlinePredTimer = setTimeout(async () => {
+    const cur = $("input");
+    if (!cur || cur.value !== snapshotVal || busy || inputIsComposing || !_isCaretAtEnd(cur) || seq !== _inlinePredSeq) {
+      return;
+    }
+    const ctrl = new AbortController();
+    _inlinePredAbort = ctrl;
+    try {
+      const res = await workspaceFetch("/api/input/predict", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_id: snapshotSid, prefix: snapshotVal }),
+        signal: ctrl.signal,
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (seq !== _inlinePredSeq || ctrl.signal.aborted) return;
+      const suffix = String((data && data.suffix) || "");
+      if (suffix) {
+        setInlineGhost(snapshotVal, suffix, "ai");
+      }
+    } catch (_) {
+      // AbortError or network timeout -- stay silent
+    } finally {
+      if (_inlinePredAbort === ctrl) _inlinePredAbort = null;
+    }
+  }, 380);
+}
+
+function acceptInlineGhost({ wordOnly = false } = {}) {
+  const inp = $("input");
+  if (!inp || !inlineGhostSuffix || inp.value !== inlineGhostBase) return;
+  const chunk = wordOnly ? takeNextPredictionChunk(inlineGhostSuffix) : inlineGhostSuffix;
+  if (!chunk) return;
+  const remaining = inlineGhostSuffix.slice(chunk.length);
+  const nextVal = inp.value + chunk;
+  inp.value = nextVal;
+  inp.style.height = "auto";
+  inp.style.height = Math.min(inp.scrollHeight, 220) + "px";
+  inp.focus();
+  inp.setSelectionRange(nextVal.length, nextVal.length);
+  updateComposerTokens();
+  updateQueueSendBtn();
+  if (remaining) {
+    setInlineGhost(nextVal, remaining, inlineGhostSource);
+  } else {
+    clearInlineGhost();
+  }
+}
+
 function acceptGhostSuggestion({ sendNow = false } = {}) {
   const text = ghostSuggestion;
   const inp = $("input");
   if (!text || !inp) return;
   clearGhostSuggestion();
+  clearInlineGhost();
   clearNextStepSuggestions();
   inp.value = text;
   inp.style.height = "auto";
@@ -12972,6 +13275,7 @@ function acceptGhostSuggestion({ sendNow = false } = {}) {
 
 function clearNextStepSuggestions() {
   clearGhostSuggestion();
+  clearInlineGhost();
   const dock = $("next-steps-dock");
   if (!dock) return;
   dock.innerHTML = "";
@@ -12980,7 +13284,8 @@ function clearNextStepSuggestions() {
 $("input-ghost-hint")?.addEventListener("click", (e) => {
   e.preventDefault();
   e.stopPropagation();
-  acceptGhostSuggestion({ sendNow: false });
+  if (inlineGhostSuffix) acceptInlineGhost({ wordOnly: false });
+  else acceptGhostSuggestion({ sendNow: false });
 });
 
 function renderNextStepSuggestions(items) {
@@ -13026,7 +13331,14 @@ function renderNextStepSuggestions(items) {
   dock.classList.remove("hidden");
 }
 $("input")?.addEventListener("input", () => {
-  if (($("input")?.value || "").trim()) clearNextStepSuggestions();
+  if (($("input")?.value || "").trim()) {
+    clearGhostSuggestion();
+    const dock = $("next-steps-dock");
+    if (dock) {
+      dock.innerHTML = "";
+      dock.classList.add("hidden");
+    }
+  }
 });
 
 function renderInlineNudges(items) {

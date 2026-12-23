@@ -1171,9 +1171,38 @@ details.note.compact-summary-card > .compaction-body { padding: 8px 16px 12px; m
 .input-ghost {
   position: absolute; inset: 0; pointer-events: none;
   padding: 2px 3px 4px;
+  font-family: inherit;
   font-size: var(--user-fs, var(--body-fs, 14.5px)); line-height: 1.58;
   display: flex; align-items: flex-start; gap: 8px; flex-wrap: nowrap;
   overflow: hidden; white-space: nowrap;
+}
+.input-ghost-prefix { display: none; }
+.input-ghost.is-inline {
+  display: block;
+  white-space: pre-wrap;
+  word-wrap: break-word;
+  overflow-wrap: break-word;
+}
+.input-ghost.is-inline .input-ghost-prefix {
+  display: inline;
+  color: transparent;
+  white-space: pre-wrap;
+  user-select: none;
+}
+.input-ghost.is-inline .input-ghost-text {
+  display: inline;
+  white-space: pre-wrap;
+  overflow: visible;
+  text-overflow: clip;
+}
+.input-ghost.is-inline .input-ghost-hint {
+  display: inline-flex;
+  margin-left: 6px;
+  margin-top: 0;
+  vertical-align: baseline;
+  font-size: 10px;
+  padding: 1px 6px;
+  opacity: .75;
 }
 .input-ghost-text {
   color: color-mix(in srgb, var(--muted) 72%, transparent);

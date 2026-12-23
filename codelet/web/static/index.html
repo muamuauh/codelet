@@ -216,10 +216,7 @@
             <div id="composer-tokens" class="composer-tokens hidden" aria-label="Active command and mentions"></div>
             <div id="attachments" class="attachments"></div>
             <div class="input-ghost-wrap">
-              <div id="input-ghost" class="input-ghost hidden" aria-hidden="true">
-                <span id="input-ghost-text" class="input-ghost-text"></span>
-                <span id="input-ghost-hint" class="input-ghost-hint"><kbd>Tab</kbd> 填入 · <kbd>Enter</kbd> 发送</span>
-              </div>
+              <div id="input-ghost" class="input-ghost hidden" aria-hidden="true"><span id="input-ghost-prefix" class="input-ghost-prefix"></span><span id="input-ghost-text" class="input-ghost-text"></span><span id="input-ghost-hint" class="input-ghost-hint"><kbd>Tab</kbd> 填入 · <kbd>Enter</kbd> 发送</span></div>
               <textarea id="input" rows="2" data-i18n-ph="composer.ph" placeholder="给 codelet 发消息…  (/ 指令 · @ 引用文件 · 支持粘贴或拖入图片)"></textarea>
             </div>
             <div class="composer-bar">
@@ -1184,6 +1181,25 @@
                 <input id="st-gen-auto-refresh" type="checkbox" />
                 <span data-i18n="st.gen.auto_refresh">启动及缓存过期后自动从接口拉取模型列表 (models_auto_refresh)</span>
               </label>
+              <div class="st-grid" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border);">
+                <div class="st-field">
+                  <label class="st-lbl" for="st-gen-pred-mode">输入预测引擎（回合后下一步预测）</label>
+                  <select id="st-gen-pred-mode" class="st-input">
+                    <option value="aux">轻量模型（推荐 · 省钱快速，支持所有模型）</option>
+                    <option value="cache_fork">缓存复用（Codex 风格 · 复用主对话前缀，精度最高）</option>
+                  </select>
+                </div>
+                <div class="st-field" style="display:flex;flex-direction:column;justify-content:center;gap:6px;">
+                  <label class="st-check-row" style="margin:0;">
+                    <input id="st-gen-pred-on" type="checkbox" checked />
+                    <span>开启输入预测（回合后预测 + 本地历史补全）</span>
+                  </label>
+                  <label class="st-check-row" style="margin:0;">
+                    <input id="st-gen-pred-inline" type="checkbox" checked />
+                    <span>打字停顿自动 AI 续写（Tab 接受 · Ctrl+→ 按词接受）</span>
+                  </label>
+                </div>
+              </div>
               </div>
             </details>
 

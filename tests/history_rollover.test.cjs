@@ -396,6 +396,30 @@ test('extractReplySuggestion extracts explicit reply cues and confirmation defau
   assert.equal(ctx.extractReplySuggestion('已推送到远端 origin/main，CI 全部通过。'), '');
 });
 
+test('L0/L2 inline prediction helpers match history, advance smoothly, and chunk by word', () => {
+  const ctx = vm.createContext({});
+  vm.runInContext(
+    app.slice(app.indexOf('function matchInputHistoryPrefix('), app.indexOf('function _isCaretAtEnd(')),
+    ctx
+  );
+
+  // History prefix matching (case-insensitive, skips slash commands and exact-length matches)
+  const hist = ['提交并推送到远端吧', 'run pytest on web_search', '/compact'];
+  assert.equal(ctx.matchInputHistoryPrefix('提交并', hist), '推送到远端吧');
+  assert.equal(ctx.matchInputHistoryPrefix('RUN PY', hist), 'test on web_search');
+  assert.equal(ctx.matchInputHistoryPrefix('/com', hist), '');
+  assert.equal(ctx.matchInputHistoryPrefix('提', hist), '');
+
+  // Smooth inline suffix advancement when user keeps typing matching chars
+  assert.equal(ctx.advanceInlineSuffix('提交并', '推送到远端吧', '提交并推送'), '到远端吧');
+  assert.equal(ctx.advanceInlineSuffix('提交并', '推送到远端吧', '提交并改代码'), '');
+  assert.equal(ctx.advanceInlineSuffix('提交并', '推送', '提交并推送'), '');
+
+  // Word / phrase chunking for Ctrl+Right partial acceptance
+  assert.equal(ctx.takeNextPredictionChunk(' test_web_search.py now'), ' test_web_search.py ');
+  assert.equal(ctx.takeNextPredictionChunk('推送到远端吧'), '推送到');
+});
+
 
 
 
