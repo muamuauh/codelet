@@ -9,12 +9,13 @@ JS into context, and retries transient transport failures once.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import ipaddress
 import re
 import socket
 import urllib.request
 from html.parser import HTMLParser
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urljoin, urlparse
 
 import httpx
@@ -24,6 +25,8 @@ from .base import Tool, ToolResult
 MAX_OUTPUT_CHARS = 30_000
 MAX_DOWNLOAD_BYTES = 5 * 1024 * 1024  # 5 MB hard stream ceiling
 DEFAULT_TIMEOUT_SECONDS = 20.0
+SUMMARIZE_MIN_CHARS = 1_200
+SUMMARIZE_INPUT_CAP = 60_000
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -326,8 +329,38 @@ async def _fetch_with_limits(
     raise last_exc
 
 
+def _check_blocked_domain(url: str) -> str | None:
+    """Return a denial reason if `url` matches configured `web_search.blocked_domains`."""
+    try:
+        from .web_search import _load_web_search_settings, is_url_blocked_by_domains
+        cfg = _load_web_search_settings()
+        blocked = cfg.get("blocked_domains") or []
+        matched = is_url_blocked_by_domains(url, blocked)
+        if matched:
+            return f"blocked domain '{matched}' (configured in web_search.blocked_domains)"
+    except Exception:
+        pass
+    return None
+
+
+def _is_fetch_summarize_enabled() -> bool:
+    try:
+        from .web_search import _load_web_search_settings
+        cfg = _load_web_search_settings()
+        return bool(cfg.get("fetch_summarize_enabled", True))
+    except Exception:
+        return True
+
+
 class WebFetchTool(Tool):
     read_only = True
+
+    def __init__(self) -> None:
+        self._summarizer: Callable[[str, str, str], Any] | None = None
+
+    def set_summarizer(self, fn: Callable[[str, str, str], Any] | None) -> None:
+        """Bind an optional lightweight-model extractor `(url, prompt, content) -> str | None`."""
+        self._summarizer = fn
 
     @property
     def name(self) -> str:
@@ -339,6 +372,8 @@ class WebFetchTool(Tool):
             "Fetch a URL and return readable Markdown (preserving absolute links) "
             "or plain text. Use for reading specific web pages, docs, or API "
             "references -- use `web_search` instead for searching the web. "
+            "Pass optional `prompt` on long pages to extract only relevant facts "
+            "and URLs via a lightweight model instead of dumping full page text. "
             f"Download capped at {MAX_DOWNLOAD_BYTES // (1024 * 1024)}MB, "
             f"output capped at ~{MAX_OUTPUT_CHARS} characters."
         )
@@ -349,6 +384,14 @@ class WebFetchTool(Tool):
             "type": "object",
             "properties": {
                 "url": {"type": "string", "description": "Absolute URL (http/https)."},
+                "prompt": {
+                    "type": "string",
+                    "description": (
+                        "Optional extraction focus (e.g. 'Extract 2026 contribution base, rates, "
+                        "effective date, and official notice links'). When provided on long pages, "
+                        "a lightweight model extracts only relevant facts and URLs to keep context lean."
+                    ),
+                },
                 "format": {
                     "type": "string",
                     "enum": ["markdown", "text", "raw"],
@@ -366,17 +409,21 @@ class WebFetchTool(Tool):
         url = (params.get("url") or "").strip()
         if not url:
             return "url is required"
-        return check_ssrf_url(url)
+        ssrf = check_ssrf_url(url)
+        if ssrf is not None:
+            return ssrf
+        return _check_blocked_domain(url)
 
     async def aexecute(self, params: dict[str, Any]) -> ToolResult:
         url = params["url"].strip()
-        denial = check_ssrf_url(url)
+        denial = check_ssrf_url(url) or _check_blocked_domain(url)
         if denial is not None:
             return ToolResult(output=f"Permission denied: {denial}", is_error=True)
         timeout = float(params.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS)
         fmt = str(params.get("format") or "markdown").strip().lower()
         if fmt not in ("markdown", "text", "raw"):
             fmt = "markdown"
+        prompt = str(params.get("prompt") or "").strip()
 
         try:
             status_code, final_url, ct, raw_body, bytes_truncated = await _fetch_with_limits(
@@ -386,6 +433,11 @@ class WebFetchTool(Tool):
             return ToolResult(output=f"Error: timeout after {timeout}s fetching {url}", is_error=True)
         except httpx.HTTPError as exc:
             return ToolResult(output=f"Error: {type(exc).__name__}: {exc}", is_error=True)
+
+        # Also enforce blocked_domains against the post-redirect final URL.
+        final_denial = _check_blocked_domain(final_url or url)
+        if final_denial is not None:
+            return ToolResult(output=f"Permission denied: {final_denial}", is_error=True)
 
         body = raw_body
         if "html" in ct and fmt != "raw":
@@ -411,12 +463,36 @@ class WebFetchTool(Tool):
                     is_error=True,
                 )
 
-        if len(body) > MAX_OUTPUT_CHARS:
-            body = body[:MAX_OUTPUT_CHARS] + f"\n... (truncated; full size {len(body)} chars)"
-
         notes: list[str] = []
         if bytes_truncated:
             notes.append(f"response download capped at {MAX_DOWNLOAD_BYTES // (1024 * 1024)}MB")
+
+        # Claude Code-style lightweight model extraction when `prompt` is given on long pages.
+        if (
+            prompt
+            and status_code < 400
+            and fmt != "raw"
+            and len(body) >= SUMMARIZE_MIN_CHARS
+            and self._summarizer is not None
+            and _is_fetch_summarize_enabled()
+        ):
+            orig_len = len(body)
+            try:
+                res = self._summarizer(final_url or url, prompt, body[:SUMMARIZE_INPUT_CAP])
+                if inspect.isawaitable(res):
+                    res = await res
+                if isinstance(res, str) and res.strip():
+                    body = res.strip()
+                    notes.append(
+                        f"extracted via lightweight model for prompt ({orig_len} -> {len(body)} chars)"
+                    )
+            except Exception:
+                # Graceful fallback: return normal Markdown output if extraction fails.
+                pass
+
+        if len(body) > MAX_OUTPUT_CHARS:
+            body = body[:MAX_OUTPUT_CHARS] + f"\n... (truncated; full size {len(body)} chars)"
+
         note_line = f"Note: {'; '.join(notes)}\n" if notes else ""
         header = f"[{status_code}] {final_url or url}\nContent-Type: {ct or '?'}\n{note_line}\n"
         is_error = status_code >= 400

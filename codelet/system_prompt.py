@@ -44,7 +44,8 @@ You have access to the following tools:
    of scraping GitHub HTML with `web_fetch`. To create a new Skill from a user
    description, load the `skill-creator` skill via `skill` first. For web research,
    use `web_search` (batching independent queries in parallel) instead of scraping
-   search-engine HTML pages with `web_fetch` or `bash curl`.
+   search-engine HTML pages with `web_fetch` or `bash curl`, and pass `prompt` to
+   `web_fetch` when extracting targeted facts/links from long web pages.
 9. Keep tool outputs lean to preserve context: use `read_file` (with `offset`/`limit`
    for large files), `grep`, and `glob` instead of dumping entire files via `bash`,
    and filter verbose shell outputs (e.g. `-q`, `--stat`, `Select-Object -First/-Last`).

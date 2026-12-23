@@ -317,6 +317,17 @@ class AgentLoop:
         # L2 summaries are billed LLM calls too: count them as auxiliary usage.
         self.context.usage_sink = lambda model, usage: self.telemetry.record_aux(model, usage, "compaction")
 
+        # Wire Claude Code-style lightweight model extraction into WebFetchTool.
+        # Only bind on the root loop (or if unbound) so subagents sharing the parent
+        # WebFetchTool instance don't overwrite the parent's telemetry sink.
+        _web_fetch_tool = self.registry.get("web_fetch")
+        if (
+            _web_fetch_tool is not None
+            and hasattr(_web_fetch_tool, "set_summarizer")
+            and (not _is_subagent or getattr(_web_fetch_tool, "_summarizer", None) is None)
+        ):
+            _web_fetch_tool.set_summarizer(self._summarize_web_fetch)
+
         # Destructive-write confirmation. Default uses Console.input; tests
         # inject a deterministic stub. Subagents inherit `confirm_callback=None`
         # which means "auto-approve" -- we never want a subagent to block on
@@ -423,6 +434,45 @@ class AgentLoop:
         # set a sensible default here for the non-subagent case.
         if not _is_subagent:
             self.rebuild_system_prompt()
+
+    async def _summarize_web_fetch(self, url: str, prompt: str, content: str) -> str | None:
+        """Use `aux_model` (or main model) to extract prompt-relevant facts & URLs from a long web page."""
+        client = getattr(self, "client", None)
+        if client is None or not (prompt.strip() and content.strip()):
+            return None
+        model = str(getattr(self.config, "aux_model", "") or "").strip() or self.config.model
+        max_tok = min(int(getattr(self.config, "max_tokens", 2048) or 2048), 2048)
+        system = (
+            "You are a concise web content extractor. Given a fetched web page and a user focus prompt, "
+            "extract ONLY the facts, numbers, dates, policy details, and exact Markdown links (`[title](url)`) "
+            "from the page that answer the focus prompt. Do not invent information not present in the page. "
+            "Respond in the same language as the prompt using compact bullet points."
+        )
+        user_msg = (
+            f"URL: {url}\n"
+            f"Focus prompt: {prompt}\n\n"
+            f"--- PAGE CONTENT ---\n{content}"
+        )
+        kwargs: dict[str, Any] = {
+            "messages": [{"role": "user", "content": user_msg}],
+            "system": system,
+            "tools": [],
+            "model": model,
+            "max_tokens": max(256, max_tok),
+        }
+        try:
+            sig = inspect.signature(client.chat)
+            if "reasoning_effort" in sig.parameters:
+                kwargs["reasoning_effort"] = "off"
+        except (TypeError, ValueError):
+            pass
+
+        resp = await asyncio.wait_for(asyncio.to_thread(client.chat, **kwargs), timeout=25.0)
+        if getattr(resp, "usage", None):
+            with contextlib.suppress(Exception):
+                self.telemetry.record_aux(model, resp.usage, "web_fetch_extract")
+        extracted = "\n".join(getattr(resp, "text_blocks", None) or []).strip()
+        return extracted or None
 
     # ---------- public API ----------
 
