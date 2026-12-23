@@ -1,11 +1,14 @@
 """Unified Docker-free sandbox subsystem for codelet."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -140,8 +143,48 @@ def resolve_backend(config: SandboxConfig | None, *, bypass: bool = False) -> Sa
     return _HOST
 
 
-def detect_available_backends(config: SandboxConfig | None = None) -> list[dict[str, Any]]:
-    """Probe all sandbox backends on this machine for Settings UI & `/sandbox status`."""
+_BACKEND_PROBE_TTL_SECONDS = 300.0
+_BACKEND_PROBE_LOCK = threading.Lock()
+_BACKEND_PROBE_CACHE: dict[str, tuple[float, bool, str]] = {}
+
+
+def clear_backend_detect_cache() -> None:
+    """Clear cached sandbox backend availability probes."""
+    with _BACKEND_PROBE_LOCK:
+        _BACKEND_PROBE_CACHE.clear()
+
+
+def _probe_one_backend(
+    key: str,
+    backend: SandboxBackend,
+    cfg: SandboxConfig,
+    *,
+    force_refresh: bool = False,
+) -> tuple[bool, str]:
+    now = time.monotonic()
+    if not force_refresh:
+        with _BACKEND_PROBE_LOCK:
+            cached = _BACKEND_PROBE_CACHE.get(key)
+            if cached is not None and (now - cached[0]) < _BACKEND_PROBE_TTL_SECONDS:
+                return cached[1], cached[2]
+    avail = backend.is_available(cfg)
+    detail = backend.availability_detail(cfg)
+    with _BACKEND_PROBE_LOCK:
+        _BACKEND_PROBE_CACHE[key] = (time.monotonic(), avail, detail)
+    return avail, detail
+
+
+def detect_available_backends(
+    config: SandboxConfig | None = None,
+    *,
+    force_refresh: bool = False,
+) -> list[dict[str, Any]]:
+    """Probe all sandbox backends on this machine for Settings UI & `/sandbox status`.
+
+    Availability probes are cached per process (5 min TTL) and executed in parallel on
+    cache miss so `GET /api/settings` responds in <5ms instead of spawning `wsl` and
+    `docker` subprocesses on every request.
+    """
     cfg = (config or SandboxConfig()).normalized()
     active = resolve_backend(cfg)
     native = _WIN_NATIVE if os.name == "nt" else _UNIX_NATIVE
@@ -151,15 +194,33 @@ def detect_available_backends(config: SandboxConfig | None = None) -> list[dict[
         ("docker", _DOCKER),
         ("off", _HOST),
     ]
+
+    now = time.monotonic()
+    to_probe: list[tuple[str, SandboxBackend]] = []
+    if force_refresh:
+        to_probe = list(entries)
+    else:
+        with _BACKEND_PROBE_LOCK:
+            for key, backend in entries:
+                cached = _BACKEND_PROBE_CACHE.get(key)
+                if cached is None or (now - cached[0]) >= _BACKEND_PROBE_TTL_SECONDS:
+                    to_probe.append((key, backend))
+
+    if len(to_probe) > 1:
+        with ThreadPoolExecutor(max_workers=len(to_probe)) as pool:
+            futs = [pool.submit(_probe_one_backend, k, b, cfg, force_refresh=force_refresh) for k, b in to_probe]
+            for fut in futs:
+                fut.result()
+
     out: list[dict[str, Any]] = []
     for key, backend in entries:
-        avail = backend.is_available(cfg)
+        avail, detail = _probe_one_backend(key, backend, cfg, force_refresh=False)
         out.append({
             "id": key,
             "name": backend.name,
             "available": avail,
             "active": backend is active,
-            "detail": backend.availability_detail(cfg),
+            "detail": detail,
         })
     return out
 

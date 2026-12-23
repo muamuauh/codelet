@@ -34,6 +34,7 @@ Lifecycle:
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -91,6 +92,7 @@ class MCPServerClient:
         self._next_id = 0
         self._lock = threading.Lock()
         self.connected = False
+        self.connecting = False
         self.error: str = ""
         self.server_info: dict[str, Any] = {}
         self.tools: list[dict[str, Any]] = []
@@ -121,6 +123,7 @@ class MCPServerClient:
         tools = listed.get("tools", []) if isinstance(listed, dict) else []
         self.tools = [t for t in tools if isinstance(t, dict) and t.get("name")]
         self.connected = True
+        self.connecting = False
         self.error = ""
         return self.tools
 
@@ -286,7 +289,12 @@ class HttpMCPClient(MCPServerClient):
             **(headers or {}),
         }
         self._session_id: str | None = None
-        self._client = httpx.Client(timeout=self.timeout, follow_redirects=True)
+        self._client: httpx.Client | None = None
+
+    def _get_client(self) -> httpx.Client:
+        if self._client is None:
+            self._client = httpx.Client(timeout=self.timeout, follow_redirects=True)
+        return self._client
 
     def _parse_http_body(self, resp: httpx.Response) -> dict[str, Any]:
         ctype = resp.headers.get("content-type", "").lower()
@@ -321,7 +329,7 @@ class HttpMCPClient(MCPServerClient):
             hdrs = dict(self.headers)
             if self._session_id:
                 hdrs["Mcp-Session-Id"] = self._session_id
-            resp = self._client.post(self.url, json=payload, headers=hdrs)
+            resp = self._get_client().post(self.url, json=payload, headers=hdrs)
             resp.raise_for_status()
             sid = resp.headers.get("mcp-session-id")
             if sid:
@@ -342,16 +350,19 @@ class HttpMCPClient(MCPServerClient):
             if self._session_id:
                 hdrs["Mcp-Session-Id"] = self._session_id
             try:
-                self._client.post(self.url, json=payload, headers=hdrs)
+                self._get_client().post(self.url, json=payload, headers=hdrs)
             except Exception:
                 pass
 
     def close(self) -> None:
         super().close()
-        try:
-            self._client.close()
-        except Exception:
-            pass
+        cl = self._client
+        self._client = None
+        if cl is not None:
+            try:
+                cl.close()
+            except Exception:
+                pass
 
 
 class MCPProxyTool(Tool):
@@ -408,12 +419,13 @@ class MCPRuntime:
 
     def status_rows(self) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
-        for name, cl in self.clients.items():
+        for name, cl in list(self.clients.items()):
             rows.append({
                 "name": name,
                 "transport": cl.transport,
                 "connected": cl.connected,
-                "tools": [t["name"] for t in cl.tools],
+                "connecting": bool(getattr(cl, "connecting", False)),
+                "tools": [t["name"] for t in list(cl.tools)],
                 "error": cl.error,
                 "server_info": cl.server_info,
             })
@@ -450,9 +462,40 @@ class MCPPlugin:
     def setup(self, ctx: PluginContext) -> None:
         servers_cfg = ctx.config.get("servers") or {}
         runtime = MCPRuntime()
+        disposed = threading.Event()
+        reg_lock = threading.Lock()
         ctx.provide("mcp", runtime)
-        ctx.on_dispose(runtime.close_all)
 
+        def _dispose() -> None:
+            disposed.set()
+            runtime.close_all()
+
+        ctx.on_dispose(_dispose)
+
+        def _connect_and_register(cl: MCPServerClient) -> bool:
+            if disposed.is_set():
+                cl.close()
+                return False
+            try:
+                tools = cl.connect()
+                if disposed.is_set():
+                    cl.close()
+                    return False
+                with reg_lock:
+                    if disposed.is_set():
+                        cl.close()
+                        return False
+                    for tspec in tools:
+                        proxy = MCPProxyTool(cl, tspec)
+                        ctx.register_tool(proxy)
+                        runtime.registered_tools.append(proxy.name)
+                return True
+            except Exception as exc:
+                cl.connecting = False
+                cl.error = str(exc)
+                return False
+
+        async_http_clients: list[MCPServerClient] = []
         if isinstance(servers_cfg, dict):
             for srv_name, spec in servers_cfg.items():
                 if not isinstance(spec, dict) or spec.get("enabled") is False:
@@ -460,19 +503,51 @@ class MCPPlugin:
                 try:
                     cl = _build_client(str(srv_name), spec)
                     runtime.clients[str(srv_name)] = cl
-                    tools = cl.connect()
-                    for tspec in tools:
-                        proxy = MCPProxyTool(cl, tspec)
-                        ctx.register_tool(proxy)
-                        runtime.registered_tools.append(proxy.name)
                 except Exception as exc:
-                    cl_err = runtime.clients.get(str(srv_name))
-                    if cl_err is not None:
-                        cl_err.error = str(exc)
-                    else:
-                        dummy = MCPServerClient(str(srv_name))
-                        dummy.error = str(exc)
-                        runtime.clients[str(srv_name)] = dummy
+                    dummy = MCPServerClient(str(srv_name))
+                    dummy.error = str(exc)
+                    runtime.clients[str(srv_name)] = dummy
+                    continue
+
+                if cl.transport == "http":
+                    # Connect remote HTTP MCP servers concurrently in background so startup
+                    # and session switching never stall on external network handshakes.
+                    cl.connecting = True
+                    async_http_clients.append(cl)
+                else:
+                    # Local stdio servers are fast and tests expect immediate availability.
+                    _connect_and_register(cl)
+
+        if async_http_clients:
+            def _connect_http_pool() -> None:
+                any_added = False
+                with ThreadPoolExecutor(max_workers=min(6, len(async_http_clients))) as pool:
+                    futs = [pool.submit(_connect_and_register, c) for c in async_http_clients]
+                    for fut in futs:
+                        try:
+                            if fut.result():
+                                any_added = True
+                        except Exception:
+                            pass
+                if disposed.is_set():
+                    return
+                if any_added and ctx.host is not None:
+                    rebuild = getattr(ctx.host, "rebuild_system_prompt", None)
+                    if callable(rebuild):
+                        try:
+                            rebuild()
+                        except Exception:
+                            pass
+                try:
+                    ctx.refresh_panel("mcp-servers")
+                except Exception:
+                    pass
+
+            threading.Thread(
+                target=_connect_http_pool,
+                daemon=True,
+                name="mcp-http-connect",
+            ).start()
 
         ctx.register_skill(
             name="mcp-usage",
@@ -493,7 +568,12 @@ class MCPPlugin:
                 return "[mcp] no servers configured (add `plugins.config.mcp.servers` in .codelet/settings.json)"
             lines = [f"[mcp] {len(rows)} server(s), {len(runtime.registered_tools)} tool(s):"]
             for r in rows:
-                st = "connected" if r["connected"] else f"error: {r['error']}"
+                if r["connected"]:
+                    st = "connected"
+                elif r.get("connecting"):
+                    st = "connecting..."
+                else:
+                    st = f"error: {r['error']}"
                 lines.append(f"  - {r['name']} ({r['transport']}): {st} · {len(r['tools'])} tools")
             return "\n".join(lines)
 
@@ -518,13 +598,25 @@ class MCPPlugin:
                 tool_specs = list(cl.tools) if cl is not None else []
                 ver = str((r.get("server_info") or {}).get("version") or "").strip()
                 transport_lbl = str(r["transport"] or "").upper()
-                status_val = f"Connected · {transport_lbl}" if r["connected"] else "Disconnected"
+                is_connecting = bool(r.get("connecting")) and not r["connected"]
+                if r["connected"]:
+                    status_val = f"Connected · {transport_lbl}"
+                    status_badge = "ok"
+                    status_sub = f"v{ver} · {len(tool_specs)} 个工具" if ver else f"{len(tool_specs)} 个工具"
+                elif is_connecting:
+                    status_val = f"连接中… · {transport_lbl}"
+                    status_badge = "info"
+                    status_sub = "正在后台握手远程 MCP 服务"
+                else:
+                    status_val = "Disconnected"
+                    status_badge = "err"
+                    status_sub = r["error"] or ""
                 items: list[dict[str, Any]] = [
                     {
                         "label": "状态",
                         "value": status_val,
-                        "badge": "ok" if r["connected"] else "err",
-                        "sub": (r["error"] or "") if not r["connected"] else (f"v{ver} · {len(tool_specs)} 个工具" if ver else f"{len(tool_specs)} 个工具"),
+                        "badge": status_badge,
+                        "sub": status_sub,
                     },
                 ]
                 for tspec in tool_specs:

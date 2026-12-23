@@ -3988,12 +3988,32 @@ def create_app(
     async def _lifespan(_app: FastAPI):
         managed.bind(asyncio.get_running_loop())
         set_app_host(app_plugins)
-        try:
-            restored = app_plugins.restore()
-            if restored:
-                print(f"[plugin] app scope restored: {', '.join(restored)}", file=sys.stderr)
-        except Exception as exc:
-            print(f"[plugin] app scope restore failed: {exc}", file=sys.stderr)
+
+        async def _restore_app_plugins_bg() -> None:
+            try:
+                restored = await asyncio.to_thread(app_plugins.restore)
+                if restored:
+                    print(f"[plugin] app scope restored: {', '.join(restored)}", file=sys.stderr)
+                    for c in list(connections):
+                        c.send({
+                            "type": "sessions_changed",
+                            "active_session_id": c.store.id if c.store is not None else None,
+                            "running_sessions": c._running_session_ids(),
+                        })
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                print(f"[plugin] app scope restore failed: {exc}", file=sys.stderr)
+
+        async def _warm_sandbox_cache_bg() -> None:
+            with contextlib.suppress(Exception):
+                from ..config import SandboxConfig
+                from ..sandbox import detect_available_backends
+                sbx_cfg = SandboxConfig.from_dict(settings.get("sandbox"))
+                await asyncio.to_thread(detect_available_backends, sbx_cfg)
+
+        restore_task: asyncio.Task[None] = asyncio.create_task(_restore_app_plugins_bg())
+        warm_sbx_task: asyncio.Task[None] = asyncio.create_task(_warm_sandbox_cache_bg())
         watcher_mgr.start()
         task: asyncio.Task[None] | None = None
         if auto_refresh_enabled:
@@ -4002,9 +4022,10 @@ def create_app(
         try:
             yield
         finally:
-            sched_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await sched_task
+            for bg_t in (restore_task, warm_sbx_task, sched_task):
+                bg_t.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await bg_t
             with contextlib.suppress(Exception):
                 watcher_mgr.stop()
             with contextlib.suppress(Exception):
@@ -4310,8 +4331,8 @@ def create_app(
         }
 
     @app.get("/api/settings")
-    def api_get_settings() -> dict[str, Any]:
-        return _settings_view()
+    async def api_get_settings() -> dict[str, Any]:
+        return await asyncio.to_thread(_settings_view)
 
     @app.post("/api/settings/sandbox")
     async def api_save_sandbox_settings(request: Request) -> Any:

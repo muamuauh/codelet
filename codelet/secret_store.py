@@ -83,6 +83,10 @@ class SecretStore:
         self.base_dir = Path(base_dir) if base_dir is not None else Path.home() / ".codelet"
         self._lock = threading.Lock()
         self.storage = backend or self._pick_backend()
+        # File-mtime-validated in-memory cache avoids repeated disk reads & Win32 DPAPI decrypts.
+        self._cache_sig: tuple[int, int] | None = None
+        self._cache_entries: dict[str, str] = {}
+        self._cache_plain: dict[str, str] = {}
 
     @staticmethod
     def _pick_backend() -> str:
@@ -100,13 +104,32 @@ class SecretStore:
         return self.base_dir / name
 
     # file-backed (dpapi / file) -------------------------------------------
+    def _stat_sig(self) -> tuple[int, int] | None:
+        try:
+            st = self.path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
     def _read(self) -> dict[str, str]:
+        sig = self._stat_sig()
+        if sig is None:
+            self._cache_sig = None
+            self._cache_entries = {}
+            self._cache_plain = {}
+            return {}
+        if sig == self._cache_sig:
+            return dict(self._cache_entries)
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             entries = data.get("entries") if isinstance(data, dict) else None
-            return dict(entries) if isinstance(entries, dict) else {}
+            parsed = dict(entries) if isinstance(entries, dict) else {}
         except (OSError, ValueError):
-            return {}
+            parsed = {}
+        self._cache_sig = sig
+        self._cache_entries = parsed
+        self._cache_plain = {}
+        return dict(parsed)
 
     def _write(self, entries: dict[str, str]) -> None:
         self.base_dir.mkdir(parents=True, exist_ok=True)
@@ -117,6 +140,8 @@ class SecretStore:
             fh.write(payload)
         from .persistence.session import _replace_with_retry
         _replace_with_retry(str(tmp), self.path)
+        self._cache_sig = self._stat_sig()
+        self._cache_entries = dict(entries)
 
     def _encode(self, value: str) -> str:
         raw = value.encode("utf-8")
@@ -136,13 +161,18 @@ class SecretStore:
             import keyring
             return keyring.get_password("codelet", key)
         with self._lock:
-            token = self._read().get(key)
-        if token is None:
-            return None
-        try:
-            return self._decode(token)
-        except Exception:
-            return None                      # undecryptable (other user / corrupted): treat as unset
+            entries = self._read()
+            token = entries.get(key)
+            if token is None:
+                return None
+            if key in self._cache_plain:
+                return self._cache_plain[key]
+            try:
+                plain = self._decode(token)
+            except Exception:
+                return None                      # undecryptable (other user / corrupted): treat as unset
+            self._cache_plain[key] = plain
+            return plain
 
     def set(self, key: str, value: str) -> None:
         if not value:
@@ -157,6 +187,7 @@ class SecretStore:
             entries = self._read()
             entries[key] = self._encode(value)
             self._write(entries)
+            self._cache_plain[key] = value
 
     def delete(self, key: str) -> None:
         if self.storage == "keyring":
@@ -171,6 +202,7 @@ class SecretStore:
             entries = self._read()
             if entries.pop(key, None) is not None:
                 self._write(entries)
+            self._cache_plain.pop(key, None)
 
     def has(self, key: str) -> bool:
         return self.get(key) is not None
