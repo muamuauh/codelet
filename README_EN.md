@@ -7,12 +7,12 @@
 <p><strong>Lightweight, Transparent, Extensible AI Coding Agent Framework — CLI Terminal Mode, 3-Pane Web Workbench &amp; Windows Desktop App</strong></p>
 
 <p>
-  Async Parallel Agent Loop · Native Cockpit Telemetry · 4 Modes with Interactive Plan Clarification · Multimodal /btw Side Q&amp;A · 2-Layer Capabilities (Plugin API v4 Background Sessions &amp; Encrypted Secrets) · Windows Desktop (DPAPI Vault / Auto-Update / Explorer Context Menu)
+  Async Parallel Agent Loop · Native Web Search &amp; Extraction · 3-Tier Input Prediction · Native Cockpit Telemetry · 4 Modes with Interactive Plan Clarification · Plugin API v5 Remote Gateway &amp; Encrypted Secrets · Windows Desktop (DPAPI Vault / Auto-Update / 1.4s Cold Start)
 </p>
 
 <p>
   <img src="https://img.shields.io/static/v1?label=Version&message=v0.1.34&color=10b981&style=flat-square" alt="Version" />
-  <img src="https://img.shields.io/static/v1?label=Tests&message=554+passed&color=22c55e&style=flat-square" alt="Tests" />
+  <img src="https://img.shields.io/static/v1?label=Tests&message=762+passed&color=22c55e&style=flat-square" alt="Tests" />
   <img src="https://img.shields.io/static/v1?label=License&message=MIT&color=2563eb&style=flat-square" alt="License" />
   <img src="https://img.shields.io/static/v1?label=Python&message=3.10%2B&color=0f172a&style=flat-square" alt="Python" />
   <img src="https://img.shields.io/static/v1?label=UI&message=CLI+%7C+Web+%7C+Desktop&color=0284c7&style=flat-square" alt="UI" />
@@ -51,7 +51,10 @@
 
 | Module | Capabilities |
 | :--- | :--- |
-| **Async Parallel Agent Loop** | Native `asyncio` loop dispatching multiple tool calls concurrently via `asyncio.gather` while preserving exact `tool_use` order (serializing concurrent writes to the same file) and isolating per-tool errors; supports batched `edit_file` (`edits`/`replace_all`), live text & reasoning streaming with instant **Stop** cancellation, and `AUTO`-mode auto-continue while todo items remain open. |
+| **Async Parallel Agent Loop** | Native `asyncio` loop dispatching multiple tool calls concurrently via `asyncio.gather` while preserving exact `tool_use` order (serializing concurrent writes to the same file) and isolating per-tool errors; automatic exponential backoff retries on transient upstream 5xx / 408 / 429 and connection drops; supports batched `edit_file` (`edits`/`replace_all`), live text & reasoning streaming with instant **Stop** cancellation, and `AUTO`-mode auto-continue while todo items remain open. |
+| **Native Web Search & Smart Fetch** | Built-in `web_search` and hardened `web_fetch` supporting **DeepSeek standalone Search & Fetch APIs** (model-ready summaries + automatic cloud fallback on anti-bot/403/SPA pages), **Bocha / Tavily / Perplexity / Exa / Serper / Brave / SearXNG**, plus zero-key fallback (**Exa MCP / DDG / Yahoo / 360**); includes global & per-call domain allow/block lists, `web_fetch(url, prompt=...)` lightweight model extraction, and a DPAPI-encrypted Settings Center panel with one-click live testing. |
+| **3-Tier Input Prediction** | Codex / Claude Code–inspired hybrid prediction: **L0** instant local reply cues & per-workspace input history prefix completion, **L1** post-turn next-prompt prediction (`aux` lightweight model default + Codex-style `cache_fork` prefix-cache reuse), and **L2** debounced mid-typing AI suffix completion rendered via caret-aligned mirror overlay (`Tab` accept, `Ctrl+→` word-by-word, IME-safe). |
+| **Native Office Docs & Fast Startup** | `read_file` natively parses `.docx`, `.xlsx`, and `.pdf` (bundled with built-in **`office-docs`** skill); non-blocking concurrent HTTP MCP handshakes, TTL-cached sandbox probes, mtime-cached DPAPI vault, and deferred background app-plugin restore bring packaged desktop cold start down to ~1.4s. |
 | **[Activity](docs/optimization-roadmap.md)** | Open Activity in the sidebar for turn timelines, cache details, model comparisons, budgets, background jobs and conversation branches. Set session limits locally. Enable Cockpit for daily limits and cross-session metrics. |
 | **Native Cockpit Plugin** | Default-enabled `cockpit` plugin featuring project/session selector & 3s live refresh, SVG context ring + 5-segment hover breakdown + one-click `/compact`, accurate cache-write & relay-billed cost accounting (`auto` / `estimate` / `provider` per profile, auxiliary calls tracked separately), TTFT/Avg/P95 latency & `tok/s` 24-turn trend charts, and cross-session today / 7-day spend charts. |
 | **CLI Terminal Mode (Rich REPL & One-Shot)** | Full-featured terminal workflow (`codelet` or `python -m codelet`) with zero browser overhead: supports interactive REPL and one-shot commands (`codelet "prompt"`), sharing the exact same `AgentLoop`, streaming output, diff approvals, `--mode` / `--effort` / `--profile` / `--resume` / `--trace`, and `/slash` commands — ideal for SSH sessions, headless servers, and shell scripting. Shares `~/.codelet/` config and sessions seamlessly with Web & Desktop. |
@@ -173,8 +176,8 @@ flowchart LR
 ## Evaluations & Tests
 
 ```bash
-pytest -q                                        # 554 passed
-node --test tests/history_rollover.test.cjs tests/plugin_panel_refresh.test.cjs  # 11 passed
+pytest -q                                        # 762 passed
+node --test tests/*.test.cjs                     # 41 passed
 python scripts/bump-version.py --check           # verify version sync across all 6 files
 python -m evals.session_audit --recent 10        # zero-cost real-session process audit
 python -m evals.harness_opt --dry-run            # offline contrastive harness optimizer smoke test

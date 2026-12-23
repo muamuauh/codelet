@@ -7,12 +7,12 @@
 <p><strong>轻量、透明、可扩展的 AI 编码助手框架 · 支持 CLI 终端模式、三栏 Web 工作台与 Windows 桌面客户端</strong></p>
 
 <p>
-  异步并行 Agent Loop · 原生 Cockpit 监控驾驶舱 · 四档权限与 Plan 交互澄清/划线审阅 · /btw 多模态侧栏问答 · 两层能力集（Plugin API v4 后台值守与加密密钥）· Windows 桌面版（DPAPI 加密 / 自动更新 / 右键打开）
+  异步并行 Agent Loop · 原生联网搜索与网页提炼 · 三层智能输入预测 · 原生 Cockpit 监控驾驶舱 · 四档权限与 Plan 交互澄清/划线审阅 · Plugin API v5 远程网关与加密密钥 · Windows 桌面版（DPAPI 加密 / 自动更新 / 1.4s 极速冷启动）
 </p>
 
 <p>
   <img src="https://img.shields.io/static/v1?label=Version&message=v0.1.34&color=10b981&style=flat-square" alt="Version" />
-  <img src="https://img.shields.io/static/v1?label=Tests&message=554+passed&color=22c55e&style=flat-square" alt="Tests" />
+  <img src="https://img.shields.io/static/v1?label=Tests&message=762+passed&color=22c55e&style=flat-square" alt="Tests" />
   <img src="https://img.shields.io/static/v1?label=License&message=MIT&color=2563eb&style=flat-square" alt="License" />
   <img src="https://img.shields.io/static/v1?label=Python&message=3.10%2B&color=0f172a&style=flat-square" alt="Python" />
   <img src="https://img.shields.io/static/v1?label=UI&message=CLI+%7C+Web+%7C+Desktop&color=0284c7&style=flat-square" alt="UI" />
@@ -52,7 +52,10 @@
 
 | 模块 | 核心能力 |
 | :--- | :--- |
-| **异步并行 Agent Loop** | 原生 `asyncio` 驱动，单轮多 `tool_use` 经 `asyncio.gather` 并发执行并严格按原始顺序回填（同文件并发写自动串行防覆盖），单个工具异常自动隔离；支持 `edit_file` 批量 `edits`/`replace_all`、实时 Token / 推理链流式输出、随时 **Stop** 中断，以及 `AUTO` 模式下未完成 todo 自动续跑（带 `auto_continue_max` 与暂停原因提示）。 |
+| **异步并行 Agent Loop** | 原生 `asyncio` 驱动，单轮多 `tool_use` 经 `asyncio.gather` 并发执行并严格按原始顺序回填（同文件并发写自动串行防覆盖），单个工具异常自动隔离；上游瞬时 5xx / 408 / 429 与断连自动指数退避重试，支持 `edit_file` 批量 `edits`/`replace_all`、实时 Token / 推理链流式输出、随时 **Stop** 中断，以及 `AUTO` 模式下未完成 todo 自动续跑（带 `auto_continue_max` 与暂停原因提示）。 |
+| **原生联网搜索与网页提炼** | 内置 `web_search` 与加固版 `web_fetch`：支持 **DeepSeek Search & Fetch API**（高质长摘要 + 遇到反爬/403/空白 SPA 自动云端回退抓取）、**博查 Bocha / Tavily / Perplexity / Exa / Serper / Brave / SearXNG** 及 **Exa 零 Key MCP / DDG / Yahoo / 360** 自动多级兜底；支持全局与单次域名白/黑名单过滤、`web_fetch(url, prompt=...)` 轻量模型按焦点提炼，以及设置中心「联网搜索」DPAPI 加密配置与一键测试。 |
+| **三层智能输入预测** | 对齐 Codex / Claude Code 的三层混合预测：**L0 本地即时层**（0ms 助手回复提示 + 工作区历史前缀匹配）、**L1 回合后单句预测**（支持轻量模型 `aux` 与 Codex 风格 `cache_fork` 缓存复用双模式）、**L2 打字停顿实时 AI 续写**（光标后 Mirror Overlay 灰字渲染，支持 `Tab` 接受、`Ctrl+→` 按词接受与中文 IME 防护）。 |
+| **原生 Office 文档读取与技能** | `read_file` 原生免依赖直读 `.docx` / `.xlsx` / `.pdf`（带表格与分段结构化提取），内置 **`office-docs`** 技能引导高质量文档检视与生成。 |
 | **[工作台记录](docs/optimization-roadmap.md)** | 从左侧查看回合时间线、缓存和模型对比、预算、后台任务与会话分支。可按会话设置费用和 Token 提醒，启用 Cockpit 后还能查看跨会话记录并设置当日提醒。 |
 | **原生 Cockpit 驾驶舱** | 内置 `cockpit` 插件（默认启用）：顶部支持按项目筛选、历史会话检视与 3s 级自动刷新；SVG 上下文环形仪表盘 + 5 段悬浮构成明细 + 一键 `/compact`；精确解析缓存读写（含 `cacheCreationInputTokens` / `ephemeral_*`）与中转站实付 `cost`（支持按 profile 切换计费来源），将摘要/标题/`/btw`/router 等辅助调用独立记账；TTFT / 均值 / P95 延迟与 `tok/s` 近 24 轮趋势图及跨会话今日 / 7 日消费统计。 |
 | **CLI 终端模式（Rich REPL & 单次执行）** | 零浏览器依赖的终端交互模式（`codelet` 或 `python -m codelet`），支持交互式 REPL 与单次命令行任务（`codelet "任务描述"`），完整复用核心 `AgentLoop`、流式输出、diff 审批、`--mode` / `--effort` / `--profile` / `--resume` / `--trace` 及绝大多数 `/slash` 命令，适合 SSH 远程开发、纯终端工作流与脚本集成；与 Web / 桌面端共享 `~/.codelet/` 配置、会话与定时任务列表。 |
@@ -105,7 +108,7 @@ codelet 采用清晰的两层能力架构，左侧栏直观分区、全部支持
 | 插件 | 默认 | 捆绑工具 / 技能 / 命令 / 面板 | 核心能力 |
 | :--- | :---: | :--- | :--- |
 | **`cockpit`** | ✅ 启用 | `cockpit_status` · `✦ session-diagnostics` · `/cockpit` | 上下文 5 段监控、缓存命中、速度/延迟曲线与跨会话消费统计 |
-| **`mcp`** | 可选 | `mcp__<server>__*` · `✦ mcp-usage` · `/mcp` · `◫ MCP` | 零外部依赖 MCP 桥接（支持 `stdio` 本地子进程与 `http`/SSE），卸载自动清理子进程 |
+| **`mcp`** | 可选 | `mcp__<server>__*` · `✦ mcp-usage` · `/mcp` · `◫ MCP` | 零外部依赖 MCP 桥接（支持 `stdio` 本地子进程与远程 `http`/SSE **后台并发非阻塞握手**），自动标注只读/工具标签，卸载自动清理子进程 |
 | **`rag`** | 可选 | `search_docs` · `✦ workspace-research` · `/rag` | 本地纯 Python BM25 全文检索（无外部 embedding API 依赖） |
 | **`memory`** | 可选 | `memory` · `✦ memory-hygiene` · `/memory` | 跨会话有类型 Markdown 记忆（项目级 / 用户级），按 key 覆写、拒存密钥 |
 | **`evolve`** | 可选 | `create_tool` · `create_plugin_pack` · `experience` · `/evolve` | 自进化与经验闭环：热挂载自建工具/插件包（失败原子回滚）、`inv`/`dom` 结构化经验库（含 SurfaceSpec 防密钥/防泄露护栏）及零成本 `/evolve audit\|reflect` 真实会话审计 |
@@ -253,24 +256,25 @@ codelet/
 │   ├── context.py                     # L0–L3 分层上下文压缩、归档历史、5 段占用拆解、CLAUDE.md 加载
 │   ├── permissions.py                 # 两层权限门（高危规则 + 四档模式）
 │   ├── telemetry.py                   # Token / 缓存读写 / TTFT / P95 / tok/s / 中转站实付成本统计
-│   ├── secret_store.py                # 跨平台加密密钥库（Windows DPAPI / Keychain / 0600 文件）与输出脱敏
+│   ├── secret_store.py                # 跨平台加密密钥库（Windows DPAPI / Keychain / 0600 文件，带 mtime 内存缓存）与输出脱敏
+│   ├── input_prediction.py            # 三层输入预测后端引擎（L1 aux/cache_fork + L2 实时续写）
 │   ├── workspace.py                   # 会话级工作目录隔离（ContextVar，防止多会话并发窜目录）
 │   ├── experience.py / harness_surface.py # 结构化经验库（inv/dom）与 SurfaceSpec 护栏
 │   ├── session_audit.py               # 零 LLM 成本真实会话过程审计与反思简报生成
 │   ├── events.py                      # AgentSink 协议（CLI 与 Web 解耦边界）
-│   ├── llm/                           # Anthropic / OpenAI-compat 客户端与动态 ModelCatalog
-│   ├── plugins/                       # Plugin API v4（base / runtime / app / loader）与 7 个内置插件
-│   ├── skills/                        # 扁平 & SKILL.md 加载器、GitHub installer、内置 skill/plugin-creator
-│   ├── tools/                         # 核心工具（file / bash / glob / grep / web_fetch / skill / task / todo / ask_user / plugin_info / install_skill）
+│   ├── llm/                           # Anthropic / OpenAI-compat 客户端（5xx/429 指数退避重试）与动态 ModelCatalog
+│   ├── plugins/                       # Plugin API v4/v5（base / runtime / app / loader）与 7 个内置插件
+│   ├── skills/                        # 扁平 & SKILL.md 加载器、GitHub installer、内置 skill/plugin-creator 与 office-docs
+│   ├── tools/                         # 核心工具（file / bash / glob / grep / web_search / web_fetch / skill / task / todo / ask_user / plugin_info / install_skill）
 │   ├── hooks/                         # PreToolUse / PostToolUse / UserPromptSubmit shell hooks
 │   ├── persistence/                   # Windows 并发重试原子 Session 持久化与项目级会话注册表
 │   ├── subagent/                      # 上下文隔离并行子代理（可配步数/深度/摘要上限与耗尽自动汇总）
-│   └── web/                           # FastAPI + WebSocket 后端（含 managed 后台值守会话）与零构建链三栏前端
+│   └── web/                           # FastAPI + WebSocket 后端（含 managed 后台值守会话、远程网关与 PWA 壳）与零构建链三栏前端
 ├── desktop/                           # Electron Windows 桌面客户端（DPAPI 密钥库 / 托盘 / 实时进度更新 / 打包脚本）
 ├── scripts/                           # 版本同步校验脚本（bump-version.py）等工程工具
 ├── evals/                             # 本地任务评测、压缩/记忆/路由评测、离线 Harness 优化器（harness_opt）、SWE-bench Lite 适配器
 ├── docs/                              # 完整使用手册、架构图、时序图、技术细节、插件架构、评测与发版指南
-└── tests/                             # 554 项单元与 WebSocket 端到端测试（+ 11 项 Node 前端回归测试）
+└── tests/                             # 762 项单元与 WebSocket 端到端测试（+ 41 项 Node 前端回归测试）
 ```
 
 ---
@@ -278,11 +282,11 @@ codelet/
 ## 评测与测试
 
 ```bash
-# 运行全部单元与端到端集成测试（554 passed）
+# 运行全部单元与端到端集成测试（762 passed）
 pytest -q
 
-# 运行前端交互与历史折叠回归测试（11 passed）
-node --test tests/history_rollover.test.cjs tests/plugin_panel_refresh.test.cjs
+# 运行全部前端交互与回归测试（41 passed）
+node --test tests/*.test.cjs
 
 # 校验多文件版本号一致性（CI 每次 push/PR 自动检查）
 python scripts/bump-version.py --check
@@ -298,7 +302,7 @@ python -m evals.runner
 python -m evals.swebench.run_swebench --gold --limit 5
 ```
 
-- **全量回归测试**：`554 passed`（pytest）+ `11 passed`（Node），覆盖核心 Loop、权限与 AUTO 自动续跑、批量编辑与同文件写串行、L0–L3 压缩与归档、历史按天折叠与全文搜索、中转站 Token/费用核算、模型目录、设置中心、Cockpit、MCP stdio 桥接、Plugin API v2/v3/v4、DPAPI 加密密钥脱敏、程序级后台值守会话与工作区隔离、Windows 并发原子写重试、Plan 交互澄清与划线批注、`/btw` 多模态附件、结构化经验库与 SurfaceSpec 护栏、真实会话审计与离线 Harness 优化器。
+- **全量回归测试**：`762 passed`（pytest）+ `41 passed`（Node），覆盖核心 Loop、5xx/429 指数退避重试、原生 `web_search`（DeepSeek/Bocha/Tavily/Perplexity/Exa/MCP）与 `web_fetch` 轻量提炼及云端反爬兜底、三层输入预测（L0/L1/L2）、原生 `.docx`/`.xlsx`/`.pdf` 读取、启动缓存与非阻塞 MCP、权限与 AUTO 自动续跑、批量编辑与同文件写串行、L0–L3 压缩与归档、历史按天折叠与全文搜索、中转站 Token/费用核算、模型目录、设置中心、Cockpit、Plugin API v2–v5、DPAPI 加密密钥脱敏、程序级后台值守会话与工作区隔离、Plan 交互澄清与划线批注、`/btw` 多模态附件、结构化经验库与 SurfaceSpec 护栏。
 - **专项评测成果**：上下文结构化压缩保留率 `59/60`（摘要输入省约 80%）；跨会话记忆纠偏遵守率 `3/20 → 19/20`；意图路由误改率 `1/16 → 0/16`；SWE-bench Lite 实测详见 [`evals/swebench/README.md`](./evals/swebench/README.md)。
 
 ---
