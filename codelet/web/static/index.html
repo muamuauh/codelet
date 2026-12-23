@@ -1308,6 +1308,114 @@
               </div>
             </details>
 
+            <details class="st-sec st-sec-collapsible" data-st-sec="web_search">
+              <summary class="st-sec-title st-sec-sum">
+                <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+                <span>联网搜索与网页提炼 (Web Search)</span>
+              </summary>
+              <div class="st-sec-body">
+              <div id="st-ws-summary" class="st-hint" style="margin-bottom:10px;">未配置专用 API Key 时，默认自动使用 Exa 免费 MCP / DDG / Yahoo / 360 多引擎兜底；配置 API Key 后会优先走对应引擎（密钥加密存储，绝不写明文）。</div>
+              <div class="st-grid">
+                <div class="st-field">
+                  <label class="st-lbl" for="st-ws-provider">默认搜索引擎</label>
+                  <select id="st-ws-provider" class="st-input">
+                    <option value="auto">自动选择（推荐 · 优先已配置 API，其次免费兜底）</option>
+                    <option value="bocha">博查 Bocha（国内政务/政策/中文极佳）</option>
+                    <option value="tavily">Tavily（AI 结构化搜索 + 摘要）</option>
+                    <option value="perplexity">Perplexity Sonar（合成回答 + 权威引用）</option>
+                    <option value="exa">Exa API（语义搜索，需 API Key）</option>
+                    <option value="serper">Serper（Google SERP）</option>
+                    <option value="brave">Brave Search</option>
+                    <option value="searxng">自建 SearXNG</option>
+                    <option value="exa_free">Exa 免费 MCP（零 Key 语义搜索）</option>
+                    <option value="ddg">DuckDuckGo（免 Key）</option>
+                    <option value="yahoo_jp">Yahoo JP（免 Key）</option>
+                    <option value="yahoo">Yahoo（免 Key）</option>
+                    <option value="so360">360 搜索（免 Key）</option>
+                  </select>
+                </div>
+                <div class="st-field">
+                  <label class="st-lbl" for="st-ws-timeout">搜索超时 (秒)</label>
+                  <input id="st-ws-timeout" class="st-input mono" type="number" min="3" max="60" step="1" placeholder="15" />
+                </div>
+                <div class="st-field">
+                  <label class="st-lbl" for="st-ws-searxng">自建 SearXNG 地址（可选）</label>
+                  <input id="st-ws-searxng" class="st-input mono" type="text" placeholder="https://search.example.com" autocomplete="off" />
+                </div>
+                <div class="st-field" style="display:flex;align-items:flex-end;">
+                  <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;padding:6px 0;">
+                    <input id="st-ws-fetch-sum" type="checkbox" checked />
+                    <span>长网页使用轻量模型提炼（<code>web_fetch prompt</code>）</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="st-grid" style="margin-top:10px;">
+                <div class="st-field">
+                  <label class="st-lbl" for="st-ws-key-bocha">博查 Bocha API Key <span id="st-ws-st-bocha" class="st-hint" style="margin-left:6px;"></span></label>
+                  <div style="display:flex;gap:6px;align-items:center;">
+                    <input id="st-ws-key-bocha" class="st-input mono" type="password" placeholder="留空保持不变" autocomplete="new-password" />
+                    <label style="font-size:12px;white-space:nowrap;display:flex;align-items:center;gap:4px;"><input id="st-ws-clr-bocha" type="checkbox" />清除</label>
+                  </div>
+                </div>
+                <div class="st-field">
+                  <label class="st-lbl" for="st-ws-key-tavily">Tavily API Key <span id="st-ws-st-tavily" class="st-hint" style="margin-left:6px;"></span></label>
+                  <div style="display:flex;gap:6px;align-items:center;">
+                    <input id="st-ws-key-tavily" class="st-input mono" type="password" placeholder="留空保持不变" autocomplete="new-password" />
+                    <label style="font-size:12px;white-space:nowrap;display:flex;align-items:center;gap:4px;"><input id="st-ws-clr-tavily" type="checkbox" />清除</label>
+                  </div>
+                </div>
+                <div class="st-field">
+                  <label class="st-lbl" for="st-ws-key-perplexity">Perplexity API Key <span id="st-ws-st-perplexity" class="st-hint" style="margin-left:6px;"></span></label>
+                  <div style="display:flex;gap:6px;align-items:center;">
+                    <input id="st-ws-key-perplexity" class="st-input mono" type="password" placeholder="留空保持不变" autocomplete="new-password" />
+                    <label style="font-size:12px;white-space:nowrap;display:flex;align-items:center;gap:4px;"><input id="st-ws-clr-perplexity" type="checkbox" />清除</label>
+                  </div>
+                </div>
+                <div class="st-field">
+                  <label class="st-lbl" for="st-ws-key-exa">Exa API Key <span id="st-ws-st-exa" class="st-hint" style="margin-left:6px;"></span></label>
+                  <div style="display:flex;gap:6px;align-items:center;">
+                    <input id="st-ws-key-exa" class="st-input mono" type="password" placeholder="留空保持不变（自动走免费 MCP）" autocomplete="new-password" />
+                    <label style="font-size:12px;white-space:nowrap;display:flex;align-items:center;gap:4px;"><input id="st-ws-clr-exa" type="checkbox" />清除</label>
+                  </div>
+                </div>
+                <div class="st-field">
+                  <label class="st-lbl" for="st-ws-key-serper">Serper API Key <span id="st-ws-st-serper" class="st-hint" style="margin-left:6px;"></span></label>
+                  <div style="display:flex;gap:6px;align-items:center;">
+                    <input id="st-ws-key-serper" class="st-input mono" type="password" placeholder="留空保持不变" autocomplete="new-password" />
+                    <label style="font-size:12px;white-space:nowrap;display:flex;align-items:center;gap:4px;"><input id="st-ws-clr-serper" type="checkbox" />清除</label>
+                  </div>
+                </div>
+                <div class="st-field">
+                  <label class="st-lbl" for="st-ws-key-brave">Brave API Key <span id="st-ws-st-brave" class="st-hint" style="margin-left:6px;"></span></label>
+                  <div style="display:flex;gap:6px;align-items:center;">
+                    <input id="st-ws-key-brave" class="st-input mono" type="password" placeholder="留空保持不变" autocomplete="new-password" />
+                    <label style="font-size:12px;white-space:nowrap;display:flex;align-items:center;gap:4px;"><input id="st-ws-clr-brave" type="checkbox" />清除</label>
+                  </div>
+                </div>
+              </div>
+
+              <div class="st-grid" style="margin-top:10px;">
+                <div class="st-field">
+                  <label class="st-lbl" for="st-ws-allowed-domains">全局白名单域名（可选，每行一个，留空不限）</label>
+                  <textarea id="st-ws-allowed-domains" class="st-input mono" rows="3" spellcheck="false" placeholder="cq.gov.cn&#10;docs.python.org"></textarea>
+                </div>
+                <div class="st-field">
+                  <label class="st-lbl" for="st-ws-blocked-domains">全局黑名单域名（每行一个，同时拦截 search 与 fetch）</label>
+                  <textarea id="st-ws-blocked-domains" class="st-input mono" rows="3" spellcheck="false" placeholder="csdn.net&#10;spam.example.com"></textarea>
+                </div>
+              </div>
+
+              <div style="display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap;">
+                <input id="st-ws-test-query" class="st-input" type="text" style="flex:1;min-width:180px;" placeholder="测试关键词，默认：Python latest release" />
+                <button id="st-ws-test" class="btn ghost sm" type="button">一键测试搜索</button>
+                <button id="st-ws-save" class="btn primary sm" type="button">保存搜索配置</button>
+                <span id="st-ws-feedback" class="st-hint" style="margin:0;"></span>
+              </div>
+              <pre id="st-ws-test-out" class="st-sbx-test-out hidden" style="white-space:pre-wrap;word-break:break-word;margin-top:8px;max-height:220px;overflow:auto;"></pre>
+              </div>
+            </details>
+
             <details class="st-sec st-sec-collapsible" data-st-sec="ws-profile">
               <summary class="st-sec-title st-sec-sum">
                 <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>

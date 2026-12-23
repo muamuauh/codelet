@@ -9287,6 +9287,7 @@ function populateGeneralSettings(gen) {
   if ($("st-gen-auto-continue")) $("st-gen-auto-continue").checked = g.auto_continue !== false;
   if ($("st-gen-auto-continue-max")) $("st-gen-auto-continue-max").value = g.auto_continue_max ?? 5;
   if (settingsState && settingsState.sandbox) populateSandboxSection(settingsState.sandbox);
+  if (settingsState && settingsState.web_search) populateWebSearchSection(settingsState.web_search);
   setGeneralFeedback("");
 }
 
@@ -9422,6 +9423,142 @@ $("st-sbx-test")?.addEventListener("click", async () => {
       out.appendChild(el("div", "sbx-test-row " + (c.passed ? "ok" : "err"), `${c.passed ? "✓" : "✗"} ${c.name}: ${c.detail}`));
     });
   } catch (err) {
+    if (out) out.textContent = String(err);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+
+// ---------- Web Search & WebFetch Settings ----------
+const _WS_KEY_MAP = [
+  { id: "bocha", field: "bocha_api_key" },
+  { id: "tavily", field: "tavily_api_key" },
+  { id: "perplexity", field: "perplexity_api_key" },
+  { id: "exa", field: "exa_api_key" },
+  { id: "serper", field: "serper_api_key" },
+  { id: "brave", field: "brave_api_key" },
+];
+
+function populateWebSearchSection(ws) {
+  if (!ws || typeof ws !== "object") return;
+  if ($("st-ws-provider")) $("st-ws-provider").value = ws.provider || "auto";
+  if ($("st-ws-timeout")) $("st-ws-timeout").value = ws.timeout_seconds ?? 15;
+  if ($("st-ws-searxng")) $("st-ws-searxng").value = ws.searxng_url || "";
+  if ($("st-ws-fetch-sum")) $("st-ws-fetch-sum").checked = ws.fetch_summarize_enabled !== false;
+  if ($("st-ws-allowed-domains")) $("st-ws-allowed-domains").value = (ws.allowed_domains || []).join("\n");
+  if ($("st-ws-blocked-domains")) $("st-ws-blocked-domains").value = (ws.blocked_domains || []).join("\n");
+
+  const keys = ws.keys || {};
+  _WS_KEY_MAP.forEach(({ id, field }) => {
+    const inp = $(`st-ws-key-${id}`);
+    const clr = $(`st-ws-clr-${id}`);
+    const st = $(`st-ws-st-${id}`);
+    if (inp) inp.value = "";
+    if (clr) clr.checked = false;
+    const info = keys[field] || {};
+    if (st) {
+      if (info.configured) {
+        const srcLabel = info.source === "env" ? "环境变量" : "已加密保存";
+        st.textContent = `✓ ${info.preview || "已配置"} (${srcLabel})`;
+      } else {
+        st.textContent = "未配置";
+      }
+    }
+  });
+
+  const sumEl = $("st-ws-summary");
+  if (sumEl) {
+    const active = Array.isArray(ws.configured_providers) ? ws.configured_providers : [];
+    sumEl.textContent = active.length
+      ? `当前已激活专用引擎：${active.join(" · ")}（自动模式按优先级依次尝试，失败后自动回退到免费引擎；密钥加密存储，绝不写明文）。`
+      : "当前未配置专用 API Key，自动模式将使用 Exa 免费 MCP / DDG / Yahoo / 360 多引擎兜底；填入任意 API Key 即可立即加速。";
+  }
+  if ($("st-ws-feedback")) $("st-ws-feedback").textContent = "";
+}
+
+function _readWebSearchFormPayload() {
+  const splitDomains = (id) =>
+    String($(id)?.value || "")
+      .split(/[\r\n,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  const keys = {};
+  const clear_keys = [];
+  _WS_KEY_MAP.forEach(({ id, field }) => {
+    const clr = Boolean($(`st-ws-clr-${id}`)?.checked);
+    const val = String($(`st-ws-key-${id}`)?.value || "").trim();
+    if (clr) clear_keys.push(field);
+    else if (val) keys[field] = val;
+  });
+  return {
+    provider: $("st-ws-provider")?.value || "auto",
+    timeout_seconds: Number($("st-ws-timeout")?.value || 15),
+    searxng_url: String($("st-ws-searxng")?.value || "").trim(),
+    fetch_summarize_enabled: Boolean($("st-ws-fetch-sum")?.checked),
+    allowed_domains: splitDomains("st-ws-allowed-domains"),
+    blocked_domains: splitDomains("st-ws-blocked-domains"),
+    keys,
+    clear_keys,
+  };
+}
+
+$("st-ws-save")?.addEventListener("click", async () => {
+  const fb = $("st-ws-feedback");
+  const btn = $("st-ws-save");
+  if (btn) btn.disabled = true;
+  if (fb) fb.textContent = currentLang === "en" ? "Saving…" : "正在保存…";
+  try {
+    const res = await workspaceFetch("/api/settings/web-search", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(_readWebSearchFormPayload()),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      if (fb) fb.textContent = data.error || "保存失败";
+      return;
+    }
+    settingsState = data;
+    if (data.web_search) populateWebSearchSection(data.web_search);
+    if (fb) fb.textContent = currentLang === "en" ? "Saved & applied." : "已保存并实时生效。";
+  } catch (err) {
+    if (fb) fb.textContent = String(err);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+
+$("st-ws-test")?.addEventListener("click", async () => {
+  const out = $("st-ws-test-out");
+  const fb = $("st-ws-feedback");
+  const btn = $("st-ws-test");
+  if (btn) btn.disabled = true;
+  if (fb) fb.textContent = currentLang === "en" ? "Testing web search…" : "正在测试联网搜索…";
+  if (out) {
+    out.classList.remove("hidden");
+    out.textContent = "正在执行实时搜索测试…";
+  }
+  try {
+    const payload = _readWebSearchFormPayload();
+    const q = String($("st-ws-test-query")?.value || "").trim();
+    if (q) payload.query = q;
+    const res = await workspaceFetch("/api/settings/web-search/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const rep = await res.json();
+    if (rep && rep.ok) {
+      const prov = rep.provider ? ` · 引擎 ${rep.provider}` : "";
+      const ms = typeof rep.latency_ms === "number" ? ` · ${rep.latency_ms}ms` : "";
+      if (fb) fb.textContent = `✓ 搜索成功${prov}${ms}`;
+      if (out) out.textContent = rep.preview || "(无输出)";
+    } else {
+      if (fb) fb.textContent = "✕ 搜索失败，请查看下方详情";
+      if (out) out.textContent = (rep && rep.error) || "测试失败";
+    }
+  } catch (err) {
+    if (fb) fb.textContent = "✕ 测试请求异常";
     if (out) out.textContent = String(err);
   } finally {
     if (btn) btn.disabled = false;

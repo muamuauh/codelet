@@ -4217,6 +4217,10 @@ def create_app(
             from ..config import AutonomyConfig
             return AutonomyConfig.from_dict(settings.get("autonomy")).to_dict()
 
+        def _web_search_settings_view() -> dict[str, Any]:
+            from ..tools.web_search import web_search_settings_view
+            return web_search_settings_view(settings.get("web_search"))
+
         return {
             "version": __version__,
             "active_profile": active_name,
@@ -4229,6 +4233,7 @@ def create_app(
             "profiles": profiles_out,
             "general": general_view,
             "sandbox": _sandbox_settings_view(),
+            "web_search": _web_search_settings_view(),
             "autonomy": _autonomy_settings_view(),
             "plugins": _plugins_settings_view(),
             "decision_model": _decision_model_view(),
@@ -4724,6 +4729,110 @@ def create_app(
         )
         result = await asyncio.to_thread(client.test_connection)
         return result
+
+    @app.post("/api/settings/web-search")
+    async def api_save_web_search_settings(request: Request) -> Any:
+        from urllib.parse import urlparse
+        from ..secret_store import default_store
+        from ..tools.web_search import (
+            WEB_SEARCH_PROVIDERS,
+            WEB_SEARCH_SECRET_KEYS,
+            normalize_web_search_config,
+        )
+
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "Body must be an object"}, status_code=400)
+
+        if "provider" in body:
+            req_prov = str(body["provider"] or "").strip().lower()
+            if req_prov not in WEB_SEARCH_PROVIDERS:
+                return JSONResponse({"ok": False, "error": f"Invalid web_search provider: {body['provider']}"}, status_code=400)
+
+        if "searxng_url" in body:
+            raw_sx = str(body.get("searxng_url") or "").strip()
+            if raw_sx:
+                parsed_sx = urlparse(raw_sx)
+                if parsed_sx.scheme not in ("http", "https") or not parsed_sx.hostname:
+                    return JSONResponse({"ok": False, "error": "SearXNG URL 必须以 http:// 或 https:// 开头并包含主机名"}, status_code=400)
+
+        user_raw = _read_user_settings_raw()
+        prev = normalize_web_search_config(user_raw.get("web_search"))
+        merged = dict(prev)
+        for field in ("provider", "searxng_url", "timeout_seconds", "fetch_summarize_enabled", "allowed_domains", "blocked_domains"):
+            if field in body and body[field] is not None:
+                merged[field] = body[field]
+
+        norm = normalize_web_search_config(merged)
+        # Never persist plaintext API keys in settings.json; keep only non-secret config.
+        persisted_ws = {
+            "provider": norm["provider"],
+            "searxng_url": norm["searxng_url"],
+            "timeout_seconds": norm["timeout_seconds"],
+            "fetch_summarize_enabled": norm["fetch_summarize_enabled"],
+            "allowed_domains": norm["allowed_domains"],
+            "blocked_domains": norm["blocked_domains"],
+        }
+
+        store = default_store()
+        raw_keys = body.get("keys") if isinstance(body.get("keys"), dict) else {}
+        clear_keys = set(body.get("clear_keys") or [])
+        for cfg_key in WEB_SEARCH_SECRET_KEYS:
+            secret_name = f"web_search:{cfg_key}"
+            if cfg_key in clear_keys:
+                store.delete(secret_name)
+                continue
+            val = raw_keys.get(cfg_key)
+            if isinstance(val, str) and val.strip():
+                store.set(secret_name, val.strip())
+
+        user_raw["web_search"] = persisted_ws
+        _write_user_settings_raw(user_raw)
+        fresh = load_settings(user_path=_user_settings_file())
+        settings.clear()
+        settings.update(fresh)
+        app.state.settings = settings
+        return {"ok": True, **_settings_view()}
+
+    @app.post("/api/settings/web-search/test")
+    async def api_test_web_search_settings(request: Request) -> Any:
+        from ..tools.web_search import WebSearchTool
+
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+
+        query = str(body.get("query") or "Python latest release").strip() or "Python latest release"
+        try:
+            max_results = max(1, min(5, int(body.get("max_results") or 3)))
+        except (TypeError, ValueError):
+            max_results = 3
+
+        override: dict[str, Any] = {}
+        for k in ("provider", "searxng_url", "timeout_seconds", "allowed_domains", "blocked_domains", "keys", "clear_keys"):
+            if k in body and body[k] is not None:
+                override[k] = body[k]
+
+        t0 = time.monotonic()
+        tool = WebSearchTool()
+        res, chosen_provider = await tool.execute_with_details(
+            {"query": query, "max_results": max_results},
+            config_override=override,
+        )
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        return {
+            "ok": not res.is_error,
+            "provider": chosen_provider,
+            "latency_ms": latency_ms,
+            "preview": res.output[:1400] if not res.is_error else "",
+            "error": res.output if res.is_error else "",
+        }
 
     @app.post("/api/settings/general")
     async def api_apply_general_settings(request: Request) -> Any:
