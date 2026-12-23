@@ -44,6 +44,8 @@ _ASSISTANT_VOICE_RE = re.compile(
     r"sure[,!\s]+i(?:'ll| will)|i(?:'ll| will| can) (?:help|now|start))",
     re.I,
 )
+# Valid single-character replies (e.g. numbered option "1"-"9", letter choice "A"-"F"/"y"/"n", or single CJK reply like "好").
+_VALID_SINGLE_CHAR_RE = re.compile(r"^(?:[1-9A-Fa-fYyNn]|[\u4e00-\u9fff])$")
 
 _L1_AUX_SYSTEM = """\
 You predict the user's SINGLE most likely next message in an AI coding assistant chat.
@@ -53,15 +55,18 @@ of the user's recent messages (e.g., Simplified Chinese if the user writes in Ch
 Rules:
 1. Output ONLY one short, natural prompt the user would actually type next (4-26 Chinese chars or 2-10 English words).
 2. Base it concretely on what just happened (e.g., running tests after edits, committing/pushing, fixing a failure, continuing to the next phase, or answering a direct question the assistant just asked).
-3. If the assistant finished a standalone factual Q&A with no obvious follow-up action, output exactly: NONE
-4. Never speak as the assistant. Never add quotes, bullets, labels, or explanations."""
+3. When the assistant offered numbered options (1/2/3), prefer a brief self-explanatory reply combining the choice and intent (e.g., "2，排查重复调用" or "1，先记下这几条") rather than a bare digit alone.
+4. If the assistant finished a standalone factual Q&A with no obvious follow-up action, output exactly: NONE
+5. Never speak as the assistant. Never add quotes, bullets, labels, or explanations."""
 
 _L1_FORK_USER_PROMPT = (
     "[SYSTEM INSTRUCTION - INPUT PREDICTION ONLY, DO NOT CALL TOOLS OR ANSWER AS ASSISTANT]\n"
     "Based on this conversation so far, predict the SINGLE short follow-up prompt the user "
     "is most likely to type next, matching the user's language and concise tone (<= 26 Chinese "
-    "chars or <= 10 English words). Output ONLY the predicted user prompt with no quotes or "
-    "explanation. If no clear follow-up exists, output exactly: NONE"
+    "chars or <= 10 English words). If the assistant offered numbered options, combine the likely "
+    "option with a brief intent (e.g., '2，排查重复调用') rather than a bare digit alone. "
+    "Output ONLY the predicted user prompt with no quotes or explanation. "
+    "If no clear follow-up exists, output exactly: NONE"
 )
 
 _L2_INLINE_SYSTEM = """\
@@ -130,7 +135,9 @@ def clean_post_turn_prediction(raw: str) -> str:
         return ""
     if s.lower().rstrip(".。!！") in _NONE_TOKENS:
         return ""
-    if len(s) < 2 or len(s) > MAX_PREDICTION_CHARS:
+    if len(s) > MAX_PREDICTION_CHARS:
+        return ""
+    if len(s) == 1 and not _VALID_SINGLE_CHAR_RE.match(s):
         return ""
     if _ASSISTANT_VOICE_RE.match(s):
         return ""

@@ -1578,6 +1578,18 @@ class Connection:
             "active_session_id": self.store.id if still_active and self.store is not None else None,
         })
 
+    def _session_viewers(self, run_agent: AgentLoop, session_id: str) -> list["Connection"]:
+        """All active connections currently viewing `run_agent` / `session_id`."""
+        candidates: list[Connection] = []
+        if self._all_connections is not None:
+            candidates.extend(list(self._all_connections))
+        if self not in candidates:
+            candidates.append(self)
+        return [
+            v for v in candidates
+            if v.agent is run_agent and (v.store is None or v.store.id == session_id)
+        ]
+
     async def _generate_proactive_suggestions(
         self,
         *,
@@ -1598,8 +1610,10 @@ class Connection:
             edited_files=edited_files,
             ran_tests=ran_tests,
         )
-        if items and self.agent is run_agent and (self.store is None or self.store.id == session_id):
-            self.send({"type": "suggestions", "session_id": session_id, "items": items})
+        if items:
+            frame = {"type": "suggestions", "session_id": session_id, "items": items}
+            for v in self._session_viewers(run_agent, session_id):
+                v.send(frame)
 
     async def _generate_input_prediction(
         self,
@@ -1636,19 +1650,16 @@ class Connection:
             git_dirty_count=git_dirty_count,
             pred_cfg=pred_cfg,
         )
-        if (
-            text_pred
-            and seq == self._input_pred_seq
-            and self.agent is run_agent
-            and (self.store is None or self.store.id == session_id)
-        ):
-            self.send({
+        if text_pred and seq == self._input_pred_seq:
+            frame = {
                 "type": "input_prediction",
                 "session_id": session_id,
                 "text": text_pred,
                 "mode": used_mode,
                 "seq": seq,
-            })
+            }
+            for v in self._session_viewers(run_agent, session_id):
+                v.send(frame)
 
     async def _run_auto_reflect(
         self,
@@ -1673,7 +1684,10 @@ class Connection:
             audit_summary=audit_obj.summary() if audit_obj is not None else None,
             workspace=run_agent.workspace,
         )
-        if proposal and self.agent is run_agent and (self.store is None or self.store.id == session_id):
+        if proposal:
+            targets = self._session_viewers(run_agent, session_id)
+            if not targets:
+                return
             pid = f"ref-{uuid.uuid4().hex[:10]}"
             proposal = {
                 **proposal,
@@ -1681,11 +1695,13 @@ class Connection:
                 "session_id": session_id,
                 "created_at": time.time(),
             }
-            store_list = getattr(self, "_pending_reflections", None)
-            if isinstance(store_list, list):
-                store_list[:] = [x for x in store_list if x.get("key") != proposal.get("key")][-11:]
-                store_list.append(dict(proposal))
-            self.send({"type": "reflect_proposal", "session_id": session_id, "proposal": proposal})
+            frame = {"type": "reflect_proposal", "session_id": session_id, "proposal": proposal}
+            for v in targets:
+                store_list = getattr(v, "_pending_reflections", None)
+                if isinstance(store_list, list):
+                    store_list[:] = [x for x in store_list if x.get("key") != proposal.get("key")][-11:]
+                    store_list.append(dict(proposal))
+                v.send(frame)
 
     @property
     def pending(self):
@@ -1925,7 +1941,9 @@ class Connection:
                             dirty_files_count=dirty_cnt,
                         )
                         if nudges:
-                            viewer.send({"type": "inline_nudges", "session_id": run_sid, "items": nudges})
+                            nudge_frame = {"type": "inline_nudges", "session_id": run_sid, "items": nudges}
+                            for v in viewers:
+                                v.send(nudge_frame)
                     if auto_cfg is not None and auto_cfg.proactive_suggestions_enabled:
                         sug_task = asyncio.create_task(viewer._generate_proactive_suggestions(
                             run_agent=run_agent,

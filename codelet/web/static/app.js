@@ -1927,9 +1927,13 @@ function render(ev) {
       return;
     }
     case "sessions_changed":
-      if (ev.active_session_id && !resumingId && (!activeSession || activeSession === ev.active_session_id)) {
-        selectConversation(ev.active_session_id, activeWorkspace);
-        rememberLastSession(activeSession);
+      if (ev.active_session_id && !resumingId) {
+        if (!activeSession) {
+          selectConversation(ev.active_session_id, activeWorkspace);
+          rememberLastSession(activeSession);
+        } else if (activeSession === ev.active_session_id) {
+          rememberLastSession(activeSession);
+        }
       }
       if (Array.isArray(ev.running_sessions)) syncRunningSessions(ev.running_sessions);
       return loadSessions();
@@ -2116,7 +2120,11 @@ function render(ev) {
       if (typeof renderSupervisorDeniedCard === "function") renderSupervisorDeniedCard(ev);
       return;
     }
-    case "suggestions": return renderNextStepSuggestions(ev.items || []);
+    case "suggestions": {
+      if (ev.session_id && activeSession && ev.session_id !== activeSession) return;
+      if (busy) return;
+      return renderNextStepSuggestions(ev.items || []);
+    }
     case "input_prediction": {
       if (!ev || !ev.text) return;
       if (ev.session_id && activeSession && ev.session_id !== activeSession) return;
@@ -13389,9 +13397,11 @@ function renderNextStepSuggestions(items) {
     return;
   }
   const firstItem = items[0];
-  const firstPrompt = String((firstItem && (firstItem.prompt || firstItem.label)) || "").trim();
-  if (firstPrompt && firstPrompt.length <= 48 && !ghostSuggestion) {
-    setGhostSuggestion(firstPrompt, "llm");
+  const firstPrompt = String((firstItem && firstItem.prompt) || "").trim();
+  const firstLabel = String((firstItem && firstItem.label) || "").trim();
+  const ghostFallback = (firstPrompt && firstPrompt.length <= 64) ? firstPrompt : firstLabel;
+  if (ghostFallback && !ghostSuggestion) {
+    setGhostSuggestion(ghostFallback, "llm");
   }
   dock.appendChild(el("span", "ns-lbl", currentLang === "en" ? "Next:" : "下一步："));
   items.slice(0, 3).forEach((item) => {

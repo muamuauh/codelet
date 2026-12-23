@@ -68,7 +68,17 @@ def test_normalize_and_clean_helpers() -> None:
     assert clean_post_turn_prediction("Suggestion: run pytest now") == "run pytest now"
     assert clean_post_turn_prediction("NONE") == ""
     assert clean_post_turn_prediction("无建议") == ""
+    assert clean_post_turn_prediction("无") == ""
     assert clean_post_turn_prediction("好的，我来帮你提交代码") == ""
+    # Single-char option / confirmation replies are valid; bare punctuation is rejected.
+    assert clean_post_turn_prediction("1") == "1"
+    assert clean_post_turn_prediction("3") == "3"
+    assert clean_post_turn_prediction("「2」") == "2"
+    assert clean_post_turn_prediction("A") == "A"
+    assert clean_post_turn_prediction("好") == "好"
+    assert clean_post_turn_prediction("?") == ""
+    assert clean_post_turn_prediction("-") == ""
+    assert clean_post_turn_prediction("0") == ""
 
     assert clean_inline_suffix("提交并", "推送到远端") == "推送到远端"
     assert clean_inline_suffix("提交并", "提交并推送到远端") == "推送到远端"
@@ -222,3 +232,88 @@ def test_web_settings_and_inline_predict_api(tmp_path: Path, monkeypatch) -> Non
     rp = client.post("/api/input/predict", json={"prefix": "帮我提交并推送"})
     assert rp.status_code == 200
     assert rp.json() == {"ok": True, "suffix": ""}
+
+
+def test_input_prediction_and_suggestions_broadcast_to_all_session_viewers() -> None:
+    """Both desktop and secondary (e.g. remote) viewers on the same session must receive frames."""
+    from types import SimpleNamespace
+
+    pred_client = _RecordingClient(reply="2，排查重复调用")
+    sug_client = _RecordingClient(
+        reply='[{"label": "排查重复调用", "prompt": "分析 20261201 会话里的重复工具调用并给出优化方案"}]'
+    )
+    cfg = Config(model="main-model", aux_model="fast-aux")
+    store_a = SimpleNamespace(id="sess-A")
+    store_b = SimpleNamespace(id="sess-B")
+
+    def _make_agent(c):
+        return SimpleNamespace(
+            client=c,
+            config=cfg,
+            telemetry=Telemetry(),
+            context=SimpleNamespace(
+                messages=[{"role": "user", "content": "audit"}, {"role": "assistant", "content": "选 1 还是 2？"}],
+                system_prompt="sys",
+                estimate_tokens=lambda: 1200,
+            ),
+            registry=SimpleNamespace(schemas=lambda: []),
+        )
+
+    class _StubConn:
+        _session_viewers = srv_mod.Connection._session_viewers
+        _generate_input_prediction = srv_mod.Connection._generate_input_prediction
+        _generate_proactive_suggestions = srv_mod.Connection._generate_proactive_suggestions
+
+        def __init__(self, agent, store, all_conns):
+            self.agent = agent
+            self.store = store
+            self._all_connections = all_conns
+            self._input_pred_seq = 1
+            self.settings = {"input_prediction": {"enabled": True, "mode": "aux"}}
+            self.sent: list[dict[str, Any]] = []
+
+        def send(self, frame: dict[str, Any]) -> None:
+            self.sent.append(frame)
+
+    agent_pred = _make_agent(pred_client)
+    other_agent = _make_agent(pred_client)
+    all_conns: set[Any] = set()
+    v1 = _StubConn(agent_pred, store_a, all_conns)
+    v2 = _StubConn(agent_pred, store_a, all_conns)
+    v_other = _StubConn(other_agent, store_b, all_conns)
+    all_conns.update({v1, v2, v_other})
+
+    asyncio.run(
+        v1._generate_input_prediction(
+            run_agent=agent_pred,
+            session_id="sess-A",
+            user_text="audit",
+            assistant_text="请选 1 或 2",
+            edited_files=[],
+            ran_tests=False,
+            git_dirty_count=0,
+            seq=1,
+        )
+    )
+    assert any(f.get("type") == "input_prediction" and f.get("text") == "2，排查重复调用" for f in v1.sent)
+    assert any(f.get("type") == "input_prediction" and f.get("text") == "2，排查重复调用" for f in v2.sent)
+    assert v_other.sent == []
+
+    # Same for proactive suggestions
+    agent_sug = _make_agent(sug_client)
+    agent_sug.client.supports_suggestions = True
+    v1.agent = agent_sug
+    v2.agent = agent_sug
+    asyncio.run(
+        v1._generate_proactive_suggestions(
+            run_agent=agent_sug,
+            session_id="sess-A",
+            user_text="帮我审计最近七个会话的工具调用和缓存命中情况并总结问题",
+            assistant_text="审计完成，发现了 61 次重复工具调用和 4 次长上下文缓存未命中。",
+            edited_files=[],
+            ran_tests=False,
+        )
+    )
+    assert any(f.get("type") == "suggestions" and len(f.get("items") or []) == 1 for f in v1.sent)
+    assert any(f.get("type") == "suggestions" and len(f.get("items") or []) == 1 for f in v2.sent)
+    assert v_other.sent == []
