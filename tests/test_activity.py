@@ -25,11 +25,14 @@ class Rejected(Exception):
 
 
 @pytest.mark.parametrize("status, kind", [(400, "parameters"), (401, "auth"), (403, "auth"),
-                                          (404, "model"), (429, "rate_limit"), (503, "provider")])
+                                          (404, "model"), (429, "rate_limit"), (500, "provider"),
+                                          (502, "provider"), (503, "provider"), (504, "provider"),
+                                          (529, "provider")])
 def test_classification(status, kind):
     failure = ModelFailure(Rejected(status))
     assert failure.kind == kind
-    assert (failure.retry_delay is not None) == (status == 429)
+    assert (failure.retry_delay is not None) == (status in (429, 500, 502, 503, 504, 529))
+    assert ModelFailure(Rejected(500), emitted=True).retry_delay is None
     assert ModelFailure(httpx.ReadTimeout("ambiguous")).retry_delay is None
     assert ModelFailure(httpx.ConnectTimeout("not sent")).retry_delay is not None
 

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import httpx
 
+_RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504, 529})
+
 _UNSENT_OR_DROPPED_ERRORS = (
     httpx.ConnectError,
     httpx.ConnectTimeout,
@@ -45,7 +47,8 @@ class ModelFailure(RuntimeError):
         else:
             self.kind = "provider"
         self.retry_delay = None
-        if emitted or partial or not (retryable_conn or status == 429):
+        retryable_status = isinstance(status, int) and status in _RETRYABLE_STATUS_CODES
+        if emitted or partial or not (retryable_conn or retryable_status):
             return
         raw_headers = getattr(getattr(exc, "response", None), "headers", None) or {}
         headers = {str(k).lower(): str(v) for k, v in raw_headers.items()} if hasattr(raw_headers, "items") else {}
