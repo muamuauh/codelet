@@ -75,6 +75,10 @@ class TaskTool(Tool):
                     "type": "integer",
                     "description": "Optional per-subagent step cap override (defaults to settings.subagent_max_turns).",
                 },
+                "timeout_seconds": {
+                    "type": "number",
+                    "description": "Optional soft wall-clock timeout in seconds (defaults to 180s; 0 = unlimited).",
+                },
             },
             "required": ["description", "prompt"],
         }
@@ -97,6 +101,13 @@ class TaskTool(Tool):
             except (TypeError, ValueError):
                 max_turns_override = None
 
+        timeout_override: float | None = None
+        if params.get("timeout_seconds") is not None:
+            try:
+                timeout_override = max(0.0, min(1800.0, float(params["timeout_seconds"])))
+            except (TypeError, ValueError):
+                timeout_override = None
+
         session = SubAgentSession(
             parent_config=self._parent.config,
             parent_registry=self._parent.registry,
@@ -114,15 +125,23 @@ class TaskTool(Tool):
             agent_type=agent_type,
             allowed_tools=allowed_tools,
             max_turns=max_turns_override,
+            timeout_seconds=timeout_override,
         )
         result = await session.run(spec)
 
         if result.depth_capped:
             return ToolResult(output=result.summary, is_error=True)
 
+        extra_meta = ""
+        if result.timed_out:
+            extra_meta += " timed_out=True"
+        if result.error:
+            extra_meta += f" partial_error={result.error!r}"
         meta = (
             f"\n\n---\n[subagent metadata] description={description!r} "
             f"agent_type={agent_type} turns={result.turns} "
-            f"tools_used={result.tools_used} truncated={result.truncated}"
+            f"tools_used={result.tools_used} truncated={result.truncated}{extra_meta}"
         )
-        return ToolResult(output=result.summary + meta)
+        # Only mark as error when the subagent failed with zero recovered work.
+        failed_empty = bool(result.error and result.turns == 0 and not result.tools_used)
+        return ToolResult(output=result.summary + meta, is_error=failed_empty)

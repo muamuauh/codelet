@@ -1,7 +1,28 @@
-"""Provider errors. Only retry a rejected or provably unsent model request."""
+"""Provider errors. Only retry a rejected or provably unsent/dropped model request."""
 from __future__ import annotations
 
 import httpx
+
+_UNSENT_OR_DROPPED_ERRORS = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.PoolTimeout,
+    httpx.RemoteProtocolError,
+    httpx.ReadError,
+    ConnectionRefusedError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+    BrokenPipeError,
+)
+
+
+def _is_retryable_connection_error(exc: Exception, cause: Exception) -> bool:
+    if isinstance(cause, httpx.ReadTimeout) or isinstance(exc, httpx.ReadTimeout):
+        return False
+    if isinstance(cause, _UNSENT_OR_DROPPED_ERRORS) or isinstance(exc, _UNSENT_OR_DROPPED_ERRORS):
+        return True
+    # OpenAI / Anthropic SDKs wrap low-level drops in APIConnectionError.
+    return type(exc).__name__ == "APIConnectionError"
 
 
 class ModelFailure(RuntimeError):
@@ -10,8 +31,7 @@ class ModelFailure(RuntimeError):
         self.partial = partial
         status = getattr(exc, "status_code", None)
         cause = exc.__cause__ or exc
-        unsent = isinstance(cause, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout,
-                                    ConnectionRefusedError))
+        retryable_conn = _is_retryable_connection_error(exc, cause)
         if status in (401, 403):
             self.kind = "auth"
         elif status == 429:
@@ -20,12 +40,12 @@ class ModelFailure(RuntimeError):
             self.kind = "model"
         elif status in (400, 422):
             self.kind = "parameters"
-        elif unsent or isinstance(cause, (httpx.TransportError, ConnectionError, TimeoutError)):
+        elif retryable_conn or isinstance(cause, (httpx.TransportError, ConnectionError, TimeoutError)):
             self.kind = "network"
         else:
             self.kind = "provider"
         self.retry_delay = None
-        if emitted or partial or not (unsent or status == 429):
+        if emitted or partial or not (retryable_conn or status == 429):
             return
         raw_headers = getattr(getattr(exc, "response", None), "headers", None) or {}
         headers = {str(k).lower(): str(v) for k, v in raw_headers.items()} if hasattr(raw_headers, "items") else {}
@@ -35,7 +55,7 @@ class ModelFailure(RuntimeError):
             delay = float(headers.get("retry-after", 1))
         except (ValueError, TypeError):
             return
-        if 0 <= delay <= 5:
+        if 0 <= delay <= 10:
             self.retry_delay = max(.25, delay)
 
 

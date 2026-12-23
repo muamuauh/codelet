@@ -34,6 +34,7 @@ if TYPE_CHECKING:  # avoid circular at runtime
 MAX_SUBAGENT_DEPTH = 2          # default cap: parent (0) -> subagent (1) -> sub-subagent (2).
 PER_SUBAGENT_TURN_CAP = 20      # default max turns per subagent (configurable via Config.subagent_max_turns)
 MAX_SUMMARY_CHARS = 8_000       # default summary char cap back to parent (configurable via Config.subagent_max_summary_chars)
+DEFAULT_SUBAGENT_TIMEOUT_SECONDS = 180.0  # wall-clock soft cap per subagent (0 = unlimited)
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,7 @@ class SubAgentSpec:
     agent_type: str = "general"
     allowed_tools: tuple[str, ...] | None = None  # None = inherit parent registry
     max_turns: int | None = None
+    timeout_seconds: float | None = None
 
 
 @dataclass
@@ -54,6 +56,8 @@ class SubAgentResult:
     tools_used: list[str] = field(default_factory=list)
     truncated: bool = False
     depth_capped: bool = False
+    timed_out: bool = False
+    error: str | None = None
 
 
 SUBAGENT_PROMPT_TEMPLATE = """\
@@ -72,8 +76,10 @@ You have access to the following tools:
 1. Stay focused on the task you were given; do not range beyond it.
 2. Do not call the Task tool to spawn further subagents unless absolutely
    necessary -- the depth limit is {max_depth} and exceeding it is wasteful.
-3. End with a plain text summary. Do not produce a final tool_use turn.
+3. For web research, use `web_search` instead of scraping search engines with `web_fetch` or `bash`.
+4. Batch independent tool calls in parallel and end with a plain text summary (no final tool_use).
 
+{environment_section}
 {skill_section}"""
 
 
@@ -99,7 +105,7 @@ def _build_subagent_prompt(
     max_depth: int = MAX_SUBAGENT_DEPTH,
     disabled_skills: "set[str] | None" = None,
 ) -> str:
-    from ..system_prompt import _compact_tool_summary
+    from ..system_prompt import _compact_tool_summary, environment_section
     tool_list = "\n".join(
         f"- **{t.name}**: {_compact_tool_summary(t.description)}"
         for t in sorted(registry.all_tools(), key=lambda t: t.name)
@@ -118,8 +124,45 @@ def _build_subagent_prompt(
         agent_type=agent_type,
         tool_list=tool_list,
         max_depth=max_depth,
+        environment_section=environment_section().strip(),
         skill_section=skill_section,
     ).strip()
+
+
+def _extract_partial_findings(messages: list[dict], *, max_chars: int = 4500) -> str:
+    """Deterministically recover useful notes and successful tool snippets from
+    an interrupted/timed-out subagent without requiring another LLM round-trip."""
+    notes: list[str] = []
+    tool_snippets: list[str] = []
+    for msg in messages:
+        role = msg.get("role")
+        content = msg.get("content")
+        if role == "assistant":
+            if isinstance(content, str) and content.strip():
+                notes.append(content.strip())
+            elif isinstance(content, list):
+                for b in content:
+                    if isinstance(b, dict) and b.get("type") == "text":
+                        txt = str(b.get("text") or "").strip()
+                        if txt:
+                            notes.append(txt)
+        elif role == "user" and isinstance(content, list):
+            for b in content:
+                if not isinstance(b, dict) or b.get("type") != "tool_result" or b.get("is_error"):
+                    continue
+                txt = str(b.get("content") or "").strip()
+                if txt and len(txt) > 20:
+                    tool_snippets.append(txt[:600])
+
+    parts: list[str] = []
+    if notes:
+        parts.append("### SubAgent Notes Before Interruption\n" + "\n\n".join(notes[-4:]))
+    if tool_snippets:
+        parts.append("### Recovered Tool Findings (latest)\n" + "\n---\n".join(tool_snippets[-6:]))
+    combined = "\n\n".join(parts).strip()
+    if len(combined) > max_chars:
+        combined = combined[:max_chars] + "\n... (partial findings truncated)"
+    return combined
 
 
 class SubAgentSession:
@@ -245,29 +288,56 @@ class SubAgentSession:
             disabled_skills=disabled_skills,
         ))
 
-        summary_text = await child.run_async(spec.prompt)
+        cfg_timeout = getattr(self._parent_config, "subagent_timeout_seconds", DEFAULT_SUBAGENT_TIMEOUT_SECONDS)
+        if spec.timeout_seconds is not None:
+            timeout_s = max(0.0, float(spec.timeout_seconds))
+        else:
+            timeout_s = max(0.0, float(DEFAULT_SUBAGENT_TIMEOUT_SECONDS if cfg_timeout is None else cfg_timeout))
 
-        # If the subagent exhausted its turn cap without emitting a final answer,
-        # run one tool-less synthesis pass so the parent still receives findings
-        # instead of an empty "(max turns reached)" placeholder.
-        if (
-            getattr(child, "last_max_turns_hit", False)
+        summary_text = ""
+        timed_out = False
+        run_error: str | None = None
+        try:
+            if timeout_s > 0:
+                summary_text = await asyncio.wait_for(child.run_async(spec.prompt), timeout=timeout_s)
+            else:
+                summary_text = await child.run_async(spec.prompt)
+        except asyncio.TimeoutError:
+            timed_out = True
+            child.context.sanitize_tool_pairs()
+        except asyncio.CancelledError:
+            child.context.sanitize_tool_pairs()
+            raise
+        except Exception as exc:
+            run_error = f"{type(exc).__name__}: {exc}"
+            child.context.sanitize_tool_pairs()
+
+        # If the subagent exhausted its turn cap or hit the soft wall-clock timeout
+        # without emitting a final answer, run one tool-less synthesis pass (bounded
+        # to 25s) so the parent still receives findings instead of losing all work.
+        needs_synthesis = (
+            (timed_out or getattr(child, "last_max_turns_hit", False))
+            and not run_error
             and (not summary_text.strip() or summary_text.strip() == "(max turns reached without a final response)")
-        ):
+        )
+        if needs_synthesis:
             try:
                 import inspect
 
+                reason_line = (
+                    f"You reached the wall-clock time limit ({timeout_s:g}s)."
+                    if timed_out
+                    else "You reached the step limit."
+                )
                 synth_msgs = list(child.context.get_api_messages()) + [{
                     "role": "user",
                     "content": (
-                        "You reached the step limit. Do NOT call any tools. "
+                        f"{reason_line} Do NOT call any tools. "
                         "Provide a concise final summary of everything you found so far "
                         "and note anything still incomplete."
                     ),
                 }]
                 synth_model = str(getattr(self._parent_config, "aux_model", "") or "").strip() or child_config.model
-                # Keep the child's exact sorted tool schemas when reusing the same model
-                # so the synthesis call hits ~98% of the warm subagent prefix cache.
                 same_model = synth_model == child_config.model
                 synth_tools = (
                     sorted(child.registry.api_schemas(), key=lambda s: str(s.get("name") or ""))
@@ -292,14 +362,28 @@ class SubAgentSession:
                             synth_kwargs["prompt_cache_key"] = ck
                 except (TypeError, ValueError):
                     pass
-                resp = await asyncio.to_thread(self._client.chat, **synth_kwargs)
+                resp = await asyncio.wait_for(asyncio.to_thread(self._client.chat, **synth_kwargs), timeout=25.0)
                 if self._telemetry is not None and getattr(resp, "usage", None):
                     self._telemetry.record_aux(synth_model, resp.usage, "subagent_synthesis")
-                synth_text ="\n".join(resp.text_blocks).strip()
+                synth_text = "\n".join(resp.text_blocks).strip()
                 if synth_text:
-                    summary_text = synth_text + f"\n\n[note: reached subagent max_turns={max_turns}; synthesized from partial progress]"
+                    tag = f"timeout={timeout_s:g}s" if timed_out else f"max_turns={max_turns}"
+                    summary_text = synth_text + f"\n\n[note: reached subagent {tag}; synthesized from partial progress]"
             except Exception:
                 pass
+
+        # Deterministic fallback recovery: never drop completed research when a
+        # subagent times out or hits a transient API/network error mid-run.
+        if (timed_out or run_error) and not summary_text.strip():
+            recovered = _extract_partial_findings(child.context.messages)
+            reason = f"timeout after {timeout_s:g}s" if timed_out else run_error
+            if recovered:
+                summary_text = (
+                    f"[SubAgent stopped early ({reason}); partial progress recovered below]\n\n"
+                    f"{recovered}"
+                )
+            else:
+                summary_text = f"SubAgent failed before producing findings ({reason})."
 
         cfg_summary_cap = getattr(self._parent_config, "subagent_max_summary_chars", MAX_SUMMARY_CHARS)
         summary_cap = max(500, int(cfg_summary_cap if cfg_summary_cap is not None else MAX_SUMMARY_CHARS))
@@ -323,4 +407,6 @@ class SubAgentSession:
             turns=turns,
             tools_used=tools_used,
             truncated=truncated,
+            timed_out=timed_out,
+            error=run_error,
         )

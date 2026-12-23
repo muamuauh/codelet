@@ -341,6 +341,7 @@ class Config:
     subagent_max_turns: int = 20                # max tool-loop steps per subagent
     subagent_max_depth: int = 2                 # max nested subagent recursion depth
     subagent_max_summary_chars: int = 8_000     # max characters returned by a subagent
+    subagent_timeout_seconds: float = 180.0     # wall-clock soft timeout per subagent (0 = unlimited)
     subagent_model: str = ""                    # optional cheaper model override for subagents (empty = inherit)
     subagent_reasoning_effort: str = "low"      # auto | off | low | medium | high
 

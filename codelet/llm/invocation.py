@@ -51,12 +51,16 @@ async def wait_for_first(sink: AgentSink, queue: StreamQueue) -> StreamItem:
                 await asyncio.gather(first, return_exceptions=True)
 
 
+MAX_MODEL_RETRIES = 3
+MAX_RETRY_BACKOFF_SECONDS = 10.0
+
+
 async def invoke_model(
     chat: Callable[..., LLMResponse], sink: AgentSink, *, streaming: bool, wait_first: FirstReader,
 ) -> tuple[LLMResponse, bool]:
     """Return the response and whether the sink already displayed its text."""
     started = time.perf_counter()
-    for attempt in range(2):
+    for attempt in range(MAX_MODEL_RETRIES + 1):
         try:
             if streaming and sink.wants_stream:
                 response, printed = await _stream(chat, sink, wait_first)
@@ -73,10 +77,14 @@ async def invoke_model(
                     raise ModelFailure(exc) from exc
             break
         except ModelFailure as exc:
-            if attempt or exc.retry_delay is None:
+            if attempt >= MAX_MODEL_RETRIES or exc.retry_delay is None:
                 raise
-            sink.notice(f"{exc.kind} · retrying model request in {exc.retry_delay:g}s", level="warn")
-            await asyncio.sleep(exc.retry_delay)
+            delay = min(MAX_RETRY_BACKOFF_SECONDS, exc.retry_delay * (2 ** attempt))
+            sink.notice(
+                f"{exc.kind} · retrying model request ({attempt + 1}/{MAX_MODEL_RETRIES}) in {delay:g}s",
+                level="warn",
+            )
+            await asyncio.sleep(delay)
     if response.usage is not None and not response.usage.get("latency_ms"):
         response.usage["latency_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
     return response, printed
