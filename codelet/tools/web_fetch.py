@@ -1,26 +1,39 @@
-"""WebFetch tool -- fetch a URL and return readable text.
+"""WebFetch tool -- fetch a URL and return readable Markdown or text.
 
 Async-native (overrides aexecute, no execute), so it doesn't waste a worker
-thread waiting on httpx. Strips scripts/styles, collapses whitespace, and
-truncates to MAX_OUTPUT_CHARS.
+thread waiting on httpx. Streams responses with a hard byte ceiling (preventing
+decompression bombs / multi-GB responses), preserves clickable absolute links in
+Markdown mode, detects bot/CAPTCHA challenge pages instead of dumping obfuscated
+JS into context, and retries transient transport failures once.
 """
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import re
 import socket
 import urllib.request
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
 from .base import Tool, ToolResult
 
 MAX_OUTPUT_CHARS = 30_000
+MAX_DOWNLOAD_BYTES = 5 * 1024 * 1024  # 5 MB hard stream ceiling
 DEFAULT_TIMEOUT_SECONDS = 20.0
-USER_AGENT = "codelet/0.1 (+https://github.com/gjq00/my-codelet)"
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
+DEFAULT_HEADERS = {
+    "User-Agent": USER_AGENT,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+}
 
 _BLOCKED_HOSTNAMES = frozenset({
     "localhost", "localhost.localdomain", "metadata.google.internal", "metadata",
@@ -28,6 +41,32 @@ _BLOCKED_HOSTNAMES = frozenset({
 _INTERNAL_SUFFIXES = (".local", ".internal", ".lan", ".home", ".arpa")
 # RFC 2544 benchmark range widely used by Clash / Mihomo / Surge / Sing-box TUN fake-ip DNS.
 _TUN_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+
+# Common anti-bot / CAPTCHA / interstitial signatures that waste context when returned raw.
+_BOT_CHALLENGE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("CAPTCHA challenge", re.compile(r"安全验证码|独立验证|人机验证|行为验证|请完成验证|滑动拼图", re.I)),
+    ("anti-bot verification", re.compile(r"confirm you['’]?re not a robot|unusual traffic from your|are you a human|verify you are human|select all squares containing", re.I)),
+    ("Cloudflare/WAF challenge", re.compile(r"just a moment\.\.\.|checking your browser before accessing|cf-browser-verification|attention required! \| cloudflare", re.I)),
+    ("automated query block", re.compile(r"appears to be sending automated queries|bots use duckduckgo too|rate limit exceeded", re.I)),
+)
+
+
+def detect_bot_challenge(status_code: int, text: str, raw_html: str = "") -> str | None:
+    """Return a concise reason if the response looks like an anti-bot / CAPTCHA gate."""
+    sample = f"{text[:3000]}\n{raw_html[:3000]}"
+    if status_code in (403, 429, 503):
+        for label, rx in _BOT_CHALLENGE_PATTERNS:
+            if rx.search(sample):
+                return f"blocked by {label} (HTTP {status_code})"
+        if status_code == 429:
+            return "rate limited (HTTP 429)"
+    # Some engines (Baidu, DuckDuckGo) return HTTP 200/202 for CAPTCHA gates.
+    # Require short visible text so normal articles mentioning "CAPTCHA" aren't flagged.
+    if len(text.strip()) < 2200:
+        for label, rx in _BOT_CHALLENGE_PATTERNS:
+            if rx.search(sample):
+                return f"gated by {label} (HTTP {status_code})"
+    return None
 
 
 def _is_public_fqdn(host: str) -> bool:
@@ -127,33 +166,164 @@ def check_ssrf_url(url: str) -> str | None:
 
 
 class _TextExtractor(HTMLParser):
-    """Pulls visible text out of HTML, dropping script/style/noscript."""
+    """Pulls readable text (and optionally Markdown links/headings) out of HTML."""
 
-    SKIP_TAGS = {"script", "style", "noscript", "head"}
+    SKIP_TAGS = {"script", "style", "noscript", "head", "svg", "iframe"}
+    BLOCK_TAGS = {"p", "div", "section", "article", "tr", "blockquote", "pre", "hr", "br"}
+    HEADING_LEVELS = {"h1": "#", "h2": "##", "h3": "###", "h4": "####"}
 
-    def __init__(self) -> None:
+    def __init__(self, *, base_url: str = "", keep_links: bool = True) -> None:
         super().__init__(convert_charrefs=True)
+        self._base_url = base_url
+        self._keep_links = keep_links
         self._buf: list[str] = []
         self._skip_depth = 0
+        self._link_href: str | None = None
+        self._link_text: list[str] = []
+
+    def _emit(self, text: str) -> None:
+        if self._link_href is not None:
+            self._link_text.append(text)
+        else:
+            self._buf.append(text)
 
     def handle_starttag(self, tag: str, attrs: Any) -> None:
-        if tag.lower() in self.SKIP_TAGS:
+        t = tag.lower()
+        if t in self.SKIP_TAGS:
             self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+        if t == "a" and self._keep_links and self._link_href is None:
+            attr_map = dict(attrs or ())
+            href = (attr_map.get("href") or "").strip()
+            if href and not href.startswith(("#", "javascript:", "mailto:", "tel:")):
+                resolved = urljoin(self._base_url, href) if self._base_url else href
+                if resolved.startswith(("http://", "https://")):
+                    self._link_href = resolved
+                    self._link_text = []
+                    return
+        if t in self.HEADING_LEVELS:
+            self._emit(f"\n\n{self.HEADING_LEVELS[t]} ")
+        elif t == "li":
+            self._emit("\n- ")
+        elif t in ("td", "th"):
+            self._emit(" | ")
+        elif t in self.BLOCK_TAGS:
+            self._emit("\n")
 
     def handle_endtag(self, tag: str) -> None:
-        if tag.lower() in self.SKIP_TAGS and self._skip_depth > 0:
-            self._skip_depth -= 1
+        t = tag.lower()
+        if t in self.SKIP_TAGS:
+            if self._skip_depth > 0:
+                self._skip_depth -= 1
+            return
+        if self._skip_depth > 0:
+            return
+        if t == "a" and self._link_href is not None:
+            label = " ".join("".join(self._link_text).split()).strip()
+            href = self._link_href
+            self._link_href = None
+            self._link_text = []
+            if label and label != href:
+                self._buf.append(f"[{label}]({href})")
+            elif label:
+                self._buf.append(href)
+            return
+        if t in self.HEADING_LEVELS or t in self.BLOCK_TAGS:
+            self._emit("\n")
 
     def handle_data(self, data: str) -> None:
         if self._skip_depth == 0:
-            self._buf.append(data)
+            self._emit(data)
 
     def text(self) -> str:
+        if self._link_href is not None:
+            label = " ".join("".join(self._link_text).split()).strip()
+            if label:
+                self._buf.append(f"[{label}]({self._link_href})")
+            self._link_href = None
+            self._link_text = []
         joined = "".join(self._buf)
-        # Collapse whitespace runs (newlines preserved as single newlines).
-        joined = re.sub(r"[ \t\r\f\v]+", " ", joined)
+        # Collapse horizontal whitespace while preserving line structure.
+        lines = [re.sub(r"[ \t\r\f\v]+", " ", ln).strip() for ln in joined.splitlines()]
+        joined = "\n".join(lines)
         joined = re.sub(r"\n{3,}", "\n\n", joined)
         return joined.strip()
+
+
+def _decode_response_bytes(raw: bytes, content_type: str, fallback_encoding: str | None) -> str:
+    m = re.search(r"charset=([A-Za-z0-9._-]+)", content_type or "", re.I)
+    encodings: list[str] = []
+    if m:
+        encodings.append(m.group(1).strip())
+    if fallback_encoding:
+        encodings.append(fallback_encoding)
+    encodings.extend(["utf-8", "gb18030", "latin-1"])
+    seen: set[str] = set()
+    for enc in encodings:
+        low = enc.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        try:
+            return raw.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+async def _fetch_with_limits(
+    url: str,
+    *,
+    timeout: float,
+    max_bytes: int = MAX_DOWNLOAD_BYTES,
+) -> tuple[int, str, str, str, bool]:
+    """Fetch `url` with redirect SSRF guard, 1 transient retry, and hard byte cap.
+
+    Returns (status_code, final_url, content_type, decoded_body, bytes_truncated).
+    """
+    async def _guard_redirect(request: httpx.Request) -> None:
+        err = check_ssrf_url(str(request.url))
+        if err is not None:
+            raise httpx.RequestError(f"Blocked redirect target: {err}", request=request)
+
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            async with httpx.AsyncClient(
+                follow_redirects=True,
+                timeout=timeout,
+                headers=DEFAULT_HEADERS,
+                event_hooks={"request": [_guard_redirect]},
+            ) as client:
+                async with client.stream("GET", url) as response:
+                    chunks: list[bytes] = []
+                    total = 0
+                    truncated = False
+                    async for chunk in response.aiter_bytes():
+                        if not chunk:
+                            continue
+                        remaining = max_bytes - total
+                        if len(chunk) > remaining:
+                            chunks.append(chunk[:remaining])
+                            total += remaining
+                            truncated = True
+                            break
+                        chunks.append(chunk)
+                        total += len(chunk)
+                    raw = b"".join(chunks)
+                    ct = response.headers.get("content-type", "").lower()
+                    body = _decode_response_bytes(raw, ct, response.encoding)
+                    return response.status_code, str(response.url), ct, body, truncated
+        except (httpx.ConnectError, httpx.ReadTimeout, httpx.RemoteProtocolError, httpx.ConnectTimeout) as exc:
+            last_exc = exc
+            if attempt == 0:
+                await asyncio.sleep(0.8)
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
 
 
 class WebFetchTool(Tool):
@@ -166,10 +336,11 @@ class WebFetchTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Fetch a URL and return the page text (HTML stripped to readable "
-            "content; JSON / plain text returned as-is). Use for reading docs, "
-            "API reference pages, or any web resource. Output capped at "
-            f"~{MAX_OUTPUT_CHARS} characters."
+            "Fetch a URL and return readable Markdown (preserving absolute links) "
+            "or plain text. Use for reading specific web pages, docs, or API "
+            "references -- use `web_search` instead for searching the web. "
+            f"Download capped at {MAX_DOWNLOAD_BYTES // (1024 * 1024)}MB, "
+            f"output capped at ~{MAX_OUTPUT_CHARS} characters."
         )
 
     @property
@@ -178,6 +349,11 @@ class WebFetchTool(Tool):
             "type": "object",
             "properties": {
                 "url": {"type": "string", "description": "Absolute URL (http/https)."},
+                "format": {
+                    "type": "string",
+                    "enum": ["markdown", "text", "raw"],
+                    "description": "Output format for HTML pages: 'markdown' (default, keeps links & headings), 'text' (plain text), or 'raw' (unstripped).",
+                },
                 "timeout_seconds": {
                     "type": "number",
                     "description": f"Request timeout. Default {DEFAULT_TIMEOUT_SECONDS}s.",
@@ -198,39 +374,50 @@ class WebFetchTool(Tool):
         if denial is not None:
             return ToolResult(output=f"Permission denied: {denial}", is_error=True)
         timeout = float(params.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS)
-
-        async def _guard_redirect(request: httpx.Request) -> None:
-            err = check_ssrf_url(str(request.url))
-            if err is not None:
-                raise httpx.RequestError(f"Blocked redirect target: {err}", request=request)
+        fmt = str(params.get("format") or "markdown").strip().lower()
+        if fmt not in ("markdown", "text", "raw"):
+            fmt = "markdown"
 
         try:
-            async with httpx.AsyncClient(
-                follow_redirects=True,
-                timeout=timeout,
-                headers={"User-Agent": USER_AGENT},
-                event_hooks={"request": [_guard_redirect]},
-            ) as client:
-                response = await client.get(url)
+            status_code, final_url, ct, raw_body, bytes_truncated = await _fetch_with_limits(
+                url, timeout=timeout,
+            )
         except httpx.TimeoutException:
             return ToolResult(output=f"Error: timeout after {timeout}s fetching {url}", is_error=True)
         except httpx.HTTPError as exc:
             return ToolResult(output=f"Error: {type(exc).__name__}: {exc}", is_error=True)
 
-        ct = response.headers.get("content-type", "").lower()
-        body = response.text
-
-        if "html" in ct:
-            extractor = _TextExtractor()
+        body = raw_body
+        if "html" in ct and fmt != "raw":
+            extractor = _TextExtractor(base_url=final_url or url, keep_links=(fmt == "markdown"))
             try:
-                extractor.feed(body)
+                extractor.feed(raw_body)
             except Exception:
                 pass
-            body = extractor.text() or body
+            extracted = extractor.text()
+            if extracted:
+                body = extracted
+
+        # Detect anti-bot / CAPTCHA pages so obfuscated HTML/JS doesn't pollute context.
+        if "html" in ct:
+            gate = detect_bot_challenge(status_code, body, raw_body)
+            if gate is not None:
+                return ToolResult(
+                    output=(
+                        f"[{status_code}] {final_url or url}\n"
+                        f"Error: page is {gate}. Do not retry the same endpoint; "
+                        "use `web_search` or try an alternative authoritative source."
+                    ),
+                    is_error=True,
+                )
 
         if len(body) > MAX_OUTPUT_CHARS:
             body = body[:MAX_OUTPUT_CHARS] + f"\n... (truncated; full size {len(body)} chars)"
 
-        header = f"[{response.status_code}] {url}\nContent-Type: {ct or '?'}\n\n"
-        is_error = response.status_code >= 400
+        notes: list[str] = []
+        if bytes_truncated:
+            notes.append(f"response download capped at {MAX_DOWNLOAD_BYTES // (1024 * 1024)}MB")
+        note_line = f"Note: {'; '.join(notes)}\n" if notes else ""
+        header = f"[{status_code}] {final_url or url}\nContent-Type: {ct or '?'}\n{note_line}\n"
+        is_error = status_code >= 400
         return ToolResult(output=header + body, is_error=is_error)

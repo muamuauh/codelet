@@ -42,7 +42,7 @@ class SurfaceSpec:
     protected_tools: frozenset[str] = field(default_factory=lambda: frozenset({
         "create_tool", "create_plugin_pack", "experience",
         "bash", "read_file", "write_file", "edit_file",
-        "glob", "grep", "task", "skill", "todo_write", "web_fetch", "install_skill",
+        "glob", "grep", "task", "skill", "todo_write", "web_fetch", "web_search", "install_skill",
     }))
 
 

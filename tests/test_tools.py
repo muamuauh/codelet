@@ -16,11 +16,11 @@ from codelet.tools.grep_tool import GrepTool
 
 # ---------- Registry ----------
 
-def test_default_registry_has_seven_tools():
+def test_default_registry_has_eight_tools():
     reg = ToolRegistry.default()
     expected = {
         "bash", "read_file", "write_file", "edit_file",
-        "glob", "grep", "web_fetch",
+        "glob", "grep", "web_fetch", "web_search",
     }
     assert set(reg.names()) == expected
 
@@ -28,7 +28,7 @@ def test_default_registry_has_seven_tools():
 def test_api_schemas_match_tools():
     reg = ToolRegistry.default()
     schemas = reg.api_schemas()
-    assert len(schemas) == 7
+    assert len(schemas) == 8
     for s in schemas:
         assert {"name", "description", "input_schema"} <= s.keys()
 

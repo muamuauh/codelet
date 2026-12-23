@@ -133,9 +133,10 @@ class ToolRegistry:
         from .glob_tool import GlobTool
         from .grep_tool import GrepTool
         from .web_fetch import WebFetchTool
+        from .web_search import WebSearchTool
 
         registry = cls()
         for tool_cls in (BashTool, FileReadTool, FileWriteTool, FileEditTool,
-                         GlobTool, GrepTool, WebFetchTool):
+                         GlobTool, GrepTool, WebFetchTool, WebSearchTool):
             registry.register(tool_cls())
         return registry

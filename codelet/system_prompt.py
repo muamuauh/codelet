@@ -42,7 +42,9 @@ You have access to the following tools:
    calls in one turn run in parallel.
 8. To install a Skill from a GitHub URL, call `install_skill` directly instead
    of scraping GitHub HTML with `web_fetch`. To create a new Skill from a user
-   description, load the `skill-creator` skill via `skill` first.
+   description, load the `skill-creator` skill via `skill` first. For web research,
+   use `web_search` (batching independent queries in parallel) instead of scraping
+   search-engine HTML pages with `web_fetch` or `bash curl`.
 9. Keep tool outputs lean to preserve context: use `read_file` (with `offset`/`limit`
    for large files), `grep`, and `glob` instead of dumping entire files via `bash`,
    and filter verbose shell outputs (e.g. `-q`, `--stat`, `Select-Object -First/-Last`).
