@@ -399,3 +399,117 @@ def test_web_search_settings_api_secure_persistence_and_test(tmp_path: Path, mon
     assert "docs.python.org" in rep["preview"]
     # Confirm unsaved key was NOT written to store
     assert default_store().get("web_search:exa_api_key") is None
+
+    # Save DeepSeek Search API key and verify encrypted persistence
+    ds_secret = "sk-deepseek-search-test-8888"
+    r_ds = client.post(
+        "/api/settings/web-search",
+        json={"provider": "deepseek", "keys": {"deepseek_api_key": ds_secret}},
+    )
+    assert r_ds.status_code == 200
+    ws_ds = r_ds.json()["web_search"]
+    assert ws_ds["provider"] == "deepseek"
+    assert ws_ds["keys"]["deepseek_api_key"]["configured"] is True
+    assert ds_secret not in settings_file.read_text(encoding="utf-8")
+    assert default_store().get("web_search:deepseek_api_key") == ds_secret
+
+
+# ── 5. DeepSeek standalone Search & Fetch APIs ──────────────────────────────
+
+def test_deepseek_search_backend_rerank_and_long_summary(monkeypatch) -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["auth"] = request.headers.get("authorization")
+        captured["body"] = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "rerank_score": 1.2,
+                        "title": "Lower Ranked Page",
+                        "url": "https://example.org/low",
+                        "snippet": "short low snippet",
+                        "summary": "lower summary text",
+                    },
+                    {
+                        "rerank_score": 2.85,
+                        "title": "Chongqing Official Notice 2026",
+                        "url": "https://rlsbj.cq.gov.cn/zwgk/2026_notice.html",
+                        "snippet": "short snippet",
+                        "summary": "Detailed model-oriented summary: " + ("2026 base confirmed. " * 20),
+                    },
+                ]
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    orig_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        ws_mod.httpx,
+        "AsyncClient",
+        lambda **kw: orig_client(transport=transport, **{k: v for k, v in kw.items() if k != "transport"}),
+    )
+    monkeypatch.setenv("DEEPSEEK_SEARCH_API_KEY", "sk-ds-search-1234")
+
+    res = asyncio.run(
+        WebSearchTool().aexecute(
+            {
+                "query": "chongqing social security 2026",
+                "provider": "deepseek",
+                "allowed_domains": ["cq.gov.cn"],
+            }
+        )
+    )
+    assert not res.is_error
+    assert captured["url"] == "https://api.deepseek.com/v1/tools/search"
+    assert captured["auth"] == "Bearer sk-ds-search-1234"
+    assert "site:cq.gov.cn" in captured["body"]["query"]
+    assert captured["body"]["ori_question"] == "chongqing social security 2026"
+    assert "via deepseek" in res.output
+    assert "Chongqing Official Notice 2026" in res.output
+    assert "Detailed model-oriented summary:" in res.output
+    assert "example.org" not in res.output
+
+
+def test_web_fetch_deepseek_cloud_fallback_on_antibot_and_http_error(monkeypatch) -> None:
+    ds_calls: list[tuple[str, str]] = []
+
+    async def fake_ds_fetch(url: str, *, api_key: str, timeout: float):
+        ds_calls.append((url, api_key))
+        return "Official Policy Page", "Clean Markdown content extracted by DeepSeek Fetch API."
+
+    monkeypatch.setattr(wf_mod, "check_ssrf_url", lambda url: None)
+    monkeypatch.setattr(wf_mod, "_check_blocked_domain", lambda url: None)
+    monkeypatch.setattr(wf_mod, "_resolve_deepseek_fetch_key", lambda: "sk-ds-fetch-key")
+    monkeypatch.setattr(wf_mod, "_fetch_via_deepseek", fake_ds_fetch)
+
+    # 1) Local fetch hits Cloudflare / CAPTCHA challenge -> seamlessly falls back to DeepSeek Fetch
+    async def fake_bot_gate(url, *, timeout, max_bytes=wf_mod.MAX_DOWNLOAD_BYTES):
+        return 403, url, "text/html", "<html><body>Just a moment... Checking your browser before accessing</body></html>", False
+
+    monkeypatch.setattr(wf_mod, "_fetch_with_limits", fake_bot_gate)
+    res1 = asyncio.run(WebFetchTool().aexecute({"url": "https://gov.example.cn/policy"}))
+    assert not res1.is_error
+    assert "DeepSeek Fetch API fallback" in res1.output
+    assert "# Official Policy Page" in res1.output
+    assert "Clean Markdown content extracted by DeepSeek Fetch API." in res1.output
+    assert len(ds_calls) == 1
+
+    # 2) Local fetch raises ConnectError -> falls back to DeepSeek Fetch
+    async def fake_conn_err(url, *, timeout, max_bytes=wf_mod.MAX_DOWNLOAD_BYTES):
+        raise httpx.ConnectError("connection reset")
+
+    monkeypatch.setattr(wf_mod, "_fetch_with_limits", fake_conn_err)
+    res2 = asyncio.run(WebFetchTool().aexecute({"url": "https://gov.example.cn/policy2"}))
+    assert not res2.is_error
+    assert "DeepSeek Fetch API fallback" in res2.output
+    assert len(ds_calls) == 2
+
+    # 3) Blocked domain must NEVER reach DeepSeek Fetch API
+    monkeypatch.setattr(wf_mod, "_check_blocked_domain", lambda url: "blocked domain 'evil.test'")
+    res3 = asyncio.run(WebFetchTool().aexecute({"url": "https://evil.test/secret"}))
+    assert res3.is_error
+    assert len(ds_calls) == 2

@@ -352,6 +352,48 @@ def _is_fetch_summarize_enabled() -> bool:
         return True
 
 
+def _resolve_deepseek_fetch_key() -> str:
+    try:
+        from .web_search import resolve_deepseek_search_key
+        return resolve_deepseek_search_key()
+    except Exception:
+        return ""
+
+
+async def _fetch_via_deepseek(url: str, *, api_key: str, timeout: float) -> tuple[str, str] | None:
+    """Fallback to DeepSeek Fetch API (`POST https://api.deepseek.com/v1/tools/fetch`).
+
+    Returns `(title, markdown_content)` on success or None if unavailable/empty.
+    """
+    if not api_key or len(url) > 8192:
+        return None
+    parsed = urlparse(url)
+    if parsed.username or parsed.password:
+        return None
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=timeout) as client:
+            resp = await client.post(
+                "https://api.deepseek.com/v1/tools/fetch",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={"url": url},
+            )
+            if resp.status_code != 200:
+                return None
+            payload = resp.json()
+            if not isinstance(payload, dict):
+                return None
+            content = str(payload.get("content") or "").strip()
+            if not content:
+                return None
+            title = str(payload.get("title") or "").strip()
+            return title, content
+    except Exception:
+        return None
+
+
 class WebFetchTool(Tool):
     read_only = True
 
@@ -425,46 +467,84 @@ class WebFetchTool(Tool):
             fmt = "markdown"
         prompt = str(params.get("prompt") or "").strip()
 
+        notes: list[str] = []
+        status_code = 0
+        final_url = url
+        ct = ""
+        raw_body = ""
+        bytes_truncated = False
+        body = ""
+        local_error: str | None = None
+        gate_error: str | None = None
+
         try:
             status_code, final_url, ct, raw_body, bytes_truncated = await _fetch_with_limits(
                 url, timeout=timeout,
             )
         except httpx.TimeoutException:
-            return ToolResult(output=f"Error: timeout after {timeout}s fetching {url}", is_error=True)
+            local_error = f"Error: timeout after {timeout}s fetching {url}"
         except httpx.HTTPError as exc:
-            return ToolResult(output=f"Error: {type(exc).__name__}: {exc}", is_error=True)
+            local_error = f"Error: {type(exc).__name__}: {exc}"
 
-        # Also enforce blocked_domains against the post-redirect final URL.
-        final_denial = _check_blocked_domain(final_url or url)
-        if final_denial is not None:
-            return ToolResult(output=f"Permission denied: {final_denial}", is_error=True)
+        if local_error is None:
+            # Also enforce blocked_domains against the post-redirect final URL.
+            final_denial = _check_blocked_domain(final_url or url)
+            if final_denial is not None:
+                return ToolResult(output=f"Permission denied: {final_denial}", is_error=True)
 
-        body = raw_body
-        if "html" in ct and fmt != "raw":
-            extractor = _TextExtractor(base_url=final_url or url, keep_links=(fmt == "markdown"))
-            try:
-                extractor.feed(raw_body)
-            except Exception:
-                pass
-            extracted = extractor.text()
-            if extracted:
-                body = extracted
+            body = raw_body
+            if "html" in ct and fmt != "raw":
+                extractor = _TextExtractor(base_url=final_url or url, keep_links=(fmt == "markdown"))
+                try:
+                    extractor.feed(raw_body)
+                except Exception:
+                    pass
+                extracted = extractor.text()
+                if extracted:
+                    body = extracted
 
-        # Detect anti-bot / CAPTCHA pages so obfuscated HTML/JS doesn't pollute context.
-        if "html" in ct:
-            gate = detect_bot_challenge(status_code, body, raw_body)
-            if gate is not None:
-                return ToolResult(
-                    output=(
-                        f"[{status_code}] {final_url or url}\n"
-                        f"Error: page is {gate}. Do not retry the same endpoint; "
-                        "use `web_search` or try an alternative authoritative source."
-                    ),
-                    is_error=True,
-                )
+            # Detect anti-bot / CAPTCHA pages so obfuscated HTML/JS doesn't pollute context.
+            if "html" in ct:
+                gate_error = detect_bot_challenge(status_code, body, raw_body)
 
-        notes: list[str] = []
-        if bytes_truncated:
+        # Cloud fallback via DeepSeek Fetch API when local direct fetch fails, hits anti-bot/403/429/503,
+        # or receives an empty JS/SPA shell (only when fmt != 'raw' and DeepSeek Search API key is configured).
+        need_ds_fallback = fmt != "raw" and (
+            local_error is not None
+            or gate_error is not None
+            or status_code in (403, 429, 503)
+            or (status_code == 200 and "html" in ct and len(body.strip()) < 160)
+        )
+        used_ds_fallback = False
+        if need_ds_fallback:
+            ds_key = _resolve_deepseek_fetch_key()
+            if ds_key:
+                ds_res = await _fetch_via_deepseek(final_url or url, api_key=ds_key, timeout=timeout)
+                if ds_res is not None:
+                    ds_title, ds_md = ds_res
+                    body = f"# {ds_title}\n\n{ds_md}" if (ds_title and not ds_md.lstrip().startswith("#")) else ds_md
+                    status_code = 200
+                    ct = "text/markdown"
+                    local_error = None
+                    gate_error = None
+                    bytes_truncated = False
+                    used_ds_fallback = True
+                    notes.append("fetched via DeepSeek Fetch API fallback")
+
+        if local_error is not None:
+            return ToolResult(output=local_error, is_error=True)
+
+        if gate_error is not None:
+            return ToolResult(
+                output=(
+                    f"[{status_code}] {final_url or url}\n"
+                    f"Error: page is {gate_error}. Do not retry the same endpoint; "
+                    "use `web_search` or try an alternative authoritative source."
+                ),
+                is_error=True,
+            )
+
+        if bytes_truncated and not used_ds_fallback:
             notes.append(f"response download capped at {MAX_DOWNLOAD_BYTES // (1024 * 1024)}MB")
 
         # Claude Code-style lightweight model extraction when `prompt` is given on long pages.

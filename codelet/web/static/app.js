@@ -9497,6 +9497,7 @@ $("st-sbx-test")?.addEventListener("click", async () => {
 
 // ---------- Web Search & WebFetch Settings ----------
 const _WS_KEY_META = {
+  deepseek_api_key: { label: "DeepSeek", placeholder: "粘贴 DeepSeek API Key（同时支持搜索与反爬抓取兜底）" },
   bocha_api_key: { label: "博查 Bocha", placeholder: "粘贴 Bocha API Key（留空保持不变）" },
   tavily_api_key: { label: "Tavily", placeholder: "粘贴 Tavily API Key（留空保持不变）" },
   perplexity_api_key: { label: "Perplexity", placeholder: "粘贴 Perplexity API Key（留空保持不变）" },
@@ -9650,6 +9651,7 @@ $("st-ws-key-engine")?.addEventListener("change", _syncWebSearchKeyField);
 $("st-ws-provider")?.addEventListener("change", () => {
   const p = $("st-ws-provider")?.value || "";
   const map = {
+    deepseek: "deepseek_api_key",
     bocha: "bocha_api_key",
     tavily: "tavily_api_key",
     perplexity: "perplexity_api_key",

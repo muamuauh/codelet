@@ -44,10 +44,12 @@ DEFAULT_MAX_RESULTS = 6
 MAX_RESULTS_CAP = 12
 DEFAULT_TIMEOUT_SECONDS = 15.0
 MAX_SNIPPET_CHARS = 320
+MAX_DEEPSEEK_SUMMARY_CHARS = 700
 
 # Ordered tuple of supported providers (used by schema, settings UI, and server validation).
 WEB_SEARCH_PROVIDERS: tuple[str, ...] = (
     "auto",
+    "deepseek",
     "bocha",
     "tavily",
     "perplexity",
@@ -64,6 +66,7 @@ WEB_SEARCH_PROVIDERS: tuple[str, ...] = (
 
 # (provider_id, config_field_name, env_var_name)
 WEB_SEARCH_SECRET_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("deepseek", "deepseek_api_key", "DEEPSEEK_SEARCH_API_KEY"),
     ("bocha", "bocha_api_key", "BOCHA_API_KEY"),
     ("tavily", "tavily_api_key", "TAVILY_API_KEY"),
     ("perplexity", "perplexity_api_key", "PERPLEXITY_API_KEY"),
@@ -75,7 +78,7 @@ WEB_SEARCH_SECRET_SPECS: tuple[tuple[str, str, str], ...] = (
 WEB_SEARCH_SECRET_KEYS: tuple[str, ...] = tuple(k for _, k, _ in WEB_SEARCH_SECRET_SPECS)
 
 _API_PROVIDER_ORDER: tuple[str, ...] = (
-    "bocha", "tavily", "perplexity", "exa", "serper", "brave", "searxng",
+    "deepseek", "bocha", "tavily", "perplexity", "exa", "serper", "brave", "searxng",
 )
 _FALLBACK_PROVIDER_ORDER: tuple[str, ...] = (
     "exa_free", "ddg", "yahoo_jp", "yahoo", "so360",
@@ -252,6 +255,12 @@ def _resolve_credential(env_name: str, cfg: dict[str, Any], cfg_key: str) -> str
     return _resolve_credential_with_source(env_name, cfg, cfg_key)[0]
 
 
+def resolve_deepseek_search_key(cfg: dict[str, Any] | None = None) -> str:
+    """Resolve DeepSeek Search/Fetch API key from env, settings, or secret_store."""
+    c = normalize_web_search_config(cfg) if cfg is not None else _load_web_search_settings()
+    return _resolve_credential("DEEPSEEK_SEARCH_API_KEY", c, "deepseek_api_key")
+
+
 def web_search_settings_view(raw_cfg: Any = None) -> dict[str, Any]:
     """Build a UI-safe settings view (secret keys are masked, never exposed)."""
     cfg = normalize_web_search_config(raw_cfg)
@@ -345,7 +354,7 @@ def _query_with_domain_hints(
     return q
 
 
-def _dedupe_hits(hits: list[SearchHit], limit: int) -> list[SearchHit]:
+def _dedupe_hits(hits: list[SearchHit], limit: int, *, snippet_limit: int = MAX_SNIPPET_CHARS) -> list[SearchHit]:
     seen: set[str] = set()
     out: list[SearchHit] = []
     for h in hits:
@@ -357,7 +366,7 @@ def _dedupe_hits(hits: list[SearchHit], limit: int) -> list[SearchHit]:
         if key in seen:
             continue
         seen.add(key)
-        out.append(SearchHit(title=title, url=url, snippet=_clean_text(h.snippet)))
+        out.append(SearchHit(title=title, url=url, snippet=_clean_text(h.snippet, limit=snippet_limit)))
         if len(out) >= limit:
             break
     return out
@@ -384,6 +393,54 @@ def _filter_hits_by_domains(
 
 
 # ── API providers ────────────────────────────────────────────────────────────
+
+async def _search_deepseek(
+    client: httpx.AsyncClient,
+    query: str,
+    max_results: int,
+    api_key: str,
+    *,
+    ori_question: str = "",
+) -> tuple[list[SearchHit], str]:
+    """DeepSeek standalone Search API (`POST https://api.deepseek.com/v1/tools/search`)."""
+    body: dict[str, Any] = {
+        "query": query,
+        "count": max(1, min(50, int(max_results))),
+        "need_content": False,
+    }
+    if ori_question:
+        body["ori_question"] = ori_question[:2000]
+    resp = await client.post(
+        "https://api.deepseek.com/v1/tools/search",
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        json=body,
+    )
+    resp.raise_for_status()
+    payload = resp.json()
+    results = payload.get("results") or [] if isinstance(payload, dict) else []
+    # Keep results ordered by descending rerank_score when provided.
+    scored: list[tuple[float, int, dict[str, Any]]] = []
+    for idx, item in enumerate(results):
+        if not isinstance(item, dict):
+            continue
+        try:
+            score = float(item.get("rerank_score") or 0.0)
+        except (TypeError, ValueError):
+            score = 0.0
+        scored.append((score, -idx, item))
+    scored.sort(reverse=True)
+
+    hits: list[SearchHit] = []
+    for _, _, r in scored:
+        url = str(r.get("url") or "").strip()
+        if not url:
+            continue
+        title = str(r.get("title") or "").strip() or (urlparse(url).hostname or url)
+        # Prefer model-oriented `summary` (600-800 chars) over short UI `snippet`.
+        snippet = str(r.get("summary") or r.get("snippet") or r.get("content") or "")
+        hits.append(SearchHit(title=title, url=url, snippet=snippet))
+    return _dedupe_hits(hits, max_results, snippet_limit=MAX_DEEPSEEK_SUMMARY_CHARS), ""
+
 
 async def _search_bocha(
     client: httpx.AsyncClient, query: str, max_results: int, api_key: str,
@@ -930,7 +987,7 @@ class WebSearchTool(Tool):
             "Search the web and return structured results (title, full URL, snippet). "
             "ALWAYS prefer `web_search` over scraping search engines with `web_fetch`. "
             "Supports `domain` / `allowed_domains` / `blocked_domains` filtering and "
-            "automatically uses configured search APIs (Bocha/Tavily/Perplexity/Exa/"
+            "automatically uses configured search APIs (DeepSeek/Bocha/Tavily/Perplexity/Exa/"
             "Serper/Brave/SearXNG) or falls back across zero-key engines (Exa MCP, DDG, Yahoo, 360)."
         )
 
@@ -1041,7 +1098,15 @@ class WebSearchTool(Tool):
         async with httpx.AsyncClient(follow_redirects=True, timeout=timeout) as client:
             for prov in candidates:
                 try:
-                    if prov == "bocha":
+                    if prov == "deepseek":
+                        if not api_creds["deepseek"]:
+                            errors.append("deepseek: DEEPSEEK_SEARCH_API_KEY not configured")
+                            continue
+                        hits, answer = await _search_deepseek(
+                            client, hinted_query, fetch_limit, api_creds["deepseek"],
+                            ori_question=raw_query,
+                        )
+                    elif prov == "bocha":
                         if not api_creds["bocha"]:
                             errors.append("bocha: BOCHA_API_KEY not configured")
                             continue
@@ -1111,7 +1176,7 @@ class WebSearchTool(Tool):
             ToolResult(
                 output=(
                     f"Error: web_search failed across all tried backends ({summary_err}). "
-                    "Tip: configure a dedicated search API key (Bocha, Tavily, Perplexity, "
+                    "Tip: configure a dedicated search API key (DeepSeek, Bocha, Tavily, Perplexity, "
                     "Exa, Serper, Brave, or SearXNG) in Settings -> Web Search."
                 ),
                 is_error=True,
