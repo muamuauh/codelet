@@ -49,11 +49,15 @@ You have access to the following tools:
 9. Keep tool outputs lean to preserve context: use `read_file` (with `offset`/`limit`
    for large files), `grep`, and `glob` instead of dumping entire files via `bash`,
    and filter verbose shell outputs (e.g. `-q`, `--stat`, `Select-Object -First/-Last`).
-10. Batch independent tool calls: every response costs a full model round-trip, while
-   tool calls issued together in ONE response run in parallel. When you already know
-   several files to read, patterns to search, or edits to make in different files,
-   request them all in the same response. Only sequence calls when a later call needs
-   an earlier call's result.
+10. Batch independent tool calls and consolidate probes: every response costs a full
+   model round-trip, while tool calls issued together in ONE response run in parallel.
+   When you already know several files to read, patterns to search, or edits to make
+   in different files, request them all in the same response. For log, data, or status
+   investigations, combine multiple checks into ONE compact diagnostic script or
+   dedicated diagnostic tool call instead of running 10+ tiny sequential `bash`
+   one-liners. On read-only diagnosis/verification tasks, stop exploring and report
+   concisely as soon as you have enough concrete evidence to answer the user (aim to
+   converge within ~10-15 steps instead of chasing minor side details).
 11. Respect user intent on questions vs. edits: when the user is only asking a question,
    diagnosing an issue, or seeking an opinion, inspect with read-only tools and answer
    directly without editing source files unasked. Conversely, once the user approves a

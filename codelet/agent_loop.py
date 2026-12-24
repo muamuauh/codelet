@@ -391,6 +391,8 @@ class AgentLoop:
         # Optional System-1 fast decision client (e.g. TypeSafe Jev).
         self.decision_client: Any = None
         self._turn_effort_override: str | None = None
+        self._step_effort_override: str | None = None
+        self._readonly_probe_rounds: int = 0
         # Duplicate read_file dedup cache: (resolved_path, offset, limit) -> (mtime_ns, size, call ID, digest)
         self._read_file_cache: dict[tuple[str, int, int], tuple[int, int, str, bytes]] = {}
         # Autonomy & Proactivity runtimes (all gated by self.config.autonomy toggles)
@@ -647,6 +649,8 @@ class AgentLoop:
         # Optional System-1 (Jev) dynamic reasoning_effort routing for this turn
         # (never switches the main model mid-session, preserving KV cache).
         self._turn_effort_override = None
+        self._step_effort_override = None
+        self._readonly_probe_rounds = 0
         dc = self.decision_client
         if (
             dc is not None
@@ -854,9 +858,18 @@ class AgentLoop:
             auto_cfg = getattr(self.config, "autonomy", None)
             enable_stuck = bool(auto_cfg is not None and auto_cfg.stuck_detector_enabled)
             enable_mid_nudge = bool(auto_cfg is not None and auto_cfg.mid_turn_nudge_enabled)
+            batch_size = len(response.tool_calls)
+            round_had_progress = False
+            round_had_error = False
+            round_all_probes = batch_size > 0
+            _probe_tool_names = frozenset({"read_file", "grep", "glob", "bash", "web_search", "web_fetch"})
             for tc, tr in zip(response.tool_calls, tool_results):
                 self.last_turn_tool_calls += 1
                 is_err = bool(tr.get("is_error"))
+                if is_err:
+                    round_had_error = True
+                if tc.name not in _probe_tool_names:
+                    round_all_probes = False
                 is_progress = False
                 if not is_err and tc.name in ("write_file", "edit_file", "create_tool", "skill_manage"):
                     p = str((tc.input or {}).get("path") or (tc.input or {}).get("name") or "").strip()
@@ -870,6 +883,8 @@ class AgentLoop:
                     called_todo_this_round = True
                 elif not is_err and tc.name in ("bash", "task"):
                     did_work_this_round = True
+                if is_progress:
+                    round_had_progress = True
                 check_label = _verification_check_label(tc.name, tc.input)
                 if check_label:
                     self.last_ran_tests = True
@@ -890,10 +905,11 @@ class AgentLoop:
                         enable_stuck=enable_stuck,
                         enable_periodic_nudge=enable_mid_nudge,
                         output_text=str(tr.get("content") or ""),
+                        batch_size=batch_size,
                     )
                     if hit is not None:
                         stuck_directive = hit["directive"]
-                        is_drift = hit["kind"] == "periodic_reflection"
+                        is_drift = hit["kind"] in ("periodic_reflection", "serial_probe_loop")
                         self.autonomy_audit.record(
                             kind="mid_turn_nudge" if is_drift else "stuck",
                             tool=tc.name,
@@ -905,6 +921,19 @@ class AgentLoop:
                         )
                         icon = "🪞" if is_drift else "🧭"
                         self._sink.notice(f"{icon} {hit['reason']}，已自动注入换路反思提示", level="dim")
+
+            # Adaptive mid-turn step effort: during long pure read-only probe chains
+            # on non-Anthropic/non-Claude models (where changing reasoning_effort does
+            # not invalidate prefix KV cache), step down one notch (high->medium,
+            # medium->low) to avoid burning 5-15s of heavy reasoning per tiny probe.
+            # Immediately restore full base effort on any write, error, or reflection.
+            self._update_adaptive_step_effort(
+                auto_cfg=auto_cfg,
+                round_all_probes=round_all_probes,
+                round_had_progress=round_had_progress,
+                round_had_error=round_had_error,
+                had_intervention=stuck_directive is not None,
+            )
 
             # Live task-progress sync nudge (append-only on last tool_result -> zero cache cost):
             # if a multi-step todo list has open items and the model ran 3+ tool rounds without
@@ -2155,6 +2184,42 @@ class AgentLoop:
             return api_messages
         return self._inject_ephemeral_at(api_messages, self._ephemeral_user_idx(api_messages), note)
 
+    def _update_adaptive_step_effort(
+        self,
+        *,
+        auto_cfg: Any,
+        round_all_probes: bool,
+        round_had_progress: bool,
+        round_had_error: bool,
+        had_intervention: bool,
+    ) -> None:
+        """Step down reasoning_effort by one notch during extended pure read-only
+        probe chains on cache-safe (non-Anthropic/non-Claude) models, and restore
+        full base effort immediately on writes, errors, or stuck interventions."""
+        if auto_cfg is None or not getattr(auto_cfg, "adaptive_step_effort_enabled", True):
+            self._readonly_probe_rounds = 0
+            self._step_effort_override = None
+            return
+        prov_val = str(getattr(getattr(self.config, "provider", None), "value", "") or "").lower()
+        model_l = str(getattr(self.config, "model", "") or "").lower()
+        # Anthropic/Claude thinking budget changes invalidate prompt cache -> leave untouched.
+        if prov_val == "anthropic" or "claude" in model_l:
+            self._readonly_probe_rounds = 0
+            self._step_effort_override = None
+            return
+        if round_all_probes and not round_had_progress and not round_had_error and not had_intervention:
+            self._readonly_probe_rounds += 1
+        else:
+            self._readonly_probe_rounds = 0
+            self._step_effort_override = None
+            return
+        if self._readonly_probe_rounds >= 3:
+            base = str(self._turn_effort_override or getattr(self.config, "reasoning_effort", "auto") or "auto").strip().lower()
+            stepped = {"high": "medium", "medium": "low"}.get(base)
+            self._step_effort_override = stepped
+        else:
+            self._step_effort_override = None
+
     def _prepare_chat_request(self) -> tuple[dict[str, Any], dict[str, Any]]:
         """Build provider kwargs and cache-shape metadata on the event-loop thread."""
         schemas = sorted(
@@ -2183,7 +2248,11 @@ class AgentLoop:
             sig = inspect.signature(self.client.chat)
             has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
             accepts_reasoning = "on_reasoning" in sig.parameters or has_varkw
-            effort = self._turn_effort_override or getattr(self.config, "reasoning_effort", "auto")
+            effort = (
+                self._step_effort_override
+                or self._turn_effort_override
+                or getattr(self.config, "reasoning_effort", "auto")
+            )
             if effort and effort != "auto" and ("reasoning_effort" in sig.parameters or has_varkw):
                 kwargs["reasoning_effort"] = effort
             if self._cache_key and ("prompt_cache_key" in sig.parameters or has_varkw):

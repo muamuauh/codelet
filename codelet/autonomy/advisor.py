@@ -145,19 +145,29 @@ def _is_search_engine_scrape(tool_name: str, tool_input: dict[str, Any]) -> bool
     return False
 
 
+_SERIAL_PROBE_TOOLS = frozenset({"bash", "grep", "glob", "read_file"})
+
+
 class StuckDetector:
     """Detect repeated identical tool calls, consecutive tool failure loops,
-    search-engine scraping / anti-bot loops, and periodic long-horizon drift
-    within a turn (zero-cache-cost mid-turn nudges)."""
+    search-engine scraping / anti-bot loops, serial micro-probe loops, and
+    periodic long-horizon drift within a turn (zero-cache-cost mid-turn nudges)."""
 
-    def __init__(self, threshold: int = 3, nudge_interval: int = 12) -> None:
+    def __init__(
+        self,
+        threshold: int = 3,
+        nudge_interval: int = 12,
+        serial_probe_threshold: int = 6,
+    ) -> None:
         self.threshold = max(2, int(threshold or 3))
         self.nudge_interval = max(4, int(nudge_interval or 12))
+        self.serial_probe_threshold = max(3, int(serial_probe_threshold or 6))
         self._last_sig: str = ""
         self._same_sig_streak: int = 0
         self._error_streak: int = 0
         self._scrape_streak: int = 0
         self._anti_bot_streak: int = 0
+        self._serial_probe_streak: int = 0
         self._steps_since_progress: int = 0
         self._recent_errors: int = 0
         self._cooldown: int = 0
@@ -174,6 +184,7 @@ class StuckDetector:
         self._error_streak = 0
         self._scrape_streak = 0
         self._anti_bot_streak = 0
+        self._serial_probe_streak = 0
         self._steps_since_progress = 0
         self._recent_errors = 0
         self._cooldown = 0
@@ -190,6 +201,7 @@ class StuckDetector:
         enable_stuck: bool = True,
         enable_periodic_nudge: bool = False,
         output_text: str = "",
+        batch_size: int = 1,
     ) -> dict[str, str] | None:
         """Record one tool execution; return an intervention directive dict if stuck or drifting."""
         if self._cooldown > 0:
@@ -226,8 +238,13 @@ class StuckDetector:
         if is_progress and not is_error:
             self._steps_since_progress = 0
             self._recent_errors = 0
+            self._serial_probe_streak = 0
         else:
             self._steps_since_progress += 1
+            if batch_size == 1 and tool_name in _SERIAL_PROBE_TOOLS:
+                self._serial_probe_streak += 1
+            else:
+                self._serial_probe_streak = 0
 
         if self._cooldown > 0:
             return None
@@ -294,6 +311,7 @@ class StuckDetector:
             self.mid_turn_nudges += 1
             self._steps_since_progress = 0
             self._recent_errors = 0
+            self._serial_probe_streak = 0
             self._cooldown = 2
             err_note = f" (including {errs} error(s))" if errs else ""
             return {
@@ -303,6 +321,21 @@ class StuckDetector:
                     f"<mid_turn_reflection>Checkpoint after {steps} tool calls without a code/plan milestone{err_note}. "
                     "Briefly verify whether your current hypothesis is still on track: if you already have enough "
                     "evidence, act on the fix or report findings concisely; if you are spinning, change angle or ask the user.</mid_turn_reflection>"
+                ),
+            }
+
+        if enable_periodic_nudge and self._serial_probe_streak >= self.serial_probe_threshold:
+            streak = self._serial_probe_streak
+            self.mid_turn_nudges += 1
+            self._serial_probe_streak = 0
+            self._cooldown = 3
+            return {
+                "kind": "serial_probe_loop",
+                "reason": f"已连续 {streak} 步单工具串行探查（{tool_name}）",
+                "directive": (
+                    f"<efficiency_hint>You have run {streak} consecutive single-tool sequential probes without batching or converging. "
+                    "STOP running tiny one-by-one shell/grep probes: either combine remaining checks into ONE consolidated diagnostic script "
+                    "or parallel tool batch, or summarize your findings now if you already have enough evidence.</efficiency_hint>"
                 ),
             }
 

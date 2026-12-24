@@ -173,8 +173,9 @@ class AutonomyConfig:
     workspace_pulse_enabled: bool = False
     stuck_detector_enabled: bool = False
     stuck_repeat_threshold: int = 3
-    mid_turn_nudge_enabled: bool = False
+    mid_turn_nudge_enabled: bool = True
     mid_turn_nudge_interval: int = 12
+    adaptive_step_effort_enabled: bool = True
     inline_nudges_enabled: bool = False
 
     # Phase 3: Verify-Before-Finish, Background Goal Runs, Autonomy Audit
@@ -219,6 +220,7 @@ class AutonomyConfig:
             stuck_repeat_threshold=max(2, min(10, int(self.stuck_repeat_threshold or 3))),
             mid_turn_nudge_enabled=bool(self.mid_turn_nudge_enabled),
             mid_turn_nudge_interval=max(4, min(40, int(self.mid_turn_nudge_interval or 12))),
+            adaptive_step_effort_enabled=bool(self.adaptive_step_effort_enabled),
             inline_nudges_enabled=bool(self.inline_nudges_enabled),
             verify_before_finish_enabled=bool(self.verify_before_finish_enabled),
             verify_command=str(self.verify_command or "").strip(),
@@ -254,6 +256,7 @@ class AutonomyConfig:
             "stuck_repeat_threshold": c.stuck_repeat_threshold,
             "mid_turn_nudge_enabled": c.mid_turn_nudge_enabled,
             "mid_turn_nudge_interval": c.mid_turn_nudge_interval,
+            "adaptive_step_effort_enabled": c.adaptive_step_effort_enabled,
             "inline_nudges_enabled": c.inline_nudges_enabled,
             "verify_before_finish_enabled": c.verify_before_finish_enabled,
             "verify_command": c.verify_command,
@@ -278,7 +281,8 @@ class AutonomyConfig:
             "supervisor_enabled", "supervisor_allow_sandbox_retry", "supervisor_allow_plugin_confirm",
             "approval_memory_enabled", "auto_checkpoint_enabled",
             "proactive_suggestions_enabled", "workspace_pulse_enabled", "stuck_detector_enabled",
-            "mid_turn_nudge_enabled", "inline_nudges_enabled", "verify_before_finish_enabled", "goal_runs_enabled",
+            "mid_turn_nudge_enabled", "adaptive_step_effort_enabled", "inline_nudges_enabled",
+            "verify_before_finish_enabled", "goal_runs_enabled",
             "autonomy_audit_enabled", "auto_reflect_enabled", "watchers_enabled",
         )
         for k in bool_keys:

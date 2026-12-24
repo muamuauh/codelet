@@ -49,6 +49,69 @@ def test_stuck_detector_repeat_and_consecutive_errors():
     assert hit2 is not None and hit2["kind"] == "consecutive_errors"
 
 
+def test_stuck_detector_serial_probe_loop_and_parallel_reset():
+    sd = StuckDetector(threshold=5, nudge_interval=20, serial_probe_threshold=6)
+    # 5 sequential probes -> not yet triggered
+    for i in range(5):
+        assert sd.observe("bash", {"command": f"echo {i}"}, is_error=False, batch_size=1, enable_periodic_nudge=True) is None
+    # A parallel batch resets the serial streak
+    assert sd.observe("grep", {"pattern": "x"}, is_error=False, batch_size=2, enable_periodic_nudge=True) is None
+    # Now 6 consecutive single-tool probes trigger `serial_probe_loop`
+    for i in range(5):
+        assert sd.observe("bash", {"command": f"probe {i}"}, is_error=False, batch_size=1, enable_periodic_nudge=True) is None
+    hit = sd.observe("grep", {"pattern": "y"}, is_error=False, batch_size=1, enable_periodic_nudge=True)
+    assert hit is not None
+    assert hit["kind"] == "serial_probe_loop"
+    assert "<efficiency_hint>" in hit["directive"]
+    assert sd.mid_turn_nudges == 1
+
+
+def test_adaptive_step_effort_steps_down_and_protects_claude(tmp_path: Path):
+    from codelet.config import LLMProvider
+
+    # Non-Claude OpenAI-compat model with medium effort -> steps down to low after 3 probe rounds
+    cfg_ds = Config(
+        provider=LLMProvider.OPENAI,
+        model="deepseek/deepseek-v4.1-flash",
+        reasoning_effort="medium",
+        autonomy=AutonomyConfig(adaptive_step_effort_enabled=True),
+    )
+    loop_ds = AgentLoop(config=cfg_ds, client=_SugClient("ok"), workspace=tmp_path)
+    for _ in range(2):
+        loop_ds._update_adaptive_step_effort(
+            auto_cfg=cfg_ds.autonomy, round_all_probes=True,
+            round_had_progress=False, round_had_error=False, had_intervention=False,
+        )
+        assert loop_ds._step_effort_override is None
+    loop_ds._update_adaptive_step_effort(
+        auto_cfg=cfg_ds.autonomy, round_all_probes=True,
+        round_had_progress=False, round_had_error=False, had_intervention=False,
+    )
+    assert loop_ds._step_effort_override == "low"
+    # Restores immediately on progress or error or intervention
+    loop_ds._update_adaptive_step_effort(
+        auto_cfg=cfg_ds.autonomy, round_all_probes=True,
+        round_had_progress=False, round_had_error=True, had_intervention=False,
+    )
+    assert loop_ds._step_effort_override is None
+    assert loop_ds._readonly_probe_rounds == 0
+
+    # Anthropic/Claude model is never mutated mid-turn to protect prompt cache
+    cfg_cl = Config(
+        provider=LLMProvider.ANTHROPIC,
+        model="claude-sonnet-4-5",
+        reasoning_effort="high",
+        autonomy=AutonomyConfig(adaptive_step_effort_enabled=True),
+    )
+    loop_cl = AgentLoop(config=cfg_cl, client=_SugClient("ok"), workspace=tmp_path)
+    for _ in range(5):
+        loop_cl._update_adaptive_step_effort(
+            auto_cfg=cfg_cl.autonomy, round_all_probes=True,
+            round_had_progress=False, round_had_error=False, had_intervention=False,
+        )
+    assert loop_cl._step_effort_override is None
+
+
 def test_agent_loop_stuck_detector_injects_directive_when_enabled(tmp_path: Path):
     class _RepeatingClient(LLMClient):
         def __init__(self) -> None:
