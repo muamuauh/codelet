@@ -2412,7 +2412,9 @@ class AgentLoop:
             tool, tool_input, defer_confirm=(self._confirm_callback is not None)
         )
         if denial is not None:
-            self._sink.notice(denial.output, level="error")
+            # Keep denial details inside the collapsible tool-result card (which
+            # auto-expands on error) instead of also spamming a duplicate red
+            # chat banner at the bottom of the turn.
             self._emit_tool("tool_result", call.id, call.name, denial.output, True)
             return self._error_result(call.id, denial.output), "permission_denied", denial.output
 

@@ -67,7 +67,7 @@ def _implicit_read_roots() -> list[Path]:
         Path(__file__).resolve().parent,
     ]
     home = Path.home()
-    for sub in ("skills", "plans", "plugins", "experience", "memory"):
+    for sub in ("skills", "plans", "plugins", "plugin-data", "experience", "memory"):
         roots.append(home / ".codelet" / sub)
     return roots
 

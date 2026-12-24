@@ -222,10 +222,15 @@ def test_sandbox_implicitly_allows_reading_user_experience_and_memory(tmp_path: 
     sbx = SandboxConfig(mode="workspace-write")
     exp_dir = Path.home() / ".codelet" / "experience"
     mem_dir = Path.home() / ".codelet" / "memory"
+    pdata_dir = Path.home() / ".codelet" / "plugin-data" / "quant-ops"
     _, err_exp = check_path_access(exp_dir / "sample.md", mode="read", sandbox=sbx, workspace=tmp_path)
     _, err_mem = check_path_access(mem_dir / "note.md", mode="read", sandbox=sbx, workspace=tmp_path)
+    _, err_pdata_r = check_path_access(pdata_dir / "scheduler.json", mode="read", sandbox=sbx, workspace=tmp_path)
+    _, err_pdata_w = check_path_access(pdata_dir / "scheduler.json", mode="write", sandbox=sbx, workspace=tmp_path)
     assert err_exp is None
     assert err_mem is None
+    assert err_pdata_r is None
+    assert err_pdata_w is not None
     # Secrets inside ~/.codelet remain hard-blocked even for read.
     _, err_sec = check_path_access(Path.home() / ".codelet" / "secrets.dpapi.json", mode="read", sandbox=sbx, workspace=tmp_path)
     assert err_sec is not None
