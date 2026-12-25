@@ -383,8 +383,8 @@ function createWindow() {
 
   mainWindow = new BrowserWindow({
     ...bounds,
-    minWidth: 960,
-    minHeight: 620,
+    minWidth: 640,
+    minHeight: 540,
     show: false,
     title: "codelet",
     icon: resolveAsset(iconFile),
