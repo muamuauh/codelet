@@ -1871,6 +1871,7 @@ function render(ev) {
     case "workspace": return onWorkspace(ev);
     case "cleared":
       setCompactingState(false);
+      _lastEventSeq = 0;
       transcript.innerHTML = ""; current = null;
       transcript.classList?.toggle?.("is-bucketed", false);
       if (typeof clearNextStepSuggestions === "function") clearNextStepSuggestions();
@@ -1982,7 +1983,7 @@ function render(ev) {
       if (a.turnPolicy.read_only) {
         ensureTrace(a, { open: true, running: true });
         updateTraceSummary(a, { done: false });
-      } else if (a.trace) {
+      } else if (a.traceEl) {
         updateTraceSummary(a, { done: false });
       }
       return;
@@ -2065,7 +2066,7 @@ function render(ev) {
         }
       }
       updateTraceSummary(a, { done: false });
-      if (["write_file", "edit_file", "bash"].includes(ev.name) && activeInspectorTab === "changes" && $("app").classList.contains("insp-open")) {
+      if (["write_file", "edit_file", "bash", "task"].includes(ev.name) && activeInspectorTab === "changes" && $("app").classList.contains("insp-open")) {
         scheduleGitChangesRefresh();
       }
       if (atBottom()) scroll();
@@ -2107,6 +2108,7 @@ function render(ev) {
     case "permission_resolved": return onPermissionResolved(ev);
     case "resumed_delta": {
       if (typeof ev.latest_seq === "number") _lastEventSeq = ev.latest_seq;
+      if (typeof ev.busy === "boolean") setBusy(ev.busy);
       if (Array.isArray(ev.events)) {
         for (const item of ev.events) render(item);
       }
@@ -2884,7 +2886,10 @@ function dismissDrawer() {
 }
 $("drawer-shade").addEventListener("click", dismissDrawer);
 document.addEventListener("keydown", e => {
-  if (e.key === "Escape" && !$("activity").open && !document.querySelector(".modal:not(.hidden), .popover:not(.hidden)") && dismissDrawer()) {
+  const hasOverlay = document.querySelector(
+    ".modal:not(.hidden), .popover:not(.hidden), .tel-popover:not(.hidden), #slash-menu:not(.hidden), #plan-comment-pop:not(.hidden), #chat-search-bar:not(.hidden), #img-lightbox:not(.hidden), .remote-auth-modal:not(.hidden)"
+  );
+  if (e.key === "Escape" && !$("activity").open && !hasOverlay && dismissDrawer()) {
     e.preventDefault();
     e.stopImmediatePropagation();
   }
@@ -3935,6 +3940,7 @@ function renderPluginPanelData(ev) {
     wrap.appendChild(tools);
     const box = el("div", "pl-md-body md");
     box.innerHTML = renderMarkdown(ev.markdown);
+    wireCodeCopies(box);
     wrap.appendChild(box);
     pane.appendChild(wrap);
     renderedAny = true;
@@ -4012,8 +4018,7 @@ $("tp-refresh-btn")?.addEventListener("click", (e) => {
 $("tp-compact-btn")?.addEventListener("click", () => {
   if (isCompacting || busy || !activeSession) return;
   closeTelPopover();
-  if (typeof runCommand === "function") runCommand("/compact");
-  else send({ type: "message", text: "/compact", attachments: [] });
+  send({ type: "compact", focus: "" });
 });
 document.addEventListener("click", (e) => {
   const wrap = $("tel-wrap");
@@ -6389,6 +6394,7 @@ function renderLoadOlderBar() {
 
 function onResumed(ev) {
   setCompactingState(false);
+  _lastEventSeq = typeof ev.latest_seq === "number" ? ev.latest_seq : 0;
   resetHistoryDays();
   transcript.innerHTML = ""; current = null;
   transcript.classList?.toggle?.("is-bucketed", false);
@@ -7376,7 +7382,7 @@ function _buildMentionCandidates(query, files) {
     if (!q || b.label.toLowerCase().includes(q) || b.sub.toLowerCase().includes(q)) out.push(b);
   });
   // Skills loaded in sidebar
-  document.querySelectorAll("#skills-list .skill-name, #skills .item-name").forEach((elNode) => {
+  document.querySelectorAll("#skills .tname, #skills-list .skill-name, #skills .item-name").forEach((elNode) => {
     const sn = (elNode.textContent || "").trim();
     if (!sn) return;
     const tok = `@skill:${sn}`;
@@ -7939,11 +7945,6 @@ $("input").addEventListener("keydown", (e) => {
       clearGhostSuggestion();
       return;
     }
-    if (e.key === "Enter" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !busy) {
-      e.preventDefault();
-      acceptGhostSuggestion({ sendNow: true });
-      return;
-    }
   }
   if (!menuOpen && $("input").value && inlineGhostSuffix && _isCaretAtEnd($("input"))) {
     if (e.key === "Tab" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -8068,8 +8069,11 @@ document.addEventListener("keydown", (e) => {
     $("approve")?.click();
     return;
   }
-  if (e.shiftKey && e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
-    const blockingOpen = ["confirm-modal", "modal", "settings-modal", "cmd-modal"].some(
+  if (
+    ((e.shiftKey && e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey && document.activeElement === $("input"))
+     || (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === "m"))
+  ) {
+    const blockingOpen = ["confirm-modal", "modal", "settings-modal", "cmd-modal", "model-modal", "ws-modal", "md-reader-modal"].some(
       (id) => $(id) && !$(id).classList.contains("hidden")
     );
     if (!blockingOpen) {
@@ -8473,15 +8477,6 @@ function applySessionFilter() {
   });
 }
 $("session-filter")?.addEventListener("input", applySessionFilter);
-
-// Map vertical mouse wheel to horizontal scroll on overflowing inspector tab bar.
-document.querySelector(".insp-tabs")?.addEventListener("wheel", (e) => {
-  const bar = e.currentTarget;
-  if (bar && bar.scrollWidth > bar.clientWidth && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-    e.preventDefault();
-    bar.scrollLeft += e.deltaY;
-  }
-}, { passive: false });
 
 function updateTopSessionTitle() {
   const node = $("top-session-title");
@@ -9340,7 +9335,7 @@ function populateGeneralSettings(gen) {
     applyQueueBehaviorUI(queuedMessageBehavior);
   }
   if ($("st-gen-max-turns")) $("st-gen-max-turns").value = g.max_turns ?? 60;
-  if ($("st-gen-max-tokens")) $("st-gen-max-tokens").value = g.max_tokens ?? 8192;
+  if ($("st-gen-max-tokens")) $("st-gen-max-tokens").value = g.max_tokens ?? 16384;
   if ($("st-gen-ctx-win")) $("st-gen-ctx-win").value = g.context_window ?? 200000;
   if ($("st-gen-compact-ratio")) $("st-gen-compact-ratio").value = g.compact_threshold_ratio ?? 0.75;
   if ($("st-gen-keep-recent")) $("st-gen-keep-recent").value = g.compact_keep_recent ?? 16;
@@ -10293,7 +10288,7 @@ function populateJevCard(data) {
   if ($("st-jev-model")) $("st-jev-model").value = dm.model || "typesafe/jev-1.14";
   if ($("st-jev-protocol")) $("st-jev-protocol").value = dm.protocol || "auto";
   if ($("st-jev-threshold")) $("st-jev-threshold").value = String(dm.confidence_threshold ?? 0.8);
-  if ($("st-jev-timeout")) $("st-jev-timeout").value = String(dm.timeout_s ?? 4.0);
+  if ($("st-jev-timeout")) $("st-jev-timeout").value = String(dm.timeout_s ?? 6.0);
 
   const feats = dm.features || {};
   if ($("st-jev-f-router")) $("st-jev-f-router").checked = feats.intent_router !== false;
@@ -11856,10 +11851,10 @@ function showPlanApprovalCard(ev) {
 
   const card = el("div", "pa-card");
   card.dataset.reqId = reqId;
-  if (current && current.el) {
-    current.el.appendChild(card);
+  if (current && current.body) {
+    current.body.appendChild(card);
   } else {
-    transcript.appendChild(card);
+    appendTransientNote(card);
   }
 
   let submitted = false;
@@ -12901,7 +12896,7 @@ function collectAutonomySettings() {
     workspace_pulse_enabled: chk("st-auto-pulse-on", false),
     stuck_detector_enabled: chk("st-auto-stuck-on", false),
     stuck_repeat_threshold: Math.round(num("st-auto-stuck-th", 3)),
-    mid_turn_nudge_enabled: chk("st-auto-mid-nudge-on", false),
+    mid_turn_nudge_enabled: chk("st-auto-mid-nudge-on", true),
     mid_turn_nudge_interval: Math.round(num("st-auto-mid-nudge-int", 12)),
     inline_nudges_enabled: chk("st-auto-nudge-on", false),
     verify_before_finish_enabled: chk("st-auto-verify-on", false),
@@ -13207,8 +13202,8 @@ function _renderGhostUI() {
     ghostTxt.textContent = ghostSuggestion;
     if (ghostHint) {
       ghostHint.innerHTML = currentLang === "en"
-        ? "<kbd>Tab</kbd> fill · <kbd>Enter</kbd> send"
-        : "<kbd>Tab</kbd> 填入 · <kbd>Enter</kbd> 发送";
+        ? "<kbd>Tab</kbd> fill"
+        : "<kbd>Tab</kbd> 填入";
     }
     ghost.scrollTop = 0;
   }

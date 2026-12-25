@@ -8,6 +8,16 @@
 }
 :root {
   color-scheme: light;
+  /* Layered z-index scale (prevents popovers from covering modals) */
+  --z-sticky: 20;
+  --z-drawer-shade: 200;
+  --z-drawer: 210;
+  --z-popover: 300;
+  --z-drop: 480;
+  --z-modal: 500;
+  --z-modal-top: 600;
+  --z-toast: 800;
+  --z-lightbox: 900;
   /* Default palette: Warm Obsidian & Paper (Light) */
   --bg: #faf8f5; --bg-soft: #f3efe9; --bg-panel: #ffffff; --bg-hover: rgba(31, 29, 26, .045);
   --sidebar: #f3efe9; --panel: #ffffff; --panel-2: #ede8e0;
@@ -523,10 +533,10 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
 .tel-wrap { position: relative; display: inline-flex; align-items: center; min-width: 0; flex: none; }
 .tel-popover { position: absolute; top: calc(100% + 8px); right: 0; width: 292px; max-width: calc(100vw - 24px);
   background: var(--panel); border: 1px solid var(--border-strong); border-radius: 13px; padding: 11px 13px;
-  box-shadow: var(--shadow); z-index: 65; display: flex; flex-direction: column; gap: 7px; }
+  box-shadow: var(--shadow); z-index: var(--z-popover); display: flex; flex-direction: column; gap: 7px; }
 .composer-ctx-popover {
   top: auto; bottom: calc(100% + 12px); right: -10px;
-  width: 326px; padding: 0; gap: 0; border-radius: 14px; overflow: hidden; z-index: 80;
+  width: 326px; padding: 0; gap: 0; border-radius: 14px; overflow: hidden; z-index: var(--z-popover);
 }
 .tp-sec { padding: 13px 15px; display: flex; flex-direction: column; gap: 8px; }
 .tp-divider { height: 1px; background: var(--border); flex: none; }
@@ -965,7 +975,7 @@ details.note.compact-summary-card > .compaction-body { padding: 8px 16px 12px; m
 
 .popover { position: absolute; bottom: calc(100% + 10px); left: 0; min-width: 296px; padding: 6px;
   background: var(--panel); border: 1px solid var(--border); border-radius: 13px; box-shadow: var(--shadow);
-  z-index: 30; display: flex; flex-direction: column; gap: 3px; }
+  z-index: var(--z-popover); display: flex; flex-direction: column; gap: 3px; }
 .popover.popover-right { left: auto; right: 0; }
 .pop-item { border: 0; background: transparent; width: 100%; text-align: left; cursor: pointer;
   display: flex; align-items: center; gap: 11px; padding: 9px 11px; border-radius: 9px; transition: background .12s; }
@@ -1061,7 +1071,7 @@ details.note.compact-summary-card > .compaction-body { padding: 8px 16px 12px; m
   background: color-mix(in srgb, var(--panel) 96%, transparent);
   backdrop-filter: blur(10px);
   border: 1px solid var(--border); border-radius: 14px; padding: 0;
-  box-shadow: var(--shadow); z-index: 32; overflow: hidden;
+  box-shadow: var(--shadow); z-index: var(--z-popover); overflow: hidden;
   display: flex; flex-direction: column;
   animation: ac-pop-in .15s cubic-bezier(.2, .9, .3, 1);
 }
@@ -1148,7 +1158,7 @@ details.note.compact-summary-card > .compaction-body { padding: 8px 16px 12px; m
 .t-copy-btn { border: 1px solid var(--border); background: transparent; color: var(--muted); font-size: 11px; padding: 1px 7px; border-radius: 5px; cursor: pointer; }
 .t-copy-btn:hover { color: var(--text); border-color: var(--accent); }
 .img-lightbox {
-  position: fixed; inset: 0; z-index: 1400; background: rgba(0, 0, 0, .78);
+  position: fixed; inset: 0; z-index: var(--z-lightbox); background: rgba(0, 0, 0, .78);
   backdrop-filter: blur(4px); display: flex; flex-direction: column; align-items: center; justify-content: center;
   gap: 12px; padding: 28px;
 }
@@ -1320,7 +1330,7 @@ details.note.compact-summary-card > .compaction-body { padding: 8px 16px 12px; m
 .insp-add-btn:hover, .insp-add-btn[aria-expanded="true"] { background: var(--panel-2); color: var(--text); }
 .insp-add-btn .ic { width: 15px; height: 15px; }
 .insp-add-menu {
-  position: absolute; top: calc(100% + 6px); right: 0; width: 220px; z-index: 70;
+  position: absolute; top: calc(100% + 6px); right: 0; width: 220px; z-index: var(--z-popover);
   background: var(--panel); border: 1px solid var(--border-strong); border-radius: 11px;
   box-shadow: var(--shadow); padding: 6px; display: flex; flex-direction: column; gap: 2px;
 }
@@ -1401,7 +1411,7 @@ details.note.compact-summary-card > .compaction-body { padding: 8px 16px 12px; m
 
 .ctx-popover { position: absolute; top: calc(100% + 10px); left: 0; right: 0; width: 100%; max-width: 100%;
   background: var(--panel); border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border)); border-radius: 12px;
-  padding: 11px 12px; box-shadow: var(--shadow); z-index: 60; display: flex; flex-direction: column; gap: 8px;
+  padding: 11px 12px; box-shadow: var(--shadow); z-index: var(--z-popover); display: flex; flex-direction: column; gap: 8px;
   opacity: 0; visibility: hidden; transform: translateY(-4px); pointer-events: none; transition: opacity .15s, transform .15s, visibility .15s; }
 .ctx-popover::before { content: ""; position: absolute; left: 0; right: 0; top: -12px; height: 12px; }
 .ring-anchor:hover .ctx-popover, .ring-anchor:focus-within .ctx-popover, .ring-anchor.pinned .ctx-popover {
@@ -1597,13 +1607,14 @@ details.note.compact-summary-card > .compaction-body { padding: 8px 16px 12px; m
 .git-diff-pre { margin: 0 !important; flex: 1; max-height: 46vh; }
 
 /* overlays & modals */
-.drop-overlay { position: fixed; inset: 0; z-index: 40; background: color-mix(in srgb, var(--bg) 78%, transparent);
+.drop-overlay { position: fixed; inset: 0; z-index: var(--z-drop); background: color-mix(in srgb, var(--bg) 78%, transparent);
   backdrop-filter: blur(3px); display: grid; place-items: center; pointer-events: none; }
 .drop-box { border: 2px dashed var(--accent); background: var(--panel); border-radius: 16px; padding: 30px 44px;
   display: flex; flex-direction: column; align-items: center; gap: 11px; color: var(--accent); font-weight: 600; font-size: 16px; box-shadow: var(--shadow); }
 .drop-box .ic { width: 36px; height: 36px; }
 
-.modal { position: fixed; inset: 0; background: rgba(0,0,0,.48); display: flex; align-items: center; justify-content: center; padding: 24px; z-index: 35; }
+.modal { position: fixed; inset: 0; background: rgba(0,0,0,.48); display: flex; align-items: center; justify-content: center; padding: 24px; z-index: var(--z-modal); }
+#modal, #confirm-modal { z-index: var(--z-modal-top); }
 .modal-card { background: var(--panel); border: 1px solid var(--border); border-radius: 15px; max-width: 860px; width: 100%;
   max-height: 86vh; display: flex; flex-direction: column; padding: 20px; box-shadow: var(--shadow); }
 .modal-card h3 { margin: 0 0 14px; font-size: 17.5px; }
@@ -2018,7 +2029,7 @@ li.session.running .title::before {
 /* Desktop auto-update download progress toast */
 .update-toast { position: fixed; right: 18px; bottom: 18px; width: 340px; max-width: calc(100vw - 32px);
   background: var(--panel); border: 1px solid var(--border-strong); border-radius: 13px; padding: 12px 14px;
-  box-shadow: var(--shadow); z-index: 80; display: flex; flex-direction: column; gap: 9px; }
+  box-shadow: var(--shadow); z-index: var(--z-toast); display: flex; flex-direction: column; gap: 9px; }
 .ut-head { display: flex; align-items: center; gap: 8px; }
 .ut-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; animation: blink 1s infinite; }
 .update-toast.done .ut-dot { background: var(--ok); animation: none; }
@@ -2228,7 +2239,7 @@ sup.plan-hl-tag.submitted {
 
 /* Floating selection pill & inline comment popover */
 .plan-sel-bar {
-  position: fixed; z-index: 95;
+  position: fixed; z-index: var(--z-popover);
   background: var(--panel); border: 1px solid var(--border-strong);
   border-radius: 999px; padding: 3px;
   box-shadow: var(--shadow);
@@ -2244,7 +2255,7 @@ sup.plan-hl-tag.submitted {
 .plan-sel-btn .ic { width: 13.5px; height: 13.5px; }
 
 .plan-comment-pop {
-  position: fixed; z-index: 96;
+  position: fixed; z-index: calc(var(--z-popover) + 1);
   width: min(380px, calc(100vw - 24px));
   background: var(--panel); border: 1px solid var(--border-strong);
   border-radius: 13px; padding: 12px 13px;
@@ -2495,14 +2506,14 @@ sup.plan-hl-tag.submitted {
 #app.overlay-right.side-collapsed.insp-open { grid-template-columns: 0 0 minmax(0,1fr) 0 0; }
 #app.overlay-left:not(.side-collapsed) #sidebar,
 #app.overlay-right.insp-open #inspector {
-  position: fixed; top: 0; bottom: 0; height: auto; z-index: 28; box-shadow: var(--shadow);
+  position: fixed; top: 0; bottom: 0; height: auto; z-index: var(--z-drawer); box-shadow: var(--shadow);
   animation: drawer-in .17s ease-out;
 }
 #app.overlay-left:not(.side-collapsed) #sidebar { left: 0; width: min(320px, 88vw); }
 #app.overlay-right.insp-open #inspector { right: 0; width: min(var(--insp-w), 92vw); }
 #app.overlay-left:not(.side-collapsed) #drawer-shade,
 #app.overlay-right.insp-open #drawer-shade {
-  display: block; position: fixed; inset: 0; z-index: 27; border: 0; background: rgb(15 23 32 / .23);
+  display: block; position: fixed; inset: 0; z-index: var(--z-drawer-shade); border: 0; background: rgb(15 23 32 / .23);
 }
 :root.is-desktop #app.overlay-left #sidebar, :root.is-desktop #app.overlay-right #inspector,
 :root.is-desktop #app #drawer-shade { top: 34px; }
@@ -2623,7 +2634,7 @@ sup.plan-hl-tag.submitted {
 .plugin-note .pn-src { font-weight: 600; color: var(--info); margin-right: 8px; }
 .plugin-note .pn-time { color: var(--faint); font-size: 11.5px; }
 .plugin-note .pn-body { margin-top: 4px; overflow-wrap: anywhere; }
-.app-toasts { position: fixed; right: 16px; top: 52px; display: flex; flex-direction: column; gap: 8px; z-index: 1000; max-width: min(420px, calc(100vw - 32px)); }
+.app-toasts { position: fixed; right: 16px; top: 52px; display: flex; flex-direction: column; gap: 8px; z-index: var(--z-toast); max-width: min(420px, calc(100vw - 32px)); }
 .app-toast { background: var(--panel); border: 1px solid var(--border-strong); border-radius: 10px; padding: 10px 12px; box-shadow: var(--shadow); font-size: 13.5px; display: flex; align-items: flex-start; gap: 8px; }
 .app-toast-msg { flex: 1; min-width: 0; }
 .app-toast-close { flex: none; border: 0; background: transparent; color: var(--faint); cursor: pointer; font-size: 16px; line-height: 1; padding: 0 2px; border-radius: 4px; }
@@ -2925,7 +2936,7 @@ details.st-sec-collapsible[open] > .st-sec-sum .st-sec-chev { transform: rotate(
 .pl-more-wrap { position: relative; margin-left: auto; }
 .pl-more-btn { display: inline-flex; align-items: center; gap: 4px; }
 .pl-more-menu {
-  position: absolute; top: calc(100% + 5px); right: 0; min-width: 170px; z-index: 65;
+  position: absolute; top: calc(100% + 5px); right: 0; min-width: 170px; z-index: var(--z-popover);
   background: var(--panel); border: 1px solid var(--border-strong); border-radius: 10px;
   box-shadow: var(--shadow); padding: 5px; display: flex; flex-direction: column; gap: 2px;
 }
@@ -3723,15 +3734,19 @@ html.page-hidden *, html.page-hidden *::before, html.page-hidden *::after { anim
   .storage-grid { gap: 4px; }
   .storage-stat strong { font-size: 13px; }
   #modal .modal-card { max-height: 92dvh; display: flex; flex-direction: column; }
-  #modal .modal-foot { position: sticky; bottom: 0; background: var(--panel); padding-bottom: max(10px, env(safe-area-inset-bottom)); z-index: 2; }
+  #modal .modal-actions { position: sticky; bottom: 0; background: var(--panel); padding-bottom: max(10px, env(safe-area-inset-bottom)); z-index: 2; }
 }
 
 /* ---------- Remote Companion Bar & Mobile Local Agent (hidden on local desktop) ---------- */
 .remote-bar {
+  position: fixed; top: 0; left: 0; right: 0;
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   padding: max(6px, env(safe-area-inset-top)) 10px 6px;
   background: var(--panel-2); border-bottom: 1px solid var(--border);
-  font-size: 13px; z-index: 90;
+  font-size: 13px; z-index: var(--z-popover);
+}
+body:has(#remote-bar:not(.hidden)) #app {
+  padding-top: calc(46px + env(safe-area-inset-top));
 }
 .remote-select {
   flex: 1; min-width: 150px; max-width: 260px; height: 30px;
@@ -3745,7 +3760,7 @@ html.page-hidden *, html.page-hidden *::before, html.page-hidden *::after { anim
 .remote-bar-acts { display: flex; gap: 6px; margin-left: auto; }
 
 .mobile-local-pane {
-  position: fixed; inset: 46px 0 0 0; z-index: 80;
+  position: fixed; inset: calc(46px + env(safe-area-inset-top)) 0 0 0; z-index: var(--z-popover);
   display: flex; flex-direction: column; background: var(--bg);
 }
 .ml-head {
@@ -3788,7 +3803,7 @@ html.page-hidden *, html.page-hidden *::before, html.page-hidden *::after { anim
 .ml-img-btn { cursor: pointer; display: inline-flex; align-items: center; }
 
 .remote-auth-modal {
-  position: fixed; inset: 0; z-index: 120; background: rgba(0, 0, 0, 0.45);
+  position: fixed; inset: 0; z-index: var(--z-modal-top); background: rgba(0, 0, 0, 0.45);
   display: flex; align-items: center; justify-content: center; padding: 16px;
 }
 .ra-card {
