@@ -1,9 +1,4 @@
-#activity-open {
-  display:flex; align-items:center; gap:9px; width:100%; padding:9px 12px; border:none;
-  background:transparent; color:var(--fg); border-radius:8px; font:inherit; cursor:pointer;
-}
-#activity-open:hover { background:var(--bg-hover); }
-#activity-open svg { color:var(--accent); }
+#activity-open.side-nav-btn { display:flex; align-items:center; gap:9px; width:100%; }
 #activity {
   width:min(880px,94vw); height:min(730px,89dvh); padding:0; color:var(--fg);
   background:var(--panel); border:1px solid var(--border); border-radius:16px;

@@ -125,6 +125,7 @@ let currentLang = "zh";
 const I18N = {
   zh: {
     "side.activity": "工作台记录",
+    "side.automations": "自动化",
     "side.new_chat": "新建对话",
     "side.conversations": "对话",
     "side.plugins_packs": "插件扩展",
@@ -337,6 +338,7 @@ const I18N = {
   },
   en: {
     "side.activity": "Activity",
+    "side.automations": "Automations",
     "side.new_chat": "New chat",
     "side.conversations": "Conversations",
     "side.plugins_packs": "Plugins · Packs",
@@ -10360,6 +10362,9 @@ function renderSettingsProfiles() {
 
 async function openSettingsModal(initialTab = null, pluginName = null) {
   $("settings-modal").classList.remove("hidden");
+  if (typeof initialTab === "string" && initialTab) {
+    switchSettingsTab(initialTab, pluginName);
+  }
   setSettingsFeedback("");
   setGeneralFeedback("");
   setPluginFeedback("");
@@ -10433,6 +10438,7 @@ async function openSettingsModal(initialTab = null, pluginName = null) {
 
 $("open-settings")?.addEventListener("click", () => openSettingsModal());
 $("open-extensions")?.addEventListener("click", () => openSettingsModal("plugins"));
+$("open-automations")?.addEventListener("click", () => openInspector("schedules"));
 $("st-close-x")?.addEventListener("click", () => { requestCloseSettingsModal(); });
 $("st-cancel")?.addEventListener("click", closeProviderEditor);
 $("settings-modal").addEventListener("click", (e) => { if (e.target === $("settings-modal")) requestCloseSettingsModal(); });
