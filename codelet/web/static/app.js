@@ -215,7 +215,7 @@ const I18N = {
     "st.gen.queue_mode_queue": "排队",
     "st.gen.queue_mode_immediate": "立即发送",
     "st.gen.agent_sec": "Agent 与上下文运行参数",
-    "st.gen.max_turns": "单轮最大工具步数 (max_turns)",
+    "st.gen.max_turns": "单轮最大工具步数",
     "st.gen.max_tokens": "单次最大输出 Token (max_tokens)",
     "st.gen.ctx_win": "默认上下文窗口 (context_window)",
     "st.mod.cost_source": "花费来源",
@@ -227,7 +227,7 @@ const I18N = {
     "st.gen.keep_recent": "压缩保留最近消息数 (compact_keep_recent)",
     "st.gen.max_ctx_msgs": "上下文消息条数上限 (max_context_messages)",
     "st.gen.cache_ttl": "模型目录缓存时间（秒）",
-    "st.gen.auto_refresh": "启动及缓存过期后自动从接口拉取模型列表 (models_auto_refresh)",
+    "st.gen.auto_refresh": "启动及缓存过期后自动拉取模型列表",
     "st.gen.subagent_sec": "子代理运行参数",
     "st.gen.sub_turns": "子代理最大工具步数 (subagent_max_turns)",
     "st.gen.sub_depth": "子代理最大嵌套深度 (subagent_max_depth)",
@@ -9499,6 +9499,12 @@ async function requestCloseSettingsModal() {
   modal.classList.add("hidden");
 }
 
+let inputPredictionCfg = { enabled: true, mode: "aux", inline_ai_enabled: false };
+const _COMPACT_PRESETS = {
+  saving:   { ratio: 0.65, keep_recent: 8,  keep_tok: 25000,  clear_max: 120000, max_msgs: 500, label: "省钱激进" },
+  balanced: { ratio: 0.75, keep_recent: 16, keep_tok: 60000,  clear_max: 250000, max_msgs: 800, label: "均衡（推荐）" },
+  gentle:   { ratio: 0.85, keep_recent: 24, keep_tok: 120000, clear_max: 450000, max_msgs: 1200, label: "长记忆温和" },
+};
 let selectedCompactPreset = null;
 function _detectCompactPreset(g) {
   const ratio = Number(g?.compact_threshold_ratio ?? 0.75);
@@ -12858,12 +12864,7 @@ if (typeof setBusy === "function") {
 }
 
 
-// Compaction strategy one-click presets in General Settings
-const _COMPACT_PRESETS = {
-  saving:   { ratio: 0.65, keep_recent: 8,  keep_tok: 25000,  clear_max: 120000, max_msgs: 500, label: "省钱激进" },
-  balanced: { ratio: 0.75, keep_recent: 16, keep_tok: 60000,  clear_max: 250000, max_msgs: 800, label: "均衡（推荐）" },
-  gentle:   { ratio: 0.85, keep_recent: 24, keep_tok: 120000, clear_max: 450000, max_msgs: 1200, label: "长记忆温和" },
-};
+// Compaction strategy one-click presets in General Settings (presets defined above populateGeneralSettings)
 document.querySelectorAll(".st-cp-preset").forEach((btn) => {
   btn.addEventListener("click", () => {
     const key = btn.dataset.cp;
@@ -13327,7 +13328,6 @@ let inputIsComposing = false;
 let _inlinePredTimer = null;
 let _inlinePredAbort = null;
 let _inlinePredSeq = 0;
-let inputPredictionCfg = { enabled: true, mode: "aux", inline_ai_enabled: false };
 
 const INPUT_HISTORY_MAX = 200;
 
