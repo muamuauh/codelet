@@ -1320,7 +1320,7 @@ class EvolvePlugin:
             body=_SELF_EVOLVE_SKILL_BODY,
         )
         ctx.add_system_prompt_section(PROMPT_SECTION)
-        exp_section = library.render_prompt_section(max_chars=min(3200, index_max // 3))
+        exp_section = library.render_prompt_section(max_chars=min(1800, index_max // 3))
         if exp_section:
             ctx.add_system_prompt_section(exp_section)
         ctx.register_command("evolve", lambda args: self._cmd(evolved_dir, library, args, host=ctx.host))

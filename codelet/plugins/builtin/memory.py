@@ -69,22 +69,12 @@ _SECRET_RE = re.compile(
 
 PROMPT_HEAD = (
     "## Memory (persists across sessions)\n\n"
-    "Facts saved in earlier sessions. Only this index is loaded; call `memory` with "
-    "action \"view\" and the key to read an entry's details. Entries can be out of "
-    "date -- check one against the code before acting on anything that matters. "
-    "To recall specific past discussions, debugging trails, or prior decisions across "
-    "sessions, call `session_search` (FTS5 episodic search)."
+    "Index of saved cross-session facts; call `memory(action='view', key=...)` for details "
+    "or `session_search` for past discussions. Verify entries against current code before acting."
 )
 PROMPT_RULES = (
-    "Save a memory (`memory`, action \"write\") when the user corrects you or states a "
-    "preference, convention or constraint that will matter in future sessions -- at "
-    "the moment it happens, before carrying out the fix it asks for -- or when "
-    "you learn a non-obvious fact about this project that the code, docs and git "
-    "history do not already record. Do not save what only matters in this session, "
-    "and never save secrets. One fact per key; to change a fact, write the same key "
-    "again rather than adding a near-duplicate. Make `description` state the fact "
-    "itself (\"Tests are named check_*.py here\"), not a title (\"Test naming\") -- it "
-    "is the only part a future session sees up front."
+    "Save durable user preferences, corrections, or non-obvious project facts via "
+    "`memory(action='write')` (upsert by key; never store secrets; make `description` state the fact itself)."
 )
 
 
@@ -336,6 +326,8 @@ class MemoryPlugin:
             ),
         )
         index = store.index()
+        if len(index) > 1200:
+            index = index[:1190].rsplit("\n", 1)[0] + "\n… (call `memory(action='view')` for all)"
         ctx.add_system_prompt_section(
             f"{PROMPT_HEAD}\n\n{index or '(no memories yet)'}\n\n{PROMPT_RULES}")
         ctx.register_command("memory", lambda args: store.index(limit=10_000) or "[memory] none yet")
