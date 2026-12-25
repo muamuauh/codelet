@@ -57,12 +57,14 @@ from .autonomy import (
     detect_verify_command,
     run_verification,
 )
+from .btw import run_btw
 from .config import Config, PermissionMode
 from .context import ConversationContext, spill
 from .events import AgentSink, NullSink, Status
 from .llm.failures import ModelFailure
 from .llm.invocation import StreamItem, StreamQueue, invoke_model, wait_for_first
 from .tool_scheduler import dispatch_tools
+from .turn_state import TurnState
 from .hooks.runner import HookRunner
 from .llm.base import LLMClient, LLMResponse, ToolCall
 from .llm.factory import build_client
@@ -228,7 +230,37 @@ def _verification_check_label(tool_name: str, tool_input: dict[str, Any] | None)
     return None
 
 
+def _turn_prop(attr: str) -> property:
+    """Delegate a legacy turn-scoped attribute on `AgentLoop` to `self._turn_state`."""
+    return property(
+        lambda self: getattr(self._turn_state, attr),
+        lambda self, val: setattr(self._turn_state, attr, val),
+    )
+
+
 class AgentLoop:
+    _turn_transient_note = _turn_prop("transient_note")
+    _turn_todo_reminder = _turn_prop("todo_reminder")
+    _turn_user_idx = _turn_prop("user_idx")
+    _turn_user_goal = _turn_prop("user_goal")
+    _turn_effort_override = _turn_prop("effort_override")
+    _step_effort_override = _turn_prop("step_effort_override")
+    _readonly_probe_rounds = _turn_prop("readonly_probe_rounds")
+    _turn_checkpoint_created = _turn_prop("checkpoint_created")
+    _turn_supervisor_denies = _turn_prop("supervisor_denies")
+    _turn_supervisor_calls = _turn_prop("supervisor_calls")
+    last_checkpoint = _turn_prop("last_checkpoint")
+    last_edited_files = _turn_prop("last_edited_files")
+    last_ran_tests = _turn_prop("last_ran_tests")
+    last_turn_tool_calls = _turn_prop("last_turn_tool_calls")
+    last_turn_final_text = _turn_prop("last_turn_final_text")
+    last_turn_cost_usd = _turn_prop("last_turn_cost_usd")
+    last_cost_limit_hit = _turn_prop("last_cost_limit_hit")
+    last_max_turns_hit = _turn_prop("last_max_turns_hit")
+    last_stop_reason = _turn_prop("last_stop_reason")
+    last_open_todos = _turn_prop("last_open_todos")
+    last_auto_continues = _turn_prop("last_auto_continues")
+
     def __init__(
         self,
         config: Config | None = None,
@@ -321,9 +353,8 @@ class AgentLoop:
         # Mode remembered when `enter_plan_mode` temporarily switches into PLAN.
         self._pre_plan_mode: PermissionMode | None = None
         self._on_mode_change: Callable[[str, str], None] | None = on_mode_change
-        # Per-turn spend & optional budget guard flags.
-        self.last_turn_cost_usd: float = 0.0
-        self.last_cost_limit_hit: bool = False
+        # Consolidated per-turn transient state (exposed via legacy property delegates).
+        self._turn_state = TurnState()
 
         # Hooks: parent reads from Config.hooks; subagents inherit the same
         # runner instance (passed in by the SubAgent runner).
@@ -395,9 +426,6 @@ class AgentLoop:
         self._cockpit: Any = None
         self._turn: TurnPolicy | None = None     # policy of the turn in progress
         self._prev_turn_read_only: bool = False  # whether the immediately preceding turn was read-only
-        self._turn_transient_note: str = ""
-        self._turn_todo_reminder: str | None = None
-        self._turn_user_idx: int | None = None      # per-turn transient directive (never persisted to history)
         # Runtime tool/skill toggles (GUI hot-plug). Disabled tools are hidden
         # from the model and refused if called; disabled skills drop out of the
         # system-prompt index.
@@ -413,9 +441,6 @@ class AgentLoop:
         self._prompt_mode: str = self.config.permission_mode.value
         # Optional System-1 fast decision client (e.g. TypeSafe Jev).
         self.decision_client: Any = None
-        self._turn_effort_override: str | None = None
-        self._step_effort_override: str | None = None
-        self._readonly_probe_rounds: int = 0
         # Duplicate read_file dedup cache: (resolved_path, offset, limit) -> (mtime_ns, size, call ID, digest)
         self._read_file_cache: dict[tuple[str, int, int], tuple[int, int, str, bytes]] = {}
         # Autonomy & Proactivity runtimes (all gated by self.config.autonomy toggles)
@@ -423,22 +448,13 @@ class AgentLoop:
         self.approval_memory = ApprovalMemory()
         self.ai_supervisor = AISupervisor()
         self.checkpoint_mgr = CheckpointManager()
-        self._turn_user_goal: str = ""
-        self._turn_checkpoint_created: bool = False
-        self._turn_supervisor_denies: int = 0
-        self._turn_supervisor_calls: int = 0
-        self.last_checkpoint: dict[str, Any] | None = None
         self._stuck_detector = StuckDetector(
             threshold=self.config.autonomy.stuck_repeat_threshold,
             nudge_interval=self.config.autonomy.mid_turn_nudge_interval,
         )
-        self.last_edited_files: list[str] = []
-        self.last_ran_tests: bool = False
         self.reports: list[dict[str, Any]] = []
         self.branch: dict[str, Any] | None = None
         self.report: TurnReport | None = None
-        self.last_turn_tool_calls: int = 0
-        self.last_turn_final_text: str = ""
         if not _is_subagent:
             self.reload_decision_client()
         # Plugin API v2 host wiring. The UI layer (web Connection) sets
@@ -630,14 +646,13 @@ class AgentLoop:
             self.context.add_user_message(content)
         else:
             self.context.add_user_message(user_message)
-        self._turn_user_idx = len(self.context.messages) - 1
-        self._turn_todo_reminder = None
+        self._turn_state.reset_for_turn(
+            user_goal=user_message or "",
+            user_idx=len(self.context.messages) - 1,
+        )
         final_text = ""
         llm_calls = 0
         max_turns_hit = False
-        self.last_max_turns_hit = False
-        self.last_cost_limit_hit = False
-        self.last_turn_cost_usd = 0.0
         turn_cost_start = float(getattr(self.telemetry.cumulative, "cost_usd", 0.0) or 0.0)
         cost_limit_usd = float(getattr(self.config, "turn_cost_limit_usd", 0.0) or 0.0)
         # Why this turn ended (surfaced to the UI so a pause is never silent):
@@ -652,29 +667,10 @@ class AgentLoop:
         rounds_since_todo_sync = 0
         had_work_since_todo_sync = False
         todos_at_nudge = self._todo_signature()
-        self.last_stop_reason = "done"
-        self.last_open_todos = 0
-        self.last_auto_continues = 0
-        self._turn_user_goal = user_message or ""
-        self._turn_checkpoint_created = False
-        self._turn_supervisor_denies = 0
-        self._turn_supervisor_calls = 0
-        self.last_checkpoint = None
         self._stuck_detector.reset(
             threshold=self.config.autonomy.stuck_repeat_threshold,
             nudge_interval=self.config.autonomy.mid_turn_nudge_interval,
         )
-        self.last_edited_files = []
-        self.last_ran_tests = False
-        self.last_turn_tool_calls = 0
-        self.last_turn_final_text = ""
-
-        # Optional System-1 (Jev) dynamic reasoning_effort routing for this turn
-        # (never switches the main model mid-session; skips Anthropic/Claude where
-        # changing thinking.budget_tokens invalidates the prompt KV cache).
-        self._turn_effort_override = None
-        self._step_effort_override = None
-        self._readonly_probe_rounds = 0
         dc = self.decision_client
         from .llm.anthropic_client import AnthropicClient
         _de_model = str(getattr(self.config, "model", "") or "").lower()
@@ -1832,151 +1828,17 @@ class AgentLoop:
         """Isolated side-panel Q&A (`/btw`): never mutates `self.context.messages`,
         runs with `tools=[]` so it can even execute concurrently while a main turn
         is in flight."""
-        sys_parts = [
-            "You are answering a quick side question (`/btw`) from the user in a side panel.",
-            "Be direct, concise, and helpful. Do NOT attempt tool calls or file edits.",
-        ]
-        if include_context and self.context.messages:
-            snippets: list[str] = []
-            total = 0
-            for m in self.context.messages[-12:]:
-                role = m.get("role", "?")
-                raw = m.get("content", "")
-                if isinstance(raw, list):
-                    pieces = []
-                    for b in raw:
-                        if not isinstance(b, dict):
-                            continue
-                        if b.get("type") == "text":
-                            pieces.append(str(b.get("text", "")))
-                        elif b.get("type") == "tool_use":
-                            pieces.append(f"[tool:{b.get('name')}]")
-                        elif b.get("type") == "tool_result":
-                            pieces.append(f"[result:{str(b.get('content', ''))[:240]}]")
-                    txt = " ".join(pieces)
-                else:
-                    txt = str(raw)
-                txt = txt.strip()
-                if not txt:
-                    continue
-                if len(txt) > 1200:
-                    txt = txt[:1200] + "…"
-                if total + len(txt) > 8000:
-                    break
-                snippets.append(f"- {role}: {txt}")
-                total += len(txt)
-            if snippets:
-                sys_parts.append(
-                    "Read-only snapshot of the main conversation (for background reference only):\n"
-                    + "\n".join(snippets)
-                )
-
-        msgs: list[dict[str, Any]] = []
-        hist_chars = 0
-        for h in (history or [])[-12:]:
-            r = h.get("role")
-            c = h.get("text") or h.get("content")
-            if r in ("user", "assistant") and c:
-                cs = str(c)
-                if len(cs) > 2000:
-                    cs = cs[:2000] + "…"
-                if hist_chars + len(cs) > 12000:
-                    break
-                hist_chars += len(cs)
-                msgs.append({"role": r, "content": cs})
-        if images:
-            blocks: list[dict[str, Any]] = []
-            if question:
-                blocks.append({"type": "text", "text": question})
-            blocks.extend(images)
-            msgs.append({"role": "user", "content": blocks})
-        else:
-            msgs.append({"role": "user", "content": question})
-
-        from .llm.cancellation import StreamControl
-
-        loop = asyncio.get_running_loop()
-        queue: "asyncio.Queue[str | None]" = asyncio.Queue()
-        control = StreamControl()
-
-        def _delta(d: str) -> None:
-            control.check()
-            if loop.is_closed():
-                raise asyncio.CancelledError
-            try:
-                loop.call_soon_threadsafe(queue.put_nowait, d)
-            except RuntimeError:
-                raise asyncio.CancelledError from None
-
-        btw_model = (str(getattr(self.config, "aux_model", "") or "").strip() if not images else "") or self.config.model
-
-        def _call() -> LLMResponse:
-            started = time.perf_counter()
-            call_kw: dict[str, Any] = {
-                "messages": msgs,
-                "system": "\n\n".join(sys_parts),
-                "tools": [],
-                "model": btw_model,
-                "max_tokens": min(self.config.max_tokens, 4096),
-                "on_text": _delta if on_text is not None else None,
-            }
-            try:
-                sig = inspect.signature(self.client.chat)
-                has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-                if "reasoning_effort" in sig.parameters or has_varkw:
-                    call_kw["reasoning_effort"] = "off"
-            except (TypeError, ValueError):
-                pass
-            resp = self.client.chat(**call_kw)
-            if resp.usage is not None and not resp.usage.get("latency_ms"):
-                resp.usage["latency_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
-            return resp
-
-        if on_text is None:
-            try:
-                response = await asyncio.to_thread(control.run, _call)
-            except asyncio.CancelledError:
-                control.stopped.set()
-                with contextlib.suppress(Exception):
-                    await asyncio.to_thread(control.stop)
-                raise
-            if response.usage:
-                self.telemetry.record_aux(btw_model, response.usage, "btw")
-            return "\n".join(response.text_blocks).strip()
-
-        def _call_wrapped() -> LLMResponse:
-            try:
-                return control.run(_call)
-            finally:
-                if not loop.is_closed():
-                    with contextlib.suppress(RuntimeError):
-                        loop.call_soon_threadsafe(queue.put_nowait, None)
-
-        task = asyncio.create_task(asyncio.to_thread(_call_wrapped))
-        got_any = False
-        try:
-            while True:
-                item = await queue.get()
-                if item is None:
-                    break
-                got_any = True
-                on_text(item)
-            response = await task
-        finally:
-            if not task.done():
-                control.stopped.set()
-                closer = asyncio.create_task(asyncio.to_thread(control.stop))
-                task.cancel()
-                await asyncio.gather(task, closer, return_exceptions=True)
-            elif not task.cancelled():
-                with contextlib.suppress(Exception):
-                    task.exception()
-        text = "\n".join(response.text_blocks).strip()
-        if not got_any and text:
-            on_text(text)
-        if response.usage:
-            self.telemetry.record_aux(btw_model, response.usage, "btw")
-        return text
+        return await run_btw(
+            client=self.client,
+            config=self.config,
+            telemetry=self.telemetry,
+            context_messages=self.context.messages,
+            question=question,
+            history=history,
+            include_context=include_context,
+            images=images,
+            on_text=on_text,
+        )
 
     def export_markdown(self) -> str:
         """Render the current conversation as clean Markdown for `/export`."""
