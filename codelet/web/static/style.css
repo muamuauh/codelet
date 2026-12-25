@@ -3685,6 +3685,48 @@ html.page-hidden *, html.page-hidden *::before, html.page-hidden *::after { anim
 
 .storage-info { white-space: pre-line; overflow-wrap: anywhere; font-size: 13px; line-height: 1.7; }
 .storage-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
+
+/* Stage 3: live subagent 1-line progress bar & collapsed read-only exploration group */
+.tool > .tsubprog {
+  padding: 4px 12px 6px 30px;
+  font-size: 11.5px;
+  color: var(--muted);
+  border-top: 1px dashed var(--border);
+  background: color-mix(in srgb, var(--panel-2) 45%, transparent);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ro-tool-group {
+  border: 1px dashed var(--border);
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--panel-2) 40%, transparent);
+  margin: 2px 0;
+  overflow: hidden;
+}
+.ro-tool-group > summary.ro-tool-group-sum {
+  cursor: pointer;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px;
+  font-size: 12.2px;
+  color: var(--muted);
+  user-select: none;
+  transition: background .12s, color .12s;
+}
+.ro-tool-group > summary.ro-tool-group-sum::-webkit-details-marker { display: none; }
+.ro-tool-group > summary.ro-tool-group-sum:hover { background: var(--panel-2); color: var(--text); }
+.ro-tool-group > summary .chev { width: 13px; height: 13px; color: var(--faint); transition: transform .15s; flex: none; }
+.ro-tool-group[open] > summary .chev { transform: rotate(90deg); }
+.ro-tool-group-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px 6px 6px;
+  border-top: 1px dashed var(--border);
+}
 #storage-purge:not(:disabled) { color: var(--err); }
 #storage-panel small { display: block; line-height: 1.5; }
 

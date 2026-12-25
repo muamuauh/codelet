@@ -1066,66 +1066,104 @@ function _updateCodeOverflow(blk) {
   blk.classList.toggle("has-overflow-right", hasRight);
 }
 
-function _measureAndFitCodeBlock(blk) {
-  if (!blk || !blk.isConnected) return;
-  const pre = blk.querySelector("pre");
-  const code = pre && pre.querySelector("code");
-  if (!pre || !code) return;
-
-  if (!pre._codeOverflowBound) {
-    pre._codeOverflowBound = true;
-    pre.addEventListener("scroll", () => _updateCodeOverflow(blk), { passive: true });
-  }
-  if (_codeBlockRO && !blk._codeRoBound) {
-    blk._codeRoBound = true;
-    _codeBlockRO.observe(blk);
-  }
-
-  const fitBtn = blk.querySelector(".code-fit");
-  if (blk.classList.contains("wrapped")) {
-    pre.style.fontSize = "";
-    blk.classList.remove("is-fitted");
-    fitBtn?.classList.remove("active");
-    _updateCodeOverflow(blk);
-    return;
-  }
-
-  const cs = getComputedStyle(pre);
-  const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
-  const availW = pre.clientWidth - padX;
-  if (availW <= 40) return;
-
-  if (blk.classList.contains("is-diagram")) {
-    pre.style.fontSize = "";
-    const basePx = parseFloat(getComputedStyle(pre).fontSize) || 12.5;
-    const prevMinW = code.style.minWidth;
-    code.style.minWidth = "0";
-    const contentW = code.scrollWidth;
-    code.style.minWidth = prevMinW;
-
-    const needsFit = contentW > availW + 2;
-    if (fitBtn) {
-      fitBtn.classList.toggle("is-needed", needsFit || blk.dataset.fitManual === "on");
-    }
-    const wantFit = blk.dataset.fitManual === "on"
-      || (blk.dataset.fitManual !== "off" && needsFit && !blk.closest("#md-reader-body"));
-
-    if (wantFit && needsFit) {
-      const targetPx = Math.max(8.5, Math.floor(basePx * (availW / contentW) * 2) / 2);
-      if (targetPx < basePx) {
-        pre.style.fontSize = `${targetPx}px`;
-        blk.classList.add("is-fitted");
-        fitBtn?.classList.add("active");
-      } else {
-        blk.classList.remove("is-fitted");
-        fitBtn?.classList.remove("active");
+function _measureAndFitCodeBlockBatch(blocks) {
+  // Phase 1: bind listeners/observers and collect layout measurements (READS ONLY)
+  // to avoid interleaved forced synchronous reflows when dragging pane resizers.
+  const plans = [];
+  for (const blk of blocks) {
+    if (!blk || !blk.isConnected) {
+      if (_codeBlockRO && blk && blk._codeRoBound) {
+        _codeBlockRO.unobserve(blk);
+        blk._codeRoBound = false;
       }
+      continue;
+    }
+    const pre = blk.querySelector("pre");
+    const code = pre && pre.querySelector("code");
+    if (!pre || !code) continue;
+
+    if (!pre._codeOverflowBound) {
+      pre._codeOverflowBound = true;
+      pre.addEventListener("scroll", () => _updateCodeOverflow(blk), { passive: true });
+    }
+    if (_codeBlockRO && !blk._codeRoBound) {
+      blk._codeRoBound = true;
+      _codeBlockRO.observe(blk);
+    }
+
+    const fitBtn = blk.querySelector(".code-fit");
+    if (blk.classList.contains("wrapped")) {
+      plans.push({ blk, pre, fitBtn, mode: "wrapped" });
+      continue;
+    }
+
+    const cs = getComputedStyle(pre);
+    const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+    const availW = pre.clientWidth - padX;
+    if (availW <= 40) continue;
+
+    const isDiagram = blk.classList.contains("is-diagram");
+    if (!isDiagram) {
+      const hasRight = pre.scrollWidth > pre.clientWidth + 2 && (pre.scrollLeft + pre.clientWidth < pre.scrollWidth - 2);
+      plans.push({ blk, pre, fitBtn, mode: "overflow", hasRight });
     } else {
-      blk.classList.remove("is-fitted");
-      fitBtn?.classList.remove("active");
+      plans.push({ blk, pre, code, fitBtn, mode: "diagram", availW });
     }
   }
-  _updateCodeOverflow(blk);
+
+  // Diagram reset + measure pass (only for diagram blocks, batched)
+  const diagrams = plans.filter((p) => p.mode === "diagram");
+  for (const p of diagrams) {
+    p.pre.style.fontSize = "";
+    p.prevMinW = p.code.style.minWidth;
+    p.code.style.minWidth = "0";
+  }
+  for (const p of diagrams) {
+    p.basePx = parseFloat(getComputedStyle(p.pre).fontSize) || 12.5;
+    p.contentW = p.code.scrollWidth;
+  }
+
+  // Phase 2: apply all DOM writes in one pass
+  for (const p of plans) {
+    if (p.mode === "wrapped") {
+      p.pre.style.fontSize = "";
+      p.blk.classList.remove("is-fitted");
+      p.fitBtn?.classList.remove("active");
+    } else if (p.mode === "overflow") {
+      p.blk.classList.toggle("has-overflow-right", p.hasRight);
+    } else if (p.mode === "diagram") {
+      p.code.style.minWidth = p.prevMinW;
+      const needsFit = p.contentW > p.availW + 2;
+      if (p.fitBtn) {
+        p.fitBtn.classList.toggle("is-needed", needsFit || p.blk.dataset.fitManual === "on");
+      }
+      const wantFit = p.blk.dataset.fitManual === "on"
+        || (p.blk.dataset.fitManual !== "off" && needsFit && !p.blk.closest("#md-reader-body"));
+      if (wantFit && needsFit) {
+        const targetPx = Math.max(8.5, Math.floor(p.basePx * (p.availW / p.contentW) * 2) / 2);
+        if (targetPx < p.basePx) {
+          p.pre.style.fontSize = `${targetPx}px`;
+          p.blk.classList.add("is-fitted");
+          p.fitBtn?.classList.add("active");
+        } else {
+          p.blk.classList.remove("is-fitted");
+          p.fitBtn?.classList.remove("active");
+        }
+      } else {
+        p.blk.classList.remove("is-fitted");
+        p.fitBtn?.classList.remove("active");
+      }
+    }
+  }
+
+  // Final overflow indicator sync for blocks whose font-size/wrap changed
+  for (const p of plans) {
+    if (p.mode !== "overflow") _updateCodeOverflow(p.blk);
+  }
+}
+
+function _measureAndFitCodeBlock(blk) {
+  _measureAndFitCodeBlockBatch([blk]);
 }
 
 function _flushCodeEnhanceSoon() {
@@ -1134,14 +1172,26 @@ function _flushCodeEnhanceSoon() {
     _codeEnhanceRaf = 0;
     const targets = Array.from(_pendingCodeEnhance);
     _pendingCodeEnhance.clear();
+    const blocks = [];
+    const seen = new Set();
     for (const target of targets) {
-      if (!target || !target.isConnected) continue;
+      if (!target) continue;
+      if (!target.isConnected) {
+        if (_codeBlockRO && target._codeRoBound) {
+          _codeBlockRO.unobserve(target);
+          target._codeRoBound = false;
+        }
+        continue;
+      }
       if (target.classList && target.classList.contains("code-block")) {
-        _measureAndFitCodeBlock(target);
+        if (!seen.has(target)) { seen.add(target); blocks.push(target); }
       } else if (target.querySelectorAll) {
-        target.querySelectorAll(".code-block").forEach(_measureAndFitCodeBlock);
+        target.querySelectorAll(".code-block").forEach((b) => {
+          if (!seen.has(b)) { seen.add(b); blocks.push(b); }
+        });
       }
     }
+    if (blocks.length) _measureAndFitCodeBlockBatch(blocks);
   });
 }
 
@@ -1710,6 +1760,91 @@ function appendTraceThinking(a, text, { streaming = false } = {}) {
   }
 }
 
+const _RO_EXPLORE_TOOLS = new Set(["read_file", "glob", "grep"]);
+
+function _updateReadOnlyGroupLabel(grp) {
+  if (!grp) return;
+  const body = grp.querySelector(":scope > .ro-tool-group-body");
+  const lbl = grp.querySelector(":scope > summary .ro-grp-lbl");
+  if (!body || !lbl) return;
+  const cards = [...body.querySelectorAll(":scope > .tool")];
+  const counts = new Map();
+  cards.forEach((c) => {
+    const nm = c._name || c.querySelector(".tname")?.textContent || "tool";
+    counts.set(nm, (counts.get(nm) || 0) + 1);
+  });
+  const detail = [...counts.entries()].map(([k, v]) => `${k}×${v}`).join(" · ");
+  lbl.textContent = currentLang === "en"
+    ? `Explored ${cards.length} steps (${detail})`
+    : `已探查 ${cards.length} 步（${detail}）`;
+}
+
+function _compactTrailingReadOnlyTools(a) {
+  if (!a || !a.traceSteps) return;
+  const isCompletedRoCard = (node) => (
+    node && node.classList && node.classList.contains("tool")
+    && !node.classList.contains("is-running")
+    && !node.classList.contains("open")
+    && _RO_EXPLORE_TOOLS.has(node._name || "")
+  );
+  const children = [...a.traceSteps.children];
+  const run = [];
+  let idx = children.length - 1;
+  while (idx >= 0 && isCompletedRoCard(children[idx])) {
+    run.unshift(children[idx]);
+    idx -= 1;
+  }
+  if (!run.length) return;
+  const prev = idx >= 0 ? children[idx] : null;
+  if (prev && prev.classList && prev.classList.contains("ro-tool-group")) {
+    const body = prev.querySelector(":scope > .ro-tool-group-body");
+    if (body) {
+      run.forEach((c) => body.appendChild(c));
+      _updateReadOnlyGroupLabel(prev);
+      return;
+    }
+  }
+  if (run.length < 4) return;
+  const grp = el("details", "ro-tool-group");
+  const sum = el("summary", "ro-tool-group-sum");
+  sum.innerHTML = SVG_CHEV_R;
+  sum.appendChild(el("span", "ro-grp-lbl", ""));
+  const body = el("div", "ro-tool-group-body");
+  grp.appendChild(sum);
+  grp.appendChild(body);
+  a.traceSteps.insertBefore(grp, run[0]);
+  run.forEach((c) => body.appendChild(c));
+  _updateReadOnlyGroupLabel(grp);
+}
+
+function updateSubagentCardProgress(a, ev) {
+  if (!a || !ev) return;
+  const tid = String(ev.tool_use_id || "");
+  let card = null;
+  if (tid && a.traceSteps) {
+    card = a.traceSteps.querySelector(`.tool[data-tool-use-id="${CSS.escape(tid)}"]`);
+  }
+  if (!card && a._openTools) {
+    for (const c of a._openTools.cards()) {
+      if (c._name === "task") { card = c; break; }
+    }
+  }
+  if (!card) return;
+  let bar = card.querySelector(":scope > .tsubprog");
+  if (!bar) {
+    bar = el("div", "tsubprog mono");
+    const tbody = card.querySelector(":scope > .tbody");
+    if (tbody) card.insertBefore(bar, tbody);
+    else card.appendChild(bar);
+  }
+  const step = Number(ev.step || 0);
+  const maxT = Number(ev.max_turns || 0);
+  const roleTag = ev.agent_type ? `[${ev.agent_type}] ` : "";
+  const stepTag = maxT > 0 ? `${step}/${maxT}` : `#${step}`;
+  const toolPart = ev.tool ? `${ev.tool}${ev.preview ? ` ${ev.preview}` : ""}` : "";
+  bar.textContent = `${roleTag}Step ${stepTag}${toolPart ? ` · ${toolPart}` : ""}`;
+}
+
 function appendToolCard(a, { name, input, tool_use_id = "", output = "", is_error = false, status = "running", startedAt = 0, durationMs = null }) {
   ensureTrace(a, { open: !a.finalized, running: !a.finalized });
   const isRunning = status === "running";
@@ -1784,6 +1919,9 @@ function appendToolCard(a, { name, input, tool_use_id = "", output = "", is_erro
     a._openTools.start({ tool_use_id, name }, card);
   }
   if (is_error) a.errCount += 1;
+  if (!isRunning && !is_error && _RO_EXPLORE_TOOLS.has(name || "")) {
+    _compactTrailingReadOnlyTools(a);
+  }
   return card;
 }
 
@@ -1856,7 +1994,7 @@ function finalizeAssistantTurn(a, { cancelled = false, mode = "", turnCost = 0 }
 globalThis._bucketBuffer = null; // { sid, gen, events: [] } while async loadBucketedHistory awaits /buckets
 const _LIVE_STREAM_TYPES = new Set([
   "text_delta", "stream_end", "text_block", "reasoning_delta",
-  "tool_start", "tool_result", "phase", "turn_done", "turn_cancelled",
+  "tool_start", "tool_result", "subagent_progress", "phase", "turn_done", "turn_cancelled",
   "turn_policy", "mode_changed", "plan_approval_request", "plan_approval_resolved",
   "checkpoint", "external_prompt", "plan", "error",
 ]);
@@ -2035,11 +2173,17 @@ function render(ev) {
       if (atBottom()) scroll();
       return;
     }
+    case "subagent_progress": {
+      const a = ensureAssistant();
+      updateSubagentCardProgress(a, ev);
+      return;
+    }
     case "tool_result": {
       const a = ensureAssistant();
       const card = a._openTools?.finish(ev);
       if (card) {
         card.classList.remove("is-running");
+        card.querySelector(":scope > .tsubprog")?.remove();
         if (card._ttime && card._startedMs > 0) {
           const endMs = ev.ts ? (ev.ts > 1e12 ? ev.ts : ev.ts * 1000) : Date.now();
           const durMs = Math.max(0, endMs - card._startedMs);
@@ -2065,6 +2209,8 @@ function render(ev) {
           card.querySelector('[role="button"]')?.setAttribute("aria-expanded", "true");
           if (a.traceEl) a.traceEl.open = true;
           a.errCount += 1;
+        } else if (_RO_EXPLORE_TOOLS.has(ev.name || "")) {
+          _compactTrailingReadOnlyTools(a);
         }
       }
       updateTraceSummary(a, { done: false });
@@ -6208,6 +6354,24 @@ async function setHistoryViewMode(mode) {
   await loadBucketedHistory(sid, mode);
 }
 
+// Cap concurrent bucket /messages fetches so "Expand All" never blasts N parallel requests.
+const _BUCKET_FETCH_MAX = 4;
+let _bucketFetchActive = 0;
+const _bucketFetchWaiters = [];
+async function _runBucketFetch(fn) {
+  if (_bucketFetchActive >= _BUCKET_FETCH_MAX) {
+    await new Promise((resolve) => _bucketFetchWaiters.push(resolve));
+  }
+  _bucketFetchActive += 1;
+  try {
+    return await fn();
+  } finally {
+    _bucketFetchActive -= 1;
+    const next = _bucketFetchWaiters.shift();
+    if (next) next();
+  }
+}
+
 async function loadBucketedHistory(sid, gran, { tailMessages = null, tailStart = 0, isLiveBusy = false, liveEvents = null } = {}) {
   const gen = ++historyBucketsGen;
   const buf = isLiveBusy ? { sid, gen, events: [] } : null;
@@ -6277,7 +6441,8 @@ async function loadBucketedHistory(sid, gran, { tailMessages = null, tailStart =
           loadingNode = el("div", "hist-bucket-loading", currentLang === "en" ? "Loading…" : "正在按需加载…");
           body.insertBefore(loadingNode, older.nextSibling || boundary);
           const url = "/api/sessions/" + encodeURIComponent(sid) + "/messages?start=" + start + "&end=" + cursor;
-          items = (await safe(url))?.messages;
+          const fetchFn = typeof _runBucketFetch === "function" ? () => _runBucketFetch(() => safe(url)) : () => safe(url);
+          items = (await fetchFn())?.messages;
           if (activeSession !== sid || gen !== historyBucketsGen || !det.open || myOpenGen !== openGen) return;
         }
         if (!Array.isArray(items)) {
@@ -11976,16 +12141,10 @@ function showPlanApprovalCard(ev) {
   let feedbackText = "";
   let chosenTarget = targetMode;
 
-  let dismissTimer = 0;
   function dismissCardNow() {
-    if (dismissTimer) { clearTimeout(dismissTimer); dismissTimer = 0; }
     if (!card.isConnected || card.classList.contains("is-fading")) return;
     card.classList.add("is-fading");
     setTimeout(() => { if (card.isConnected) card.remove(); }, 380);
-  }
-  function scheduleAutoDismiss(delayMs) {
-    if (dismissTimer) clearTimeout(dismissTimer);
-    dismissTimer = setTimeout(dismissCardNow, delayMs);
   }
 
   function renderResolved(decision, fb, modeUsed) {
@@ -12001,6 +12160,25 @@ function showPlanApprovalCard(ev) {
         : (isEn ? `Staying in PLAN mode (v${version})` : `暂不执行，留在 Plan 模式（v${version}）`);
     head.appendChild(el("span", badgeCls, badgeTxt));
     head.appendChild(el("span", "pa-title-sm", title));
+    if (planMd.trim()) {
+      const viewBtn = el("button", "plan-btn ghost", isEn ? "View Plan" : "查看方案");
+      viewBtn.type = "button";
+      viewBtn.style.marginLeft = "auto";
+      viewBtn.onclick = () => {
+        let preview = card.querySelector(":scope > .pa-body");
+        if (preview) {
+          preview.remove();
+          viewBtn.textContent = isEn ? "View Plan" : "查看方案";
+        } else {
+          preview = el("div", "pa-body md");
+          preview.innerHTML = renderMarkdown(planMd);
+          wireCodeCopies(preview);
+          card.appendChild(preview);
+          viewBtn.textContent = isEn ? "Hide Plan" : "收起方案";
+        }
+      };
+      head.appendChild(viewBtn);
+    }
     const closeBtn = el("button", "pa-dismiss", "×");
     closeBtn.type = "button";
     closeBtn.title = isEn ? "Dismiss" : "关闭提示";
@@ -12011,14 +12189,6 @@ function showPlanApprovalCard(ev) {
     if (fb) {
       card.appendChild(el("div", "pa-resolved-note", (isEn ? "Note: " : "意见：") + fb));
     }
-    const autoHideMs = decision === "approve" ? 4500 : 6000;
-    card.addEventListener("mouseenter", () => {
-      if (dismissTimer) { clearTimeout(dismissTimer); dismissTimer = 0; }
-    });
-    card.addEventListener("mouseleave", () => {
-      if (!card.classList.contains("is-fading")) scheduleAutoDismiss(1500);
-    });
-    scheduleAutoDismiss(autoHideMs);
   }
 
   function submitDecision(decision) {
