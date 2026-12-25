@@ -3,12 +3,26 @@ from __future__ import annotations
 
 import asyncio
 import os
+import weakref
 from typing import Any, Awaitable, Callable
 
 from . import workspace as _ws
 from .llm.base import ToolCall
+from .subagent.runner import normalize_agent_type
 
 Result = dict[str, Any]
+
+_GLOBAL_TOOL_SLOTS = 12
+_LOOP_SEMAPHORES: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
+
+
+def _global_slots() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _LOOP_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(_GLOBAL_TOOL_SLOTS)
+        _LOOP_SEMAPHORES[loop] = sem
+    return sem
 
 
 def _file_key(call: ToolCall) -> str | None:
@@ -29,6 +43,17 @@ def _write_target(call: ToolCall) -> str | None:
     return _file_key(call)
 
 
+def _is_barrier_call(call: ToolCall) -> bool:
+    """True for shell commands or write-capable `task` calls that must not race
+    with sibling file writes in the same assistant batch."""
+    if call.name == "bash":
+        return True
+    if call.name == "task":
+        agent_type = (call.input or {}).get("agent_type")
+        return normalize_agent_type(agent_type) != "explore"
+    return False
+
+
 async def dispatch_tools(
     calls: list[ToolCall],
     dispatch: Callable[[ToolCall, int], Awaitable[Result]],
@@ -36,21 +61,23 @@ async def dispatch_tools(
 ) -> list[Result]:
     """Stream tool completions live but return results in provider request order.
 
-    Serializes read/write operations touching the same file, and places a barrier
-    around shell (`bash`) calls whenever the batch also writes files so tests or
-    linters never observe a half-written workspace.
+    Serializes read/write operations touching the same file, caps global
+    concurrency across nested subagents, and places a barrier around shell
+    (`bash`) and write-capable `task` calls whenever the batch also writes files
+    so tests, linters, or subagents never observe a half-written workspace.
     """
     batch = len(calls)
     if not batch:
         return []
     slots = asyncio.Semaphore(6)
+    gslots = _global_slots()
     results: list[Result] = [{} for _ in calls]
 
     async def run_group(indices: list[int]) -> None:
         for index in indices:
             call = calls[index]
             try:
-                async with slots:
+                async with slots, gslots:
                     results[index] = await dispatch(call, batch)
             except Exception as exc:
                 results[index] = on_error(call, exc)
@@ -62,11 +89,11 @@ async def dispatch_tools(
     write_targets = {t for c in calls if (t := _write_target(c)) is not None}
     has_writes = bool(write_targets)
 
-    # Split into barrier waves when `bash` co-occurs with file writes in the same batch.
+    # Split into barrier waves when `bash` or write-capable `task` co-occurs with file writes.
     waves: list[list[int]] = []
     cur: list[int] = []
     for i, call in enumerate(calls):
-        if has_writes and call.name == "bash":
+        if has_writes and _is_barrier_call(call):
             if cur:
                 waves.append(cur)
                 cur = []

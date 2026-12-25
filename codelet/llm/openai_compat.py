@@ -101,13 +101,65 @@ class OpenAICompatClient(LLMClient):
         if base_url:
             kwargs["base_url"] = base_url
         self._client = OpenAI(**kwargs)
-        # Remember per-client unsupported optional hints so we never pay a
-        # failed 400 round-trip more than once per endpoint.
-        self._prompt_cache_key_unsupported = False
-        self._cache_control_unsupported = False
+        # Remember per-model unsupported optional hints so a fallback on a cheap
+        # aux/subagent model never poisons the main model's prompt caching.
+        self._prompt_cache_key_unsupported_models: set[str] = set()
+        self._cache_control_unsupported_models: set[str] = set()
         self._unsupported_efforts: set[tuple[str, str]] = set()
         self._stream_options_unsupported = False
         self._max_tokens_cap: dict[str, int] = {}
+
+    @property
+    def _prompt_cache_key_unsupported(self) -> bool:
+        return bool(getattr(self, "_prompt_cache_key_unsupported_models", ()))
+
+    @_prompt_cache_key_unsupported.setter
+    def _prompt_cache_key_unsupported(self, value: bool) -> None:
+        if not value:
+            self._prompt_cache_key_unsupported_models = set()
+        else:
+            s = getattr(self, "_prompt_cache_key_unsupported_models", None)
+            if s is None:
+                self._prompt_cache_key_unsupported_models = {"*"}
+            else:
+                s.add("*")
+
+    @property
+    def _cache_control_unsupported(self) -> bool:
+        return bool(getattr(self, "_cache_control_unsupported_models", ()))
+
+    @_cache_control_unsupported.setter
+    def _cache_control_unsupported(self, value: bool) -> None:
+        if not value:
+            self._cache_control_unsupported_models = set()
+        else:
+            s = getattr(self, "_cache_control_unsupported_models", None)
+            if s is None:
+                self._cache_control_unsupported_models = {"*"}
+            else:
+                s.add("*")
+
+    def _is_prompt_cache_key_unsupported(self, ml: str) -> bool:
+        s = getattr(self, "_prompt_cache_key_unsupported_models", None)
+        return bool(s and (ml in s or "*" in s))
+
+    def _is_cache_control_unsupported(self, ml: str) -> bool:
+        s = getattr(self, "_cache_control_unsupported_models", None)
+        return bool(s and (ml in s or "*" in s))
+
+    def _mark_prompt_cache_key_unsupported(self, ml: str) -> None:
+        s = getattr(self, "_prompt_cache_key_unsupported_models", None)
+        if s is None:
+            s = set()
+            self._prompt_cache_key_unsupported_models = s
+        s.add(ml)
+
+    def _mark_cache_control_unsupported(self, ml: str) -> None:
+        s = getattr(self, "_cache_control_unsupported_models", None)
+        if s is None:
+            s = set()
+            self._cache_control_unsupported_models = s
+        s.add(ml)
 
     @staticmethod
     def _is_reasoning_capable_model(model: str) -> bool:
@@ -184,7 +236,7 @@ class OpenAICompatClient(LLMClient):
 
         ml = (model or "").lower()
         use_cc = (
-            not self._cache_control_unsupported
+            not self._is_cache_control_unsupported(ml)
             and ("claude" in ml or "gemini" in ml)
             and bool(oa_messages)
         )
@@ -222,7 +274,7 @@ class OpenAICompatClient(LLMClient):
         if mapped_eff:
             kwargs["reasoning_effort"] = mapped_eff
 
-        if prompt_cache_key and not self._prompt_cache_key_unsupported:
+        if prompt_cache_key and not self._is_prompt_cache_key_unsupported(ml):
             kwargs["prompt_cache_key"] = prompt_cache_key
 
         def _strip_optional(
@@ -319,7 +371,7 @@ class OpenAICompatClient(LLMClient):
                     cur_kw = _strip_optional(cur_kw, drop_cache_key=True, drop_cache_control=False, drop_effort=False)
                     try:
                         res = self._chat_streaming(cur_kw, _tracked_text, on_reasoning=r_cb, include_usage=use_stream_opts)
-                        self._prompt_cache_key_unsupported = True
+                        self._mark_prompt_cache_key_unsupported(ml)
                         return res
                     except Exception as exc2:
                         check_cancelled()
@@ -331,7 +383,7 @@ class OpenAICompatClient(LLMClient):
                     cur_kw = _strip_optional(cur_kw, drop_cache_key=True, drop_cache_control=True, drop_effort=False)
                     try:
                         res = self._chat_streaming(cur_kw, _tracked_text, on_reasoning=r_cb, include_usage=use_stream_opts)
-                        self._cache_control_unsupported = True
+                        self._mark_cache_control_unsupported(ml)
                         return res
                     except Exception as exc3:
                         check_cancelled()
@@ -399,7 +451,7 @@ class OpenAICompatClient(LLMClient):
                 cur_kw = _strip_optional(cur_kw, drop_cache_key=True, drop_cache_control=False, drop_effort=False)
                 try:
                     response = self._client.chat.completions.create(**cur_kw)
-                    self._prompt_cache_key_unsupported = True
+                    self._mark_prompt_cache_key_unsupported(ml)
                 except Exception as exc2:
                     if not self._is_bad_request(exc2):
                         raise
@@ -407,7 +459,7 @@ class OpenAICompatClient(LLMClient):
                 cur_kw = _strip_optional(cur_kw, drop_cache_key=True, drop_cache_control=True, drop_effort=False)
                 try:
                     response = self._client.chat.completions.create(**cur_kw)
-                    self._cache_control_unsupported = True
+                    self._mark_cache_control_unsupported(ml)
                 except Exception as exc3:
                     if not self._is_bad_request(exc3):
                         raise

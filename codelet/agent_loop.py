@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import hashlib
 import inspect
 import json
@@ -33,6 +34,15 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterator, Union
+
+_CURRENT_TOOL_USE_ID: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "codelet_current_tool_use_id", default=""
+)
+
+
+def current_tool_use_id() -> str:
+    """Return the active `tool_use_id` inside the current tool execution task."""
+    return _CURRENT_TOOL_USE_ID.get()
 
 from rich.console import Console
 from rich.syntax import Syntax
@@ -294,11 +304,10 @@ class AgentLoop:
         else:
             self._sink = RichSink(self.console)
 
-        # Stream assistant text live (+ spinner). Off for subagents -- their
-        # output isn't shown to the user, and concurrent subagents would
-        # interleave on the console. Also skipped at call time when the sink
-        # doesn't want deltas (non-TTY terminals, headless).
-        self._stream = (not _is_subagent) and getattr(self.config, "stream", True)
+        # Stream assistant text live (+ spinner). Governed per-sink by `wants_stream`:
+        # NullSink sets `wants_stream=False` (non-streaming), while SubAgentProgressSink
+        # sets `wants_stream=True` for abortable silent streaming (no text printed).
+        self._stream = getattr(self.config, "stream", True)
 
         # Skills: project-local + user-global. Loaded once; SubAgentSession
         # passes the same instance into child loops by reference (cheap copy).
@@ -1493,6 +1502,8 @@ class AgentLoop:
         return approved, meta
 
     async def _maybe_create_turn_checkpoint(self, tool_name: str) -> None:
+        if self._is_subagent:
+            return
         auto_cfg = getattr(self.config, "autonomy", None)
         if not (auto_cfg and auto_cfg.auto_checkpoint_enabled) or self._turn_checkpoint_created:
             return
@@ -2533,7 +2544,11 @@ class AgentLoop:
 
     async def _dispatch_one(self, call: ToolCall, batch: int = 1) -> dict[str, Any]:
         started = Trajectory.now_ms()
-        result, outcome, raw = await self._dispatch_gated(call)
+        tok = _CURRENT_TOOL_USE_ID.set(call.id)
+        try:
+            result, outcome, raw = await self._dispatch_gated(call)
+        finally:
+            _CURRENT_TOOL_USE_ID.reset(tok)
         elapsed_ms = round(Trajectory.now_ms() - started, 1)
         if self.trajectory is not None:
             self._trace("tool_call", tool_use_id=call.id, name=call.name,

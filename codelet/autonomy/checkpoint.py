@@ -63,9 +63,14 @@ class CheckpointManager:
     def _write_all(self, data: dict[str, list[dict[str, Any]]]) -> None:
         path = _checkpoints_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
+        tmp = path.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        _replace_with_retry(str(tmp), path)
+        try:
+            _replace_with_retry(str(tmp), path)
+        except Exception:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise
 
     def list_checkpoints(self, workspace: str | Path) -> list[dict[str, Any]]:
         data = self._read_all()

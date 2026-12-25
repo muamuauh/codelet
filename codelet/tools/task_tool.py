@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from ..subagent.runner import MAX_SUBAGENT_DEPTH, SubAgentSession, SubAgentSpec
+from ..subagent.runner import MAX_SUBAGENT_DEPTH, SubAgentSession, SubAgentSpec, normalize_agent_type
 from .base import Tool, ToolResult
 
 if TYPE_CHECKING:
@@ -20,11 +20,13 @@ if TYPE_CHECKING:
 
 class TaskTool(Tool):
     def is_read_only(self, params: dict[str, Any]) -> bool:
-        # A subagent inherits the parent's config, so under PLAN it is read-only
-        # too. A read-only *turn* is the parent loop's state and does not reach
-        # the child, so outside PLAN a subagent counts as writing.
+        # `explore` subagents are strictly read-only presets, so they are safe
+        # in PLAN mode and read-only turns. Under PLAN mode all subagents inherit
+        # read-only config too.
         from ..config import PermissionMode
-        return self._parent.config.permission_mode == PermissionMode.PLAN
+        if self._parent.config.permission_mode == PermissionMode.PLAN:
+            return True
+        return normalize_agent_type(params.get("agent_type")) == "explore"
 
     def __init__(self, parent: "AgentLoop") -> None:
         # Store the parent reference; we read its current depth + registry
@@ -51,7 +53,10 @@ class TaskTool(Tool):
             "properties": {
                 "description": {"type": "string", "description": "Short task label (3-7 words)."},
                 "prompt": {"type": "string", "description": "Self-contained task prompt (no parent context)."},
-                "agent_type": {"type": "string", "description": "Role hint (default: general)."},
+                "agent_type": {
+                    "type": "string",
+                    "description": "Preset role: 'explore' (read-only search/read, fast slim prefix) or 'worker' (read-write + shell, default).",
+                },
                 "allowed_tools": {"type": "array", "items": {"type": "string"}, "description": "Tool name whitelist."},
                 "max_turns": {"type": "integer", "description": "Step cap override."},
                 "timeout_seconds": {"type": "number", "description": "Soft timeout in seconds (0 = unlimited)."},
@@ -65,7 +70,7 @@ class TaskTool(Tool):
         if not prompt:
             return ToolResult(output="Error: 'prompt' is required.", is_error=True)
 
-        agent_type = (params.get("agent_type") or "general").strip() or "general"
+        agent_type = normalize_agent_type(params.get("agent_type"))
         allowed_tools_raw = params.get("allowed_tools")
         allowed_tools = (
             tuple(str(t) for t in allowed_tools_raw) if isinstance(allowed_tools_raw, list) else None
@@ -84,6 +89,7 @@ class TaskTool(Tool):
             except (TypeError, ValueError):
                 timeout_override = None
 
+        from ..agent_loop import current_tool_use_id
         session = SubAgentSession(
             parent_config=self._parent.config,
             parent_registry=self._parent.registry,
@@ -102,6 +108,7 @@ class TaskTool(Tool):
             allowed_tools=allowed_tools,
             max_turns=max_turns_override,
             timeout_seconds=timeout_override,
+            tool_use_id=current_tool_use_id(),
         )
         result = await session.run(spec)
 

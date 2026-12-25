@@ -120,7 +120,8 @@ def _build_config(args: argparse.Namespace, settings: dict[str, Any]) -> Config:
                 "subagent_max_turns", "subagent_max_depth", "subagent_max_summary_chars"):
         if key in settings and isinstance(settings[key], int):
             setattr(cfg, key, settings[key])
-    for key in ("compact_threshold_ratio", "compact_clear_ratio", "compact_hot_clear_ratio", "turn_cost_limit_usd"):
+    for key in ("compact_threshold_ratio", "compact_clear_ratio", "compact_hot_clear_ratio",
+                "turn_cost_limit_usd", "subagent_timeout_seconds"):
         if key in settings:
             try:
                 setattr(cfg, key, float(settings[key]))

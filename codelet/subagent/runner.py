@@ -14,6 +14,8 @@ Result protocol:
 """
 from __future__ import annotations
 
+import inspect
+import time
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
@@ -21,6 +23,7 @@ from rich.console import Console
 
 from ..config import Config
 from ..context import ConversationContext
+from ..events import NullSink
 from ..hooks.runner import HookRunner
 from ..llm.base import LLMClient
 from ..skills.loader import SkillIndex
@@ -36,6 +39,108 @@ PER_SUBAGENT_TURN_CAP = 20      # default max turns per subagent (configurable v
 MAX_SUMMARY_CHARS = 8_000       # default summary char cap back to parent (configurable via Config.subagent_max_summary_chars)
 DEFAULT_SUBAGENT_TIMEOUT_SECONDS = 180.0  # wall-clock soft cap per subagent (0 = unlimited)
 
+EXPLORE_TOOLS: tuple[str, ...] = ("read_file", "glob", "grep", "web_search", "web_fetch")
+_EXPLORE_ALIASES = frozenset({
+    "explore", "explorer", "research", "researcher", "search",
+    "read", "readonly", "read-only", "read_only", "audit", "review", "inspector",
+})
+
+
+def normalize_agent_type(raw: str | None) -> str:
+    """Normalize free-form `agent_type` strings into two stable presets (`explore` | `worker`).
+
+    Keeping a fixed 2-role enum prevents prompt/cache-key fragmentation across
+    consecutive subagent spawns and lets `explore` run as a slim read-only preset.
+    """
+    val = str(raw or "").strip().lower().replace(" ", "_")
+    if val in _EXPLORE_ALIASES:
+        return "explore"
+    return "worker"
+
+
+def _compact_tool_arg_preview(name: str, tool_input: dict[str, Any]) -> str:
+    if not isinstance(tool_input, dict):
+        return ""
+    for key in ("path", "file_path", "pattern", "query", "command", "url", "description"):
+        val = tool_input.get(key)
+        if val:
+            s = " ".join(str(val).split())
+            return s[:64] + ("…" if len(s) > 64 else "")
+    return ""
+
+
+class SubAgentProgressSink(NullSink):
+    """Lightweight sink for subagents: suppresses raw text/console spam while
+    forwarding throttled 1-line step progress to the parent's UI sink and
+    enabling abortable silent streaming."""
+
+    def __init__(
+        self,
+        *,
+        parent_sink: Any = None,
+        tool_use_id: str = "",
+        description: str = "",
+        agent_type: str = "worker",
+        max_turns: int = PER_SUBAGENT_TURN_CAP,
+        allow_stream: bool = False,
+    ) -> None:
+        self._parent_sink = parent_sink
+        self._tool_use_id = tool_use_id
+        self._description = description
+        self._agent_type = agent_type
+        self._max_turns = max_turns
+        self.wants_stream = bool(allow_stream)
+        self._step = 0
+        self._last_emit = 0.0
+
+    def tool_start(self, name: str, tool_input: dict[str, Any], *, tool_use_id: str = "") -> None:
+        self._step += 1
+        emit_fn = getattr(self._parent_sink, "_emit", None)
+        if not callable(emit_fn) or not self._tool_use_id:
+            return
+        now = time.monotonic()
+        if self._step > 1 and (now - self._last_emit) < 0.25:
+            return
+        self._last_emit = now
+        try:
+            emit_fn({
+                "type": "subagent_progress",
+                "tool_use_id": self._tool_use_id,
+                "description": self._description,
+                "agent_type": self._agent_type,
+                "step": self._step,
+                "max_turns": self._max_turns,
+                "tool": name,
+                "preview": _compact_tool_arg_preview(name, tool_input),
+            })
+        except Exception:
+            pass
+
+
+def _resolve_subagent_context_window(parent_config: Config, sub_model: str) -> int:
+    """Recalculate `context_window` when the subagent uses a different model than
+    the parent so a smaller subagent model never inherits a 1M window and hits 400."""
+    if not sub_model or sub_model == parent_config.model:
+        return parent_config.context_window
+    try:
+        from ..llm.models import ModelCatalog
+        snap = ModelCatalog().get_cached(
+            getattr(parent_config, "base_url", None),
+            provider=getattr(getattr(parent_config, "provider", None), "value", "openai"),
+        )
+        if snap and getattr(snap, "models", None):
+            for info in snap.models:
+                if getattr(info, "id", None) == sub_model and getattr(info, "context_length", None):
+                    return max(8192, int(info.context_length))
+    except Exception:
+        pass
+    # Safe heuristic fallback if the model isn't in cache yet: avoid carrying a
+    # 1M+ parent context window onto a smaller/unknown model.
+    ml = sub_model.lower()
+    if parent_config.context_window > 200_000 and not any(tok in ml for tok in ("gemini", "1m", "million")):
+        return 128_000
+    return parent_config.context_window
+
 
 @dataclass(frozen=True)
 class SubAgentSpec:
@@ -43,10 +148,11 @@ class SubAgentSpec:
 
     description: str
     prompt: str
-    agent_type: str = "general"
-    allowed_tools: tuple[str, ...] | None = None  # None = inherit parent registry
+    agent_type: str = "worker"
+    allowed_tools: tuple[str, ...] | None = None  # None = preset / inherit parent registry
     max_turns: int | None = None
     timeout_seconds: float | None = None
+    tool_use_id: str = ""
 
 
 @dataclass
@@ -241,26 +347,48 @@ class SubAgentSession:
         # Imported here to avoid the agent_loop -> subagent -> agent_loop cycle.
         import asyncio
         from ..agent_loop import AgentLoop
-        from ..events import NullSink
+
+        norm_type = normalize_agent_type(spec.agent_type)
+        is_explore = norm_type == "explore"
 
         # Hand the child a copy so unregister/replace inside the child can't
         # mutate the parent's registry.
         registry = _shallow_copy_registry(self._parent_registry)
 
+        # Resolve effective tool whitelist: explicit caller whitelist always wins;
+        # otherwise the `explore` preset restricts strictly to read-only exploration
+        # tools present in the parent registry (~80% smaller prefix).
+        effective_allowed = spec.allowed_tools
+        if effective_allowed is None and is_explore:
+            present = tuple(t for t in EXPLORE_TOOLS if registry.get(t) is not None)
+            if present:
+                effective_allowed = present
+
         cfg_turns = getattr(self._parent_config, "subagent_max_turns", PER_SUBAGENT_TURN_CAP)
         default_turns = max(1, int(cfg_turns if cfg_turns is not None else PER_SUBAGENT_TURN_CAP))
         max_turns = max(1, int(spec.max_turns)) if spec.max_turns else default_turns
-        sub_model = str(getattr(self._parent_config, "subagent_model", "") or "").strip() or self._parent_config.model
+
+        sub_model_cfg = str(getattr(self._parent_config, "subagent_model", "") or "").strip()
+        aux_model_cfg = str(getattr(self._parent_config, "aux_model", "") or "").strip()
+        if is_explore:
+            sub_model = sub_model_cfg or aux_model_cfg or self._parent_config.model
+        else:
+            sub_model = sub_model_cfg or self._parent_config.model
+
         sub_effort_raw = str(getattr(self._parent_config, "subagent_reasoning_effort", "") or "").strip().lower()
-        sub_effort = (
-            sub_effort_raw
-            if sub_effort_raw in ("auto", "off", "low", "medium", "high")
-            else self._parent_config.reasoning_effort
-        )
+        if sub_effort_raw in ("auto", "off", "low", "medium", "high"):
+            sub_effort = sub_effort_raw
+        elif is_explore:
+            sub_effort = "low"
+        else:
+            sub_effort = self._parent_config.reasoning_effort
+
+        child_ctx_window = _resolve_subagent_context_window(self._parent_config, sub_model)
         child_config = replace(
             self._parent_config,
             max_turns=max_turns,
             model=sub_model,
+            context_window=child_ctx_window,
             reasoning_effort=sub_effort,
         )
 
@@ -289,11 +417,10 @@ class SubAgentSession:
         # Forward async parent confirm_callback (Web UI queue) with a `[SubAgent]` label;
         # leave None for headless/CLI parents so non-interactive subagents fail closed
         # instead of blocking on `input()` or silently auto-approving writes.
-        import inspect as _inspect
         child_confirm_cb = None
         if self._parent_loop is not None:
             parent_cb = getattr(self._parent_loop, "_confirm_callback", None)
-            if parent_cb is not None and _inspect.iscoroutinefunction(parent_cb):
+            if parent_cb is not None and inspect.iscoroutinefunction(parent_cb):
                 _sub_label = f"[SubAgent: {spec.description}]"
 
                 async def _wrapped_confirm(tool_name: str, preview: str) -> Any:
@@ -302,18 +429,39 @@ class SubAgentSession:
 
                 child_confirm_cb = _wrapped_confirm
 
+        # Enable silent streaming whenever the LLM client declares an explicit `on_text`
+        # streaming hook so timeout/Stop immediately closes the live HTTP stream via
+        # StreamControl (eliminating ghost billing) while keeping test stubs compatible.
+        client_supports_stream = False
+        try:
+            chat_sig = inspect.signature(self._client.chat)
+            client_supports_stream = "on_text" in chat_sig.parameters
+        except (TypeError, ValueError):
+            client_supports_stream = False
+
+        parent_sink = getattr(self._parent_loop, "_sink", None) if self._parent_loop is not None else None
+        progress_sink = SubAgentProgressSink(
+            parent_sink=parent_sink,
+            tool_use_id=spec.tool_use_id,
+            description=spec.description,
+            agent_type=norm_type,
+            max_turns=max_turns,
+            allow_stream=client_supports_stream and bool(getattr(self._parent_config, "stream", True)),
+        )
+
         # AgentLoop applies `allowed_tools` itself (strip + rebind). We pass it
         # through so dynamic tools (Task/TodoWrite/Skill) bind to the child and
         # honor the spawn-time whitelist.
         child_workspace = getattr(self._parent_loop, "workspace", None) if self._parent_loop is not None else None
+        child_skill_index = None if is_explore else self._skill_index
         child = AgentLoop(
             config=child_config,
             registry=registry,
             client=self._client,
             console=self._console,
-            sink=NullSink(),
-            skill_index=self._skill_index,
-            allowed_tools=spec.allowed_tools,
+            sink=progress_sink,
+            skill_index=child_skill_index,
+            allowed_tools=effective_allowed,
             hook_runner=self._hook_runner,
             telemetry=child_telemetry,
             confirm_callback=child_confirm_cb,
@@ -332,17 +480,17 @@ class SubAgentSession:
             disabled_tools = child._disabled_tools
             parent_key = getattr(self._parent_loop, "_cache_key", None)
             if parent_key:
-                child.set_cache_key(f"{parent_key}:sub:{spec.agent_type}")
+                child.set_cache_key(f"{parent_key}:sub:{norm_type}")
             parent_trace = getattr(self._parent_loop, "trajectory", None)
             if parent_trace is not None:
                 child.trajectory = parent_trace.child(
-                    f"sub{self._parent_depth + 1}:{spec.agent_type}")
+                    f"sub{self._parent_depth + 1}:{norm_type}")
 
         child.context.depth = self._parent_depth + 1
         child.context.set_system_prompt(_build_subagent_prompt(
-            agent_type=spec.agent_type,
+            agent_type=norm_type,
             registry=child.registry,
-            skill_index=self._skill_index,
+            skill_index=child_skill_index,
             max_depth=self.max_depth,
             disabled_skills=disabled_skills,
             disabled_tools=disabled_tools,
@@ -390,8 +538,6 @@ class SubAgentSession:
         synth_succeeded = False
         if needs_synthesis:
             try:
-                import inspect
-
                 if timed_out:
                     reason_line = f"You reached the wall-clock time limit ({timeout_s:g}s)."
                     tag = f"timeout={timeout_s:g}s"
@@ -476,6 +622,19 @@ class SubAgentSession:
         if len(summary_text) > summary_cap:
             summary_text = summary_text[:summary_cap] + "\n... (summary truncated)"
             truncated = True
+
+        # Propagate edited files and test runs back to the parent loop so
+        # verify_before_finish and UI Changes panel reflect subagent writes.
+        if self._parent_loop is not None:
+            child_edits = getattr(child, "last_edited_files", None) or []
+            if child_edits:
+                parent_edits = getattr(self._parent_loop, "last_edited_files", None)
+                if isinstance(parent_edits, list):
+                    for f in child_edits:
+                        if f not in parent_edits:
+                            parent_edits.append(f)
+            if getattr(child, "last_ran_tests", False):
+                self._parent_loop.last_ran_tests = True
 
         # Approximate turns as count of assistant messages in child context.
         turns = sum(1 for m in child.context.messages if m["role"] == "assistant")
