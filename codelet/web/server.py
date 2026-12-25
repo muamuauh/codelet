@@ -5234,6 +5234,15 @@ def create_app(
                     {"ok": False, "error": f"Invalid subagent_reasoning_effort: {se_val}"}, status_code=400
                 )
             user_raw["subagent_reasoning_effort"] = se_val
+        if "proactive_suggestions_enabled" in body:
+            from ..config import AutonomyConfig
+            auto_dict = AutonomyConfig.from_dict(user_raw.get("autonomy")).to_dict()
+            auto_dict["proactive_suggestions_enabled"] = bool(body["proactive_suggestions_enabled"])
+            user_raw["autonomy"] = auto_dict
+            for conn in list(connections):
+                conn.settings["autonomy"] = dict(auto_dict)
+                if conn.agent is not None:
+                    conn.agent.config.autonomy.proactive_suggestions_enabled = bool(body["proactive_suggestions_enabled"])
         if "turn_cost_limit_usd" in body and body["turn_cost_limit_usd"] not in (None, ""):
             try:
                 lim = float(body["turn_cost_limit_usd"])

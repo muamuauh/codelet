@@ -89,7 +89,7 @@ def normalize_input_prediction_config(raw: Any) -> dict[str, Any]:
     mode = str(src.get("mode") or "aux").strip().lower()
     if mode not in INPUT_PREDICTION_MODES:
         mode = "aux"
-    inline_ai_enabled = True if src.get("inline_ai_enabled") is None else bool(src.get("inline_ai_enabled"))
+    inline_ai_enabled = False if src.get("inline_ai_enabled") is None else bool(src.get("inline_ai_enabled"))
     model = str(src.get("model") or "").strip()
     try:
         cap = int(src.get("cache_fork_max_tokens") or DEFAULT_CACHE_FORK_MAX_TOKENS)

@@ -171,7 +171,7 @@ class AutonomyConfig:
     proactive_suggestions_enabled: bool = False
     proactive_suggestions_model: str = ""
     workspace_pulse_enabled: bool = False
-    stuck_detector_enabled: bool = False
+    stuck_detector_enabled: bool = True
     stuck_repeat_threshold: int = 3
     mid_turn_nudge_enabled: bool = True
     mid_turn_nudge_interval: int = 12

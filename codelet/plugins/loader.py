@@ -64,18 +64,7 @@ BUILTIN_DESCRIPTIONS: dict[str, str] = {
 # plugins can define an identical `settings_schema = [...]` list on their plugin
 # object/class and the Settings Center will auto-render their configuration form.
 BUILTIN_SETTINGS_SCHEMAS: dict[str, list[dict[str, Any]]] = {
-    "cockpit": [
-        {
-            "key": "balance_ttl_seconds",
-            "label": "余额缓存时间（秒）",
-            "type": "number",
-            "default": 300,
-            "min": 30,
-            "max": 3600,
-            "step": 30,
-            "description": "查询中转站余额（如已配置管理密钥）的本地缓存有效期。",
-        },
-    ],
+    "cockpit": [],
     "rag": [
         {
             "key": "inject",
@@ -93,26 +82,6 @@ BUILTIN_SETTINGS_SCHEMAS: dict[str, list[dict[str, Any]]] = {
             "max": 20,
             "step": 1,
             "description": "开启自动注入时附加的最大代码/文档片段数量。",
-        },
-        {
-            "key": "chunk_lines",
-            "label": "分块行数 (chunk_lines)",
-            "type": "number",
-            "default": 40,
-            "min": 10,
-            "max": 200,
-            "step": 5,
-            "description": "建立本地 BM25 索引时每个文本块的行数。",
-        },
-        {
-            "key": "max_files",
-            "label": "最大索引文件数 (max_files)",
-            "type": "number",
-            "default": 800,
-            "min": 50,
-            "max": 5000,
-            "step": 50,
-            "description": "工作区扫描上限，防止超大仓库拖慢首次建索引。",
         },
     ],
     "sandbox": [
@@ -758,6 +727,10 @@ def list_available_plugins(
 
     for name in _BUILTIN:
         seen.add(name)
+        # Legacy Docker `sandbox` plugin is superseded by native `SandboxConfig`
+        # (Settings -> Security & Network). Hide it when disabled to avoid dual-sandbox confusion.
+        if name == "sandbox" and name not in applied_names:
+            continue
         det = applied_details.get(name) or {}
         schema = _normalize_settings_schema(BUILTIN_SETTINGS_SCHEMAS.get(name, []))
         rows.append({
