@@ -27,10 +27,18 @@ _FILE_TOOL_PATH_ARG: dict[str, tuple[str, str]] = {
 
 
 class PermissionGate:
-    def __init__(self, config: Config, decision_client: Any = None, workspace: Any = None) -> None:
+    def __init__(
+        self,
+        config: Config,
+        decision_client: Any = None,
+        workspace: Any = None,
+        *,
+        non_interactive: bool = False,
+    ) -> None:
         self.config = config
         self.decision_client = decision_client
         self.workspace = workspace
+        self.non_interactive = bool(non_interactive)
 
     def check(self, tool: Tool, params: dict[str, Any], *, defer_confirm: bool = False) -> ToolResult | None:
         """Return a ToolResult with is_error=True if denied, otherwise None.
@@ -83,6 +91,15 @@ class PermissionGate:
                     return ToolResult(output=f"Permission denied: {path_denial}", is_error=True)
 
         if not defer_confirm and self.needs_bash_confirmation(tool, params):
+            if self.non_interactive:
+                return ToolResult(
+                    output=(
+                        "Permission denied: non-interactive subagent cannot run unapproved shell "
+                        "commands in ASK/NORMAL mode without interactive confirmation. "
+                        "Return findings to the parent agent so the user can approve."
+                    ),
+                    is_error=True,
+                )
             if not self._ask_user(tool.name, params):
                 return ToolResult(output="Permission denied: user rejected.", is_error=True)
 

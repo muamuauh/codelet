@@ -257,15 +257,26 @@ class AgentLoop:
               hook_runner, telemetry, confirm_callback, ask_user_callback,
               plan_approval_callback, on_mode_change, trajectory, _is_subagent, _depth=0) -> None:
         self.config = config or Config()
+        self._is_subagent: bool = bool(_is_subagent)
         # Per-step record (evals, `--trace`). None = off; every call site is a
         # no-op then. Subagents get a child view from the SubAgent runner.
         self.trajectory: Trajectory | None = trajectory
         self._last_cost: float | None = None
         self.registry = registry or ToolRegistry.default()
-        self.permission_gate = PermissionGate(self.config, workspace=self.workspace)
+        self.permission_gate = PermissionGate(
+            self.config,
+            workspace=self.workspace,
+            non_interactive=bool(_is_subagent),
+        )
         # Wire live sandbox config into BashTool so runtime sandbox toggles apply immediately.
+        # Only bind on the root loop (or if unbound) so subagents sharing the parent
+        # BashTool instance never overwrite the parent's provider closure or pin child memory.
         _bash_tool = self.registry.get("bash")
-        if _bash_tool is not None and hasattr(_bash_tool, "set_sandbox_provider"):
+        if (
+            _bash_tool is not None
+            and hasattr(_bash_tool, "set_sandbox_provider")
+            and (not _is_subagent or getattr(_bash_tool, "_sandbox_provider", None) is None)
+        ):
             _bash_tool.set_sandbox_provider(lambda: self.config.sandbox)
         self.recent_sandbox_blocks: list[dict[str, Any]] = []
         self.context = ConversationContext(config=self.config, depth=max(0, int(_depth or 0)))
@@ -650,13 +661,18 @@ class AgentLoop:
         self.last_turn_final_text = ""
 
         # Optional System-1 (Jev) dynamic reasoning_effort routing for this turn
-        # (never switches the main model mid-session, preserving KV cache).
+        # (never switches the main model mid-session; skips Anthropic/Claude where
+        # changing thinking.budget_tokens invalidates the prompt KV cache).
         self._turn_effort_override = None
         self._step_effort_override = None
         self._readonly_probe_rounds = 0
         dc = self.decision_client
+        from .llm.anthropic_client import AnthropicClient
+        _de_model = str(getattr(self.config, "model", "") or "").lower()
+        _de_cache_safe = not ("claude" in _de_model or isinstance(self.client, AnthropicClient))
         if (
             dc is not None
+            and _de_cache_safe
             and dc.feature_enabled("dynamic_effort")
             and (getattr(self.config, "reasoning_effort", "auto") or "auto").lower() == "auto"
         ):
@@ -1117,6 +1133,20 @@ class AgentLoop:
 
     # ---------- internals ----------
 
+    _SUBAGENT_EXCLUDED_TOOLS: frozenset[str] = frozenset({
+        "ask_user_question",
+        "enter_plan_mode",
+        "exit_plan_mode",
+        "install_skill",
+        "plugin_info",
+        "schedule_task",
+        "create_tool",
+        "create_plugin_pack",
+        "skill_manage",
+        "evolve_audit",
+        "cockpit_status",
+    })
+
     def _wire_dynamic_tools(self, allowed_tools: tuple[str, ...] | None) -> None:
         """Bind Task/Skill/TodoWrite to *this* loop.
 
@@ -1134,7 +1164,24 @@ class AgentLoop:
             self.registry.unregister(name)
             self.registry.register(factory())
 
-        maybe("task", lambda: TaskTool(self))
+        if self._is_subagent or self.context.depth > 0:
+            # Never leak parent-bound interactive/host/evolution control tools into subagents.
+            for excluded in self._SUBAGENT_EXCLUDED_TOOLS:
+                self.registry.unregister(excluded)
+            # Rebind tool_search to this child loop if still present (never mutate parent's deferred set).
+            if self.registry.get("tool_search") is not None:
+                from .tools.tool_search import ToolSearchTool
+                self.registry.unregister("tool_search")
+                self.registry.register(ToolSearchTool(self))
+            # Hide `task` once recursion depth cap is reached (or subagents disabled).
+            max_depth = max(0, int(getattr(self.config, "subagent_max_depth", 2) or 0))
+            if self.context.depth >= max_depth:
+                self.registry.unregister("task")
+            else:
+                maybe("task", lambda: TaskTool(self))
+        else:
+            maybe("task", lambda: TaskTool(self))
+
         if self.skill_index.names():
             # Only expose Skill when at least one skill is loaded -- otherwise
             # we'd advertise an empty capability and waste tokens.
@@ -2271,8 +2318,9 @@ class AgentLoop:
         else:
             self._step_effort_override = None
 
-    def _prepare_chat_request(self) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Build provider kwargs and cache-shape metadata on the event-loop thread."""
+    def active_tool_schemas(self) -> list[dict[str, Any]]:
+        """Return deterministically sorted API tool schemas currently visible to the model
+        (filtering disabled tools and unactivated deferred tools)."""
         has_any_deferred = any(
             getattr(t, "deferred", False) and t.name not in self._disabled_tools
             for t in self.registry.all_tools()
@@ -2286,10 +2334,14 @@ class AgentLoop:
             if getattr(t, "deferred", False) and t.name not in self._activated_deferred_tools:
                 continue
             visible_tools.append(t)
-        schemas = sorted(
+        return sorted(
             (t.to_api_schema() for t in visible_tools),
             key=lambda s: str(s.get("name") or ""),
         )
+
+    def _prepare_chat_request(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Build provider kwargs and cache-shape metadata on the event-loop thread."""
+        schemas = self.active_tool_schemas()
         if self._turn is not None and self._turn.label == "continue_text":
             schemas = []
         api_msgs = self._with_turn_note(
@@ -2641,6 +2693,25 @@ class AgentLoop:
                 self._emit_tool("tool_result", call.id, call.name, msg, True)
                 return self._error_result(call.id, msg), "user_rejected", msg
 
+        # Fail-closed guard for non-interactive subagents in ASK/NORMAL mode:
+        # never silently bypass confirmation for write/mutating tools when no
+        # interactive confirm_callback is wired.
+        if (
+            self._is_subagent
+            and self._confirm_callback is None
+            and not proactive_bypass
+            and not remote_force_confirm_reason
+            and self.config.permission_mode in (PermissionMode.ASK, PermissionMode.NORMAL)
+            and (call.name in _DIFF_CONFIRM_TOOLS or tool.confirm_in_ask)
+        ):
+            msg = (
+                f"Permission denied: non-interactive subagent cannot execute '{call.name}' "
+                f"in {self.config.permission_mode.value.upper()} mode without user confirmation. "
+                "Return the proposed change to the parent agent so the user can approve."
+            )
+            self._emit_tool("tool_result", call.id, call.name, msg, True)
+            return self._error_result(call.id, msg), "permission_denied", msg
+
         # Diff preview + confirmation for destructive writes (ASK / NORMAL) and
         # non-whitelisted bash commands. Routed through the sync/async callback
         # so the Web GUI never blocks on terminal `input()`.
@@ -2793,11 +2864,14 @@ class AgentLoop:
                 emit_todos = getattr(self._sink, "todos_updated", None)
                 if callable(emit_todos):
                     emit_todos(self.todos_state())
-            elif call.name == "install_skill" or (
-                call.name in ("write_file", "edit_file")
-                and (
-                    ".codelet/skills" in str(tool_input.get("path", "")).replace("\\", "/").lower()
-                    or str(tool_input.get("path", "")).replace("\\", "/").lower().endswith("/skill.md")
+            elif self.context.depth == 0 and (
+                call.name == "install_skill"
+                or (
+                    call.name in ("write_file", "edit_file")
+                    and (
+                        ".codelet/skills" in str(tool_input.get("path", "")).replace("\\", "/").lower()
+                        or str(tool_input.get("path", "")).replace("\\", "/").lower().endswith("/skill.md")
+                    )
                 )
             ):
                 self.reload_skills()
@@ -2838,10 +2912,8 @@ class AgentLoop:
                 res = await res
             result = dict(res) if isinstance(res, dict) else {"skipped": True, "answers": {}}
 
-        # If this turn was temporarily locked read-only solely because the router
-        # deemed the initial prompt "unclear", completing the clarifying Q&A resolves
-        # the ambiguity: unlock write tools within the same turn (while leaving
-        # `_turn_transient_note` untouched so the cached prompt prefix stays valid).
+        # If a custom turn policy temporarily locked the turn as "unclear" (read-only),
+        # completing clarifying Q&A resolves the ambiguity and unlocks writes in-turn.
         if (
             self._turn is not None
             and self._turn.read_only

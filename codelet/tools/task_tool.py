@@ -111,6 +111,10 @@ class TaskTool(Tool):
         extra_meta = ""
         if result.timed_out:
             extra_meta += " timed_out=True"
+        if result.max_turns_hit:
+            extra_meta += " max_turns_hit=True"
+        if result.cost_limit_hit:
+            extra_meta += " cost_limit_hit=True"
         if result.error:
             extra_meta += f" partial_error={result.error!r}"
         meta = (

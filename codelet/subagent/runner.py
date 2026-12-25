@@ -15,7 +15,7 @@ Result protocol:
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from rich.console import Console
 
@@ -57,6 +57,8 @@ class SubAgentResult:
     truncated: bool = False
     depth_capped: bool = False
     timed_out: bool = False
+    max_turns_hit: bool = False
+    cost_limit_hit: bool = False
     error: str | None = None
 
 
@@ -104,12 +106,26 @@ def _build_subagent_prompt(
     skill_index: SkillIndex | None,
     max_depth: int = MAX_SUBAGENT_DEPTH,
     disabled_skills: "set[str] | None" = None,
+    disabled_tools: "set[str] | None" = None,
 ) -> str:
     from ..system_prompt import _compact_tool_summary, environment_section
-    tool_list = "\n".join(
+    disabled = disabled_tools or set()
+    all_visible = [
+        t for t in sorted(registry.all_tools(), key=lambda t: t.name)
+        if t.name not in disabled
+    ]
+    active_tools = [t for t in all_visible if not getattr(t, "deferred", False)]
+    deferred_tools = [t for t in all_visible if getattr(t, "deferred", False)]
+    tool_lines = [
         f"- **{t.name}**: {_compact_tool_summary(t.description)}"
-        for t in sorted(registry.all_tools(), key=lambda t: t.name)
-    ) or "(no tools)"
+        for t in active_tools
+    ]
+    if deferred_tools:
+        tool_lines.append(
+            "- *Deferred (call `tool_search` to load schema on demand)*: "
+            + ", ".join(t.name for t in deferred_tools)
+        )
+    tool_list = "\n".join(tool_lines) or "(no tools)"
 
     skill_section = ""
     if skill_index is not None:
@@ -248,9 +264,48 @@ class SubAgentSession:
             reasoning_effort=sub_effort,
         )
 
+        # Give each subagent an isolated Telemetry instance so its `begin_user_turn()`
+        # and cold-start calls never clobber the parent's per-turn ledger or cache/perf
+        # metrics; forward every recorded row to parent `telemetry.record_aux(..., "subagent")`
+        # so total spend and Cockpit logs stay exact in real time.
+        child_telemetry = Telemetry()
+        if self._telemetry is not None:
+            def _forward_sub_usage(row: Any) -> None:
+                raw_usage: dict[str, Any] = {
+                    "input_tokens": row.effective_uncached_input,
+                    "total_input_tokens": row.input_tokens,
+                    "cache_read_tokens": row.cache_read_tokens,
+                    "cache_write_tokens": row.cache_write_tokens,
+                    "output_tokens": row.output_tokens,
+                    "latency_ms": row.latency_ms,
+                }
+                if row.cost_source == "provider" and row.cost_usd is not None:
+                    raw_usage["cost_usd"] = row.cost_usd
+                kind = "subagent" if row.kind == "chat" else f"subagent_{row.kind}"
+                self._telemetry.record_aux(row.model, raw_usage, kind)
+
+            child_telemetry.on_record.append(_forward_sub_usage)
+
+        # Forward async parent confirm_callback (Web UI queue) with a `[SubAgent]` label;
+        # leave None for headless/CLI parents so non-interactive subagents fail closed
+        # instead of blocking on `input()` or silently auto-approving writes.
+        import inspect as _inspect
+        child_confirm_cb = None
+        if self._parent_loop is not None:
+            parent_cb = getattr(self._parent_loop, "_confirm_callback", None)
+            if parent_cb is not None and _inspect.iscoroutinefunction(parent_cb):
+                _sub_label = f"[SubAgent: {spec.description}]"
+
+                async def _wrapped_confirm(tool_name: str, preview: str) -> Any:
+                    tagged = f"{_sub_label}\n{preview}" if preview else _sub_label
+                    return await parent_cb(tool_name, tagged)
+
+                child_confirm_cb = _wrapped_confirm
+
         # AgentLoop applies `allowed_tools` itself (strip + rebind). We pass it
         # through so dynamic tools (Task/TodoWrite/Skill) bind to the child and
         # honor the spawn-time whitelist.
+        child_workspace = getattr(self._parent_loop, "workspace", None) if self._parent_loop is not None else None
         child = AgentLoop(
             config=child_config,
             registry=registry,
@@ -260,17 +315,21 @@ class SubAgentSession:
             skill_index=self._skill_index,
             allowed_tools=spec.allowed_tools,
             hook_runner=self._hook_runner,
-            telemetry=self._telemetry,
+            telemetry=child_telemetry,
+            confirm_callback=child_confirm_cb,
+            workspace=child_workspace,
             _is_subagent=True,
             _depth=self._parent_depth + 1,
         )
         # Inherit the parent's plugin middleware/commands and disabled tools/skills.
         disabled_skills: set[str] | None = None
+        disabled_tools: set[str] | None = None
         if self._parent_loop is not None:
             child.inherit_plugins_from(self._parent_loop)
             child._disabled_tools = set(getattr(self._parent_loop, "_disabled_tools", set()))
             child._disabled_skills = set(getattr(self._parent_loop, "_disabled_skills", set()))
             disabled_skills = child._disabled_skills
+            disabled_tools = child._disabled_tools
             parent_key = getattr(self._parent_loop, "_cache_key", None)
             if parent_key:
                 child.set_cache_key(f"{parent_key}:sub:{spec.agent_type}")
@@ -286,6 +345,7 @@ class SubAgentSession:
             skill_index=self._skill_index,
             max_depth=self.max_depth,
             disabled_skills=disabled_skills,
+            disabled_tools=disabled_tools,
         ))
 
         cfg_timeout = getattr(self._parent_config, "subagent_timeout_seconds", DEFAULT_SUBAGENT_TIMEOUT_SECONDS)
@@ -294,14 +354,21 @@ class SubAgentSession:
         else:
             timeout_s = max(0.0, float(DEFAULT_SUBAGENT_TIMEOUT_SECONDS if cfg_timeout is None else cfg_timeout))
 
+        # Preserve parent turn origin & source so RemoteGuard and scheduled-run
+        # boundaries cannot be bypassed via `task`.
+        from ..plugins.runtime import current_turn_context, current_turn_origin
+        parent_origin = current_turn_origin()
+        parent_source = str(current_turn_context().get("source") or "user")
+
         summary_text = ""
         timed_out = False
         run_error: str | None = None
         try:
+            coro = child.run_async(spec.prompt, turn_source=parent_source, turn_origin=parent_origin)
             if timeout_s > 0:
-                summary_text = await asyncio.wait_for(child.run_async(spec.prompt), timeout=timeout_s)
+                summary_text = await asyncio.wait_for(coro, timeout=timeout_s)
             else:
-                summary_text = await child.run_async(spec.prompt)
+                summary_text = await coro
         except asyncio.TimeoutError:
             timed_out = True
             child.context.sanitize_tool_pairs()
@@ -312,23 +379,28 @@ class SubAgentSession:
             run_error = f"{type(exc).__name__}: {exc}"
             child.context.sanitize_tool_pairs()
 
-        # If the subagent exhausted its turn cap or hit the soft wall-clock timeout
-        # without emitting a final answer, run one tool-less synthesis pass (bounded
-        # to 25s) so the parent still receives findings instead of losing all work.
-        needs_synthesis = (
-            (timed_out or getattr(child, "last_max_turns_hit", False))
-            and not run_error
-            and (not summary_text.strip() or summary_text.strip() == "(max turns reached without a final response)")
-        )
+        max_turns_hit = bool(getattr(child, "last_max_turns_hit", False))
+        cost_limit_hit = bool(getattr(child, "last_cost_limit_hit", False))
+
+        # If the subagent exhausted its turn cap, hit the cost guard, or timed out
+        # before emitting a proper final answer, run one tool-less synthesis pass
+        # (bounded to 25s) so the parent still receives findings instead of losing work
+        # (even if an earlier tool-calling step emitted interim narration text).
+        needs_synthesis = (timed_out or max_turns_hit or cost_limit_hit) and not run_error
+        synth_succeeded = False
         if needs_synthesis:
             try:
                 import inspect
 
-                reason_line = (
-                    f"You reached the wall-clock time limit ({timeout_s:g}s)."
-                    if timed_out
-                    else "You reached the step limit."
-                )
+                if timed_out:
+                    reason_line = f"You reached the wall-clock time limit ({timeout_s:g}s)."
+                    tag = f"timeout={timeout_s:g}s"
+                elif cost_limit_hit:
+                    reason_line = "You reached the cost limit."
+                    tag = "cost_limit"
+                else:
+                    reason_line = "You reached the step limit."
+                    tag = f"max_turns={max_turns}"
                 synth_msgs = list(child.context.get_api_messages()) + [{
                     "role": "user",
                     "content": (
@@ -339,11 +411,7 @@ class SubAgentSession:
                 }]
                 synth_model = str(getattr(self._parent_config, "aux_model", "") or "").strip() or child_config.model
                 same_model = synth_model == child_config.model
-                synth_tools = (
-                    sorted(child.registry.api_schemas(), key=lambda s: str(s.get("name") or ""))
-                    if same_model
-                    else []
-                )
+                synth_tools = child.active_tool_schemas() if same_model else []
                 synth_kwargs: dict[str, Any] = {
                     "messages": synth_msgs,
                     "system": child.context.system_prompt,
@@ -354,10 +422,12 @@ class SubAgentSession:
                 try:
                     sig = inspect.signature(self._client.chat)
                     has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-                    if "reasoning_effort" in sig.parameters or has_varkw:
+                    prov_val = str(getattr(getattr(child_config, "provider", None), "value", "") or "").lower()
+                    is_claude = prov_val == "anthropic" or "claude" in str(synth_model or "").lower()
+                    if (not (same_model and is_claude)) and ("reasoning_effort" in sig.parameters or has_varkw):
                         synth_kwargs["reasoning_effort"] = "off"
                     if same_model and ("prompt_cache_key" in sig.parameters or has_varkw):
-                        ck = getattr(child, "_prompt_cache_key", None)
+                        ck = getattr(child, "_cache_key", None)
                         if ck:
                             synth_kwargs["prompt_cache_key"] = ck
                 except (TypeError, ValueError):
@@ -367,22 +437,37 @@ class SubAgentSession:
                     self._telemetry.record_aux(synth_model, resp.usage, "subagent_synthesis")
                 synth_text = "\n".join(resp.text_blocks).strip()
                 if synth_text:
-                    tag = f"timeout={timeout_s:g}s" if timed_out else f"max_turns={max_turns}"
                     summary_text = synth_text + f"\n\n[note: reached subagent {tag}; synthesized from partial progress]"
+                    synth_succeeded = True
             except Exception:
                 pass
 
         # Deterministic fallback recovery: never drop completed research when a
-        # subagent times out or hits a transient API/network error mid-run.
-        if (timed_out or run_error) and not summary_text.strip():
+        # subagent stops early (timeout, step cap, cost guard, or API error) and
+        # synthesis did not produce a final summary.
+        _placeholder = "(max turns reached without a final response)"
+        stopped_early = timed_out or max_turns_hit or cost_limit_hit or bool(run_error)
+        if stopped_early and not synth_succeeded and (
+            not summary_text.strip()
+            or summary_text.strip() == _placeholder
+            or timed_out
+            or bool(run_error)
+        ):
             recovered = _extract_partial_findings(child.context.messages)
-            reason = f"timeout after {timeout_s:g}s" if timed_out else run_error
+            if timed_out:
+                reason = f"timeout after {timeout_s:g}s"
+            elif run_error:
+                reason = run_error
+            elif cost_limit_hit:
+                reason = "cost limit reached"
+            else:
+                reason = f"max_turns={max_turns} reached"
             if recovered:
                 summary_text = (
                     f"[SubAgent stopped early ({reason}); partial progress recovered below]\n\n"
                     f"{recovered}"
                 )
-            else:
+            elif not summary_text.strip() or summary_text.strip() == _placeholder:
                 summary_text = f"SubAgent failed before producing findings ({reason})."
 
         cfg_summary_cap = getattr(self._parent_config, "subagent_max_summary_chars", MAX_SUMMARY_CHARS)
@@ -408,5 +493,7 @@ class SubAgentSession:
             tools_used=tools_used,
             truncated=truncated,
             timed_out=timed_out,
+            max_turns_hit=max_turns_hit,
+            cost_limit_hit=cost_limit_hit,
             error=run_error,
         )
