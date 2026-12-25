@@ -332,9 +332,11 @@ def test_web_general_settings_cost_routing_and_ws_plan_lifecycle(tmp_path: Path,
     app = create_app(auto_refresh=False)
     tc = TestClient(app)
 
-    # 0) UI assets must carry Cache-Control: no-store so desktop upgrades never load stale HTML/JS
+    # 0) Root HTML must carry no-store; static assets use ETag revalidation (`no-cache`) so upgrades never serve stale JS
     assert tc.get("/").headers.get("cache-control") == "no-store"
-    assert tc.get("/static/app.js").headers.get("cache-control") == "no-store"
+    static_resp = tc.get("/static/app.js")
+    assert static_resp.headers.get("cache-control") == "no-cache"
+    assert static_resp.headers.get("etag")
 
     # 1) General settings round-trip for cost & model routing
     r = tc.post("/api/settings/general", json={
