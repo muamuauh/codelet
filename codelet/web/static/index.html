@@ -54,47 +54,16 @@
           </div>
           <ul id="sessions" class="list"></ul>
         </details>
-
-        <div class="side-divider"><span data-i18n="side.plugins_packs">插件扩展</span></div>
-
-        <details id="nav-plugins" class="nav" open>
-          <summary>
-            <svg class="ic" viewBox="0 0 24 24"><path d="M12 2v4"/><path d="M12 18v4"/><path d="M4.93 4.93l2.83 2.83"/><path d="M16.24 16.24l2.83 2.83"/><path d="M2 12h4"/><path d="M18 12h4"/><path d="M4.93 19.07l2.83-2.83"/><path d="M16.24 7.76l2.83-2.83"/><circle cx="12" cy="12" r="3"/></svg>
-            <span data-i18n="side.plugins">插件</span>
-            <span id="cnt-plugins" class="nav-cnt">0</span>
-            <svg class="chev" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
-          </summary>
-          <ul id="plugins" class="list compact"></ul>
-        </details>
-
-        <div class="side-divider"><span data-i18n="side.base_caps">基础能力</span></div>
-
-        <details id="nav-tools" class="nav">
-          <summary>
-            <svg class="ic" viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
-            <span data-i18n="side.tools">工具</span>
-            <span id="cnt-tools" class="nav-cnt">0</span>
-            <svg class="chev" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
-          </summary>
-          <ul id="tools" class="list compact"></ul>
-        </details>
-
-        <details id="nav-skills" class="nav">
-          <summary>
-            <svg class="ic" viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
-            <span data-i18n="side.skills">技能</span>
-            <span id="cnt-skills" class="nav-cnt">0</span>
-            <svg class="chev" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
-          </summary>
-          <ul id="skills" class="list compact"></ul>
-        </details>
       </div>
 
       <div class="side-foot">
         <span id="conn-dot" class="dot" title="Connecting…"></span>
-        <span class="avatar-sm" id="user-avatar">U</span>
-        <span id="user" class="prov" title="Signed-in user">user</span>
-        <button id="open-settings" class="side-settings-btn settings-btn" type="button" title="设置（通用 / 模型 / 插件）" aria-label="Settings">
+        <button id="open-extensions" class="side-ext-btn" type="button" title="管理插件、工具与技能" aria-label="Extensions and capabilities">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M12 2v4"/><path d="M12 18v4"/><path d="M4.93 4.93l2.83 2.83"/><path d="M16.24 16.24l2.83 2.83"/><path d="M2 12h4"/><path d="M18 12h4"/><circle cx="12" cy="12" r="3"/></svg>
+          <span data-i18n="side.plugins">插件与扩展</span>
+          <span id="ext-cnt" class="nav-cnt"></span>
+        </button>
+        <button id="open-settings" class="side-settings-btn settings-btn" type="button" title="设置" aria-label="Settings">
           <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           <span id="settings-dot" class="settings-dot hidden" title="API Key not configured"></span>
         </button>
@@ -138,7 +107,6 @@
               </div>
             </div>
           </div>
-          <button id="theme-toggle" class="top-btn" type="button" title="Toggle light / dark theme" aria-label="Toggle theme"></button>
           <button id="toggle-inspector" class="top-btn" type="button" title="Toggle Cockpit / Side / Tasks / Changes drawer" aria-label="Toggle right panel">
             <svg class="ic" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/></svg>
           </button>
@@ -451,8 +419,8 @@
       <!-- Tab 1: Agy Cockpit -->
       <section class="insp-pane active" data-pane="cockpit">
         <div id="ck-disabled" class="ck-empty hidden">
-          <p><code>cockpit</code> plugin is currently disabled.</p>
-          <p class="muted">Enable <b>cockpit</b> in the left sidebar under <b>Plugins</b> to view live telemetry &amp; usage spend.</p>
+          <p><code>cockpit</code> 插件当前未启用。</p>
+          <p class="muted">可在「设置 → 插件」中开启 <b>cockpit</b> 以查看实时上下文与花费监控。</p>
         </div>
 
         <div id="ck-content" class="ck-stack">
@@ -536,45 +504,6 @@
                 <div class="mini-stat"><span class="mini-k" data-i18n="ck.tot_cache">缓存读</span><span class="mini-v mono" id="ckTotCache">0</span></div>
                 <div class="mini-stat"><span class="mini-k" data-i18n="ck.tot_out">累计输出</span><span class="mini-v mono" id="ckTotOut">0</span></div>
                 <div class="mini-stat"><span class="mini-k" data-i18n="ck.tot_calls">调用/工具</span><span class="mini-v mono" id="ckTotTurns">0/0</span></div>
-              </div>
-            </div>
-          </div>
-
-          <!-- Card 2: Execution Mode Control (4 modes: normal / ask / plan / auto) -->
-          <div class="ck-card" data-ck-card="mode">
-            <div class="ck-head">
-              <button type="button" class="ck-toggle" data-ck-toggle="mode">
-                <svg class="ic ck-chev" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
-                <span data-i18n="ck.mode_title">执行模式控制</span>
-              </button>
-              <span class="ck-mode-badge mono" id="ckModeBadge" data-mode="ask">ASK</span>
-            </div>
-            <div class="ck-body">
-              <div class="segmented" id="ckModeSeg" role="radiogroup">
-                <button class="seg-btn" type="button" data-mode="normal">Normal</button>
-                <button class="seg-btn" type="button" data-mode="ask">Ask</button>
-                <button class="seg-btn" type="button" data-mode="plan">Plan</button>
-                <button class="seg-btn" type="button" data-mode="auto">Auto</button>
-              </div>
-              <p class="ck-mode-desc" id="ckModeDesc"></p>
-              <div class="ck-effort-block">
-                <div class="ck-effort-head">
-                  <span class="ck-q-lbl">思考强度 (Thinking Effort)</span>
-                  <span class="ck-mode-badge mono" id="ckEffortBadge" data-effort="auto">AUTO</span>
-                </div>
-                <div class="segmented seg-5" id="ckEffortSeg" role="radiogroup">
-                  <button class="seg-btn" type="button" data-effort="auto">Auto</button>
-                  <button class="seg-btn" type="button" data-effort="off">Off</button>
-                  <button class="seg-btn" type="button" data-effort="low">Low</button>
-                  <button class="seg-btn" type="button" data-effort="medium">Med</button>
-                  <button class="seg-btn" type="button" data-effort="high">High</button>
-                </div>
-              </div>
-              <div class="ck-quick-row">
-                <span class="ck-q-lbl">快捷指令</span>
-                <button class="ck-pill" type="button" data-qcmd="/btw">/btw</button>
-                <button class="ck-pill" type="button" data-qcmd="/compact">/compact</button>
-                <button class="ck-pill" type="button" data-qcmd="/plan">/plan</button>
               </div>
             </div>
           </div>
@@ -948,13 +877,17 @@
           <span data-i18n="st.nav.models">模型与接口</span>
           <span id="st-nav-key-dot" class="st-nav-dot hidden" title="API Key 未配置"></span>
         </button>
-        <button class="st-nav-item" type="button" data-st-tab="plugins">
-          <svg class="ic" viewBox="0 0 24 24"><path d="M12 2v4"/><path d="M12 18v4"/><path d="M4.93 4.93l2.83 2.83"/><path d="M16.24 16.24l2.83 2.83"/><path d="M2 12h4"/><path d="M18 12h4"/><path d="M4.93 19.07l2.83-2.83"/><path d="M16.24 7.76l2.83-2.83"/><circle cx="12" cy="12" r="3"/></svg>
-          <span data-i18n="st.nav.plugins">插件</span>
+        <button class="st-nav-item" type="button" data-st-tab="security">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          <span data-i18n="st.nav.security">安全与联网</span>
         </button>
         <button class="st-nav-item" type="button" data-st-tab="autonomy">
           <svg class="ic" viewBox="0 0 24 24"><path d="M12 2a4 4 0 0 1 4 4v2h2a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2V6a4 4 0 0 1 4-4z"/><circle cx="9" cy="14" r="1"/><circle cx="15" cy="14" r="1"/></svg>
-          <span data-i18n="st.nav.autonomy">自主与主动</span>
+          <span data-i18n="st.nav.autonomy">自主能力</span>
+        </button>
+        <button class="st-nav-item" type="button" data-st-tab="plugins">
+          <svg class="ic" viewBox="0 0 24 24"><path d="M12 2v4"/><path d="M12 18v4"/><path d="M4.93 4.93l2.83 2.83"/><path d="M16.24 16.24l2.83 2.83"/><path d="M2 12h4"/><path d="M18 12h4"/><path d="M4.93 19.07l2.83-2.83"/><path d="M16.24 7.76l2.83-2.83"/><circle cx="12" cy="12" r="3"/></svg>
+          <span data-i18n="st.nav.plugins">插件</span>
         </button>
         <button class="st-nav-item" type="button" data-st-tab="about">
           <svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
@@ -1073,20 +1006,6 @@
                   <option value="home">显示空白主界面</option>
                 </select>
               </div>
-              <div id="st-gen-autologin-row" class="st-opt-row">
-                <div class="st-opt-info"><b>开机自动静默启动</b><small>开机后自动启动并驻留系统托盘（不弹主窗口），保障定时任务准点触发</small></div>
-                <label class="toggle-switch" title="开机自动静默启动">
-                  <input id="st-gen-open-at-login" type="checkbox" aria-label="开机自动静默启动" />
-                  <span class="toggle-track"></span>
-                </label>
-              </div>
-              <div class="st-opt-row">
-                <div class="st-opt-info"><b>系统级唤醒（Windows 任务计划）</b><small>即使彻底退出 codelet，系统也会按计划静默拉起到托盘执行到期定时任务（无需管理员权限）</small></div>
-                <label class="toggle-switch" title="系统级唤醒（Windows 任务计划）">
-                  <input id="st-gen-windows-wake" type="checkbox" aria-label="系统级唤醒（Windows 任务计划）" />
-                  <span class="toggle-track"></span>
-                </label>
-              </div>
               <div class="st-opt-row">
                 <div class="st-opt-info">
                   <b data-i18n="st.gen.queue_title">运行中发送消息</b>
@@ -1100,39 +1019,23 @@
               </div>
             </details>
 
-            <details class="st-sec st-sec-collapsible" data-st-sec="storage" id="storage-panel">
-              <summary class="st-sec-title st-sec-sum">
-                <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
-                <span data-i18n="st.storage">存储管理</span>
-              </summary>
-              <div class="st-sec-body">
-                <div id="storage-info" class="storage-info" role="status" aria-live="polite"></div>
-                <div class="storage-actions">
-                  <button type="button" class="btn" id="storage-refresh" data-i18n="st.rescan">重新扫描</button>
-                  <button type="button" class="btn" id="storage-recycle" disabled data-i18n="st.recycle">移入回收区</button>
-                  <button type="button" class="btn" id="storage-restore" disabled data-i18n="st.restore">全部恢复</button>
-                  <button type="button" class="btn" id="storage-purge" disabled data-i18n="st.purge">清空回收区</button>
-                </div>
-                <small class="muted" data-i18n="st.storage_help">仅处理已移除或原连接断开且上传超过 7 天的未发送附件。已发送附件、旧版上传和会话记录保留。清空回收区后才会释放磁盘空间。</small>
-              </div>
-            </details>
-
             <details class="st-sec st-sec-collapsible" data-st-sec="agent" open>
               <summary class="st-sec-title st-sec-sum">
                 <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
-                <span>对话与输入预测</span>
+                <span>对话体验</span>
               </summary>
               <div class="st-sec-body">
               <div class="st-grid">
                 <div class="st-field">
-                  <label class="st-lbl" for="st-gen-pred-mode">回合后输入预测引擎</label>
-                  <select id="st-gen-pred-mode" class="st-input">
-                    <option value="aux">轻量模型（推荐 · 省钱快速）</option>
-                    <option value="cache_fork">缓存复用（Codex 风格 · 上下文最准）</option>
+                  <label class="st-lbl" for="st-gen-followup-mode">回合后下一步辅助</label>
+                  <select id="st-gen-followup-mode" class="st-input">
+                    <option value="ghost">幽灵输入预测（推荐 · Tab 填入）</option>
+                    <option value="chips">下一步建议芯片（2–3 个按钮）</option>
+                    <option value="off">关闭（仅保留零开销本地补全）</option>
                   </select>
                 </div>
                 <div class="st-field">
-                  <label class="st-lbl">上下文压缩预设</label>
+                  <label class="st-lbl">上下文压缩策略</label>
                   <div class="st-compact-presets" style="display:flex;gap:6px;flex-wrap:wrap;">
                     <button type="button" class="btn ghost sm st-cp-preset" data-cp="saving">省钱激进</button>
                     <button type="button" class="btn ghost sm st-cp-preset" data-cp="balanced">均衡（推荐）</button>
@@ -1141,70 +1044,134 @@
                 </div>
               </div>
               <label class="st-check-row">
-                <input id="st-gen-pred-on" type="checkbox" checked />
-                <span>开启输入预测（回合后预测下一步 + 本地历史补全）</span>
-              </label>
-              <label class="st-check-row">
-                <input id="st-gen-pred-inline" type="checkbox" checked />
-                <span>打字停顿自动 AI 续写（Tab 接受 · Ctrl+→ 按词接受）</span>
+                <input id="st-gen-pred-inline" type="checkbox" />
+                <span>打字停顿自动 AI 续写（可选 · 会产生轻量后台请求）</span>
               </label>
               <label class="st-check-row">
                 <input id="st-gen-auto-continue" type="checkbox" />
                 <span data-i18n="st.gen.auto_continue">AUTO 模式下，任务清单未完成时自动继续执行</span>
               </label>
-              <label class="st-check-row">
-                <input id="st-gen-auto-refresh" type="checkbox" />
-                <span data-i18n="st.gen.auto_refresh">启动及缓存过期后自动拉取模型列表</span>
-              </label>
-              <details class="st-sub-details">
-                <summary class="st-sub-sum">高级运行与压缩参数</summary>
-                <div class="st-grid" style="margin-top:10px;">
+              </div>
+            </details>
+
+            <details class="st-sec st-sec-collapsible" data-st-sec="system">
+              <summary class="st-sec-title st-sec-sum">
+                <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+                <span>系统、运行上限与存储</span>
+              </summary>
+              <div class="st-sec-body">
+                <div class="st-grid">
                   <div class="st-field">
                     <label class="st-lbl" for="st-gen-max-turns" data-i18n="st.gen.max_turns">单轮最大工具步数</label>
                     <input id="st-gen-max-turns" class="st-input mono" type="number" min="1" max="200" />
                   </div>
                   <div class="st-field">
-                    <label class="st-lbl" for="st-gen-auto-continue-max" data-i18n="st.gen.auto_continue_max">每轮最多自动继续次数</label>
-                    <input id="st-gen-auto-continue-max" class="st-input mono" type="number" min="0" max="50" />
-                  </div>
-                  <div class="st-field">
-                    <label class="st-lbl" for="st-gen-max-tokens" data-i18n="st.gen.max_tokens">单次最大输出 Token</label>
-                    <input id="st-gen-max-tokens" class="st-input mono" type="number" min="256" max="131072" step="256" />
-                  </div>
-                  <div class="st-field">
-                    <label class="st-lbl" for="st-gen-ctx-win" data-i18n="st.gen.ctx_win">默认上下文窗口</label>
-                    <input id="st-gen-ctx-win" class="st-input mono" type="number" min="4096" max="2000000" step="4096" />
-                  </div>
-                  <div class="st-field">
-                    <label class="st-lbl" for="st-gen-compact-ratio" data-i18n="st.gen.compact_ratio">自动压缩阈值比例 (0.30 ~ 0.95)</label>
-                    <input id="st-gen-compact-ratio" class="st-input mono" type="number" min="0.3" max="0.95" step="0.05" />
-                  </div>
-                  <div class="st-field">
-                    <label class="st-lbl" for="st-gen-keep-recent" data-i18n="st.gen.keep_recent">压缩保留最近消息数</label>
-                    <input id="st-gen-keep-recent" class="st-input mono" type="number" min="1" max="100" />
-                  </div>
-                  <div class="st-field">
-                    <label class="st-lbl" for="st-gen-keep-recent-tok">L2 尾部 Token 预算</label>
-                    <input id="st-gen-keep-recent-tok" class="st-input mono" type="number" min="0" max="500000" step="5000" />
-                  </div>
-                  <div class="st-field">
-                    <label class="st-lbl" for="st-gen-clear-max-tok">L1 工具清理上限 (0 = 不限)</label>
-                    <input id="st-gen-clear-max-tok" class="st-input mono" type="number" min="0" max="1000000" step="10000" />
-                  </div>
-                  <div class="st-field">
-                    <label class="st-lbl" for="st-gen-max-ctx-msgs" data-i18n="st.gen.max_ctx_msgs">上下文消息条数上限</label>
-                    <input id="st-gen-max-ctx-msgs" class="st-input mono" type="number" min="40" max="4000" step="40" />
-                  </div>
-                  <div class="st-field">
-                    <label class="st-lbl" for="st-gen-cache-ttl" data-i18n="st.gen.cache_ttl">模型目录缓存时间（秒）</label>
-                    <input id="st-gen-cache-ttl" class="st-input mono" type="number" min="60" max="604800" step="60" />
+                    <label class="st-lbl" for="st-gen-pred-mode">幽灵预测引擎</label>
+                    <select id="st-gen-pred-mode" class="st-input">
+                      <option value="aux">轻量模型（推荐 · 省钱快速）</option>
+                      <option value="cache_fork">缓存复用（复用主对话前缀）</option>
+                    </select>
                   </div>
                 </div>
-              </details>
+                <label class="st-check-row">
+                  <input id="st-gen-auto-refresh" type="checkbox" />
+                  <span data-i18n="st.gen.auto_refresh">启动及缓存过期后自动拉取模型列表</span>
+                </label>
+                <div id="st-gen-autologin-row" class="st-opt-row">
+                  <div class="st-opt-info"><b>开机自动静默启动</b><small>开机后自动启动并驻留系统托盘，保障定时任务准点触发</small></div>
+                  <label class="toggle-switch" title="开机自动静默启动">
+                    <input id="st-gen-open-at-login" type="checkbox" aria-label="开机自动静默启动" />
+                    <span class="toggle-track"></span>
+                  </label>
+                </div>
+                <div class="st-opt-row">
+                  <div class="st-opt-info"><b>系统级唤醒（Windows 任务计划）</b><small>彻底退出 codelet 后，系统仍可按计划静默拉起到托盘执行到期定时任务</small></div>
+                  <label class="toggle-switch" title="系统级唤醒（Windows 任务计划）">
+                    <input id="st-gen-windows-wake" type="checkbox" aria-label="系统级唤醒（Windows 任务计划）" />
+                    <span class="toggle-track"></span>
+                  </label>
+                </div>
+                <div id="storage-panel" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border);">
+                  <div class="st-lbl" style="margin-bottom:6px;" data-i18n="st.storage">附件存储回收</div>
+                  <div id="storage-info" class="storage-info" role="status" aria-live="polite"></div>
+                  <div class="storage-actions">
+                    <button type="button" class="btn" id="storage-refresh" data-i18n="st.rescan">重新扫描</button>
+                    <button type="button" class="btn" id="storage-recycle" disabled data-i18n="st.recycle">移入回收区</button>
+                    <button type="button" class="btn" id="storage-restore" disabled data-i18n="st.restore">全部恢复</button>
+                    <button type="button" class="btn" id="storage-purge" disabled data-i18n="st.purge">清空回收区</button>
+                  </div>
+                </div>
+                <div class="st-app-acts" style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);">
+                  <button id="st-quit-app" class="btn ghost sm danger-txt" type="button" data-i18n="st.gen.quit_app">停止服务 / 退出应用</button>
+                </div>
               </div>
             </details>
 
-            <details class="st-sec st-sec-collapsible" data-st-sec="web_search">
+            <div id="st-gen-feedback" class="st-feedback hidden"></div>
+            <div class="modal-actions st-actions st-actions-sticky">
+              <span id="st-gen-dirty" class="st-dirty-badge hidden">有未保存的更改</span>
+              <span class="st-spacer"></span>
+              <button id="st-gen-save" class="btn primary" type="button" data-i18n="st.gen.save">保存通用设置</button>
+            </div>
+          </section>
+
+          <!-- Tab 1.5: Security & Network (Sandbox + Web Search + Workspace Profile) -->
+          <section class="st-pane hidden" data-st-pane="security">
+            <details class="st-sec st-sec-collapsible" data-st-sec="sandbox" open>
+              <summary class="st-sec-title st-sec-sum">
+                <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+                <span>安全与沙盒</span>
+              </summary>
+              <div class="st-sec-body">
+              <div class="st-grid">
+                <div class="st-field">
+                  <label class="st-lbl">沙盒隔离模式</label>
+                  <div class="st-seg" id="st-sbx-mode-seg" role="group" aria-label="Sandbox mode">
+                    <button type="button" class="st-seg-btn" data-sbx-mode="workspace-write">工作区可写</button>
+                    <button type="button" class="st-seg-btn" data-sbx-mode="read-only">仅只读</button>
+                    <button type="button" class="st-seg-btn" data-sbx-mode="off">关闭</button>
+                  </div>
+                </div>
+                <div class="st-field">
+                  <label class="st-lbl" for="st-sbx-network">出站网络策略</label>
+                  <select id="st-sbx-network" class="st-input">
+                    <option value="allowlist">域名白名单代理（推荐）</option>
+                    <option value="off">完全断网</option>
+                    <option value="allow">允许直连</option>
+                  </select>
+                </div>
+              </div>
+              <details class="st-sub-details">
+                <summary class="st-sub-sum">高级选项（执行后端、白名单域名与额外可写目录）</summary>
+                <div class="st-field" style="margin-top:10px;">
+                  <label class="st-lbl" for="st-sbx-backend">执行后端</label>
+                  <select id="st-sbx-backend" class="st-input">
+                    <option value="auto">自动选择（推荐 · 优先本机原生）</option>
+                    <option value="native">本机原生（Windows 受限令牌 / Linux bwrap / macOS）</option>
+                    <option value="wsl_bwrap">WSL2 + bubblewrap（免 Docker 强隔离）</option>
+                    <option value="docker">Docker 容器（需运行 Docker Desktop）</option>
+                    <option value="off">宿主机直跑</option>
+                  </select>
+                </div>
+                <div class="st-field" style="margin-top:8px;">
+                  <label class="st-lbl" for="st-sbx-domains">网络白名单域名（每行一个，支持 <code>*.github.com</code>）</label>
+                  <textarea id="st-sbx-domains" class="st-input mono" rows="4" spellcheck="false" placeholder="pypi.org&#10;github.com"></textarea>
+                </div>
+                <div class="st-field" style="margin-top:8px;">
+                  <label class="st-lbl" for="st-sbx-extra-dirs">额外允许写入目录（每行一个绝对路径，留空则仅当前工作区可写）</label>
+                  <textarea id="st-sbx-extra-dirs" class="st-input mono" rows="2" spellcheck="false" placeholder="例如：E:\shared\cache"></textarea>
+                </div>
+                <div id="st-sbx-backends-info" class="st-hint" style="margin-top:6px;"></div>
+              </details>
+              <div id="st-sbx-test-out" class="st-sbx-test-out hidden"></div>
+              <div style="display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap;">
+                <button id="st-sbx-test" class="btn ghost sm" type="button">一键测试沙盒</button>
+                <span id="st-sbx-feedback" class="st-hint" style="margin:0;"></span>
+              </div>
+              </div>
+            </details>
+
+            <details class="st-sec st-sec-collapsible" data-st-sec="web_search" open>
               <summary class="st-sec-title st-sec-sum">
                 <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
                 <span>联网搜索</span>
@@ -1257,7 +1224,7 @@
                 </div>
                 <div class="st-field" id="st-ws-key-input-wrap">
                   <label class="st-lbl" for="st-ws-key-input">API Key <span id="st-ws-key-status" class="st-hint" style="margin-left:6px;"></span></label>
-                  <input id="st-ws-key-input" class="st-input mono" type="password" placeholder="粘贴 API Key 后点保存即可加密存储" autocomplete="new-password" />
+                  <input id="st-ws-key-input" class="st-input mono" type="password" placeholder="粘贴 API Key 后点底部保存即可加密存储" autocomplete="new-password" />
                 </div>
                 <div class="st-field hidden" id="st-ws-searxng-wrap">
                   <label class="st-lbl" for="st-ws-searxng">SearXNG 服务地址</label>
@@ -1266,13 +1233,7 @@
               </div>
 
               <details class="st-sub-details">
-                <summary class="st-sub-sum">高级选项（超时与域名白/黑名单）</summary>
-                <div class="st-grid" style="margin-top:10px;">
-                  <div class="st-field">
-                    <label class="st-lbl" for="st-ws-timeout">搜索超时（秒）</label>
-                    <input id="st-ws-timeout" class="st-input mono" type="number" min="3" max="60" step="1" placeholder="15" />
-                  </div>
-                </div>
+                <summary class="st-sub-sum">高级选项（搜索域名白/黑名单）</summary>
                 <div class="st-grid" style="margin-top:8px;">
                   <div class="st-field">
                     <label class="st-lbl" for="st-ws-allowed-domains">全局白名单域名（每行一个，留空不限）</label>
@@ -1288,149 +1249,27 @@
               <div style="display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap;">
                 <input id="st-ws-test-query" class="st-input" type="text" style="flex:1;min-width:160px;" placeholder="输入测试关键词，默认：Python latest release" />
                 <button id="st-ws-test" class="btn ghost sm" type="button">测试搜索</button>
-                <button id="st-ws-save" class="btn primary sm" type="button">保存搜索配置</button>
                 <span id="st-ws-feedback" class="st-hint" style="margin:0;"></span>
               </div>
               <pre id="st-ws-test-out" class="st-sbx-test-out hidden" style="white-space:pre-wrap;word-break:break-word;margin-top:8px;max-height:220px;overflow:auto;"></pre>
               </div>
             </details>
 
-            <details class="st-sec st-sec-collapsible" data-st-sec="cost">
-              <summary class="st-sec-title st-sec-sum">
-                <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
-                <span data-i18n="st.gen.cost_sec">花费与模型路由</span>
-              </summary>
-              <div class="st-sec-body">
-              <datalist id="st-model-datalist"></datalist>
-              <div class="st-grid">
-                <div class="st-field">
-                  <label class="st-lbl" for="st-gen-compact-model" data-i18n="st.gen.compact_model">压缩摘要模型</label>
-                  <input id="st-gen-compact-model" class="st-input mono" type="text" list="st-model-datalist" placeholder="留空则跟随辅助模型/主模型" autocomplete="off" />
-                </div>
-                <div class="st-field">
-                  <label class="st-lbl" for="st-gen-sub-model" data-i18n="st.gen.sub_model">子代理模型</label>
-                  <input id="st-gen-sub-model" class="st-input mono" type="text" list="st-model-datalist" placeholder="留空则继承主模型" autocomplete="off" />
-                </div>
-                <div class="st-field">
-                  <label class="st-lbl" for="st-gen-aux-model" data-i18n="st.gen.aux_model">辅助轻量模型</label>
-                  <input id="st-gen-aux-model" class="st-input mono" type="text" list="st-model-datalist" placeholder="输入预测/网页提炼/标题等轻量任务" autocomplete="off" />
-                </div>
-                <div class="st-field">
-                  <label class="st-lbl" for="st-gen-cost-limit" data-i18n="st.gen.cost_limit">单轮花费保护上限 USD (0 = 不限)</label>
-                  <input id="st-gen-cost-limit" class="st-input mono" type="number" min="0" max="1000" step="0.1" />
-                </div>
-              </div>
-              <div class="st-hint" data-i18n="st.gen.cost_hint">为压缩摘要、子代理、标题生成指定便宜快速的模型（如 Haiku / Sonnet / Mini / Flash），可显著降低复杂任务的单次花费。</div>
-              </div>
-            </details>
-
-            <details class="st-sec st-sec-collapsible" data-st-sec="subagent">
-              <summary class="st-sec-title st-sec-sum">
-                <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
-                <span data-i18n="st.gen.subagent_sec">子代理运行参数</span>
-              </summary>
-              <div class="st-sec-body">
-              <div class="st-grid">
-                <div class="st-field">
-                  <label class="st-lbl" for="st-gen-sub-turns" data-i18n="st.gen.sub_turns">子代理最大工具步数</label>
-                  <input id="st-gen-sub-turns" class="st-input mono" type="number" min="1" max="100" />
-                </div>
-                <div class="st-field">
-                  <label class="st-lbl" for="st-gen-sub-depth" data-i18n="st.gen.sub_depth">子代理最大嵌套深度</label>
-                  <input id="st-gen-sub-depth" class="st-input mono" type="number" min="0" max="5" />
-                </div>
-                <div class="st-field">
-                  <label class="st-lbl" for="st-gen-sub-summary" data-i18n="st.gen.sub_summary">子代理返回摘要上限字符数</label>
-                  <input id="st-gen-sub-summary" class="st-input mono" type="number" min="500" max="32000" step="500" />
-                </div>
-                <div class="st-field">
-                  <label class="st-lbl" for="st-gen-sub-effort" data-i18n="st.gen.sub_effort">子代理思考深度</label>
-                  <select id="st-gen-sub-effort" class="st-input">
-                    <option value="low" data-i18n="st.gen.effort_low">Low（推荐，省花费）</option>
-                    <option value="off" data-i18n="st.gen.effort_off">Off（关闭思考）</option>
-                    <option value="auto" data-i18n="st.gen.effort_auto">Auto（模型默认）</option>
-                    <option value="medium">Medium</option>
-                    <option value="high">High</option>
-                  </select>
-                </div>
-              </div>
-              </div>
-            </details>
-
-            <details class="st-sec st-sec-collapsible" data-st-sec="sandbox">
-              <summary class="st-sec-title st-sec-sum">
-                <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
-                <span>安全与沙盒</span>
-              </summary>
-              <div class="st-sec-body">
-              <div class="st-grid">
-                <div class="st-field">
-                  <label class="st-lbl">沙盒隔离模式</label>
-                  <div class="st-seg" id="st-sbx-mode-seg" role="group" aria-label="Sandbox mode">
-                    <button type="button" class="st-seg-btn" data-sbx-mode="workspace-write">工作区可写</button>
-                    <button type="button" class="st-seg-btn" data-sbx-mode="read-only">仅只读</button>
-                    <button type="button" class="st-seg-btn" data-sbx-mode="off">关闭</button>
-                  </div>
-                </div>
-                <div class="st-field">
-                  <label class="st-lbl" for="st-sbx-backend">执行后端</label>
-                  <select id="st-sbx-backend" class="st-input">
-                    <option value="auto">自动选择（推荐 · 优先本机原生）</option>
-                    <option value="native">本机原生（Windows 受限令牌 / Linux bwrap / macOS）</option>
-                    <option value="wsl_bwrap">WSL2 + bubblewrap（免 Docker 强隔离）</option>
-                    <option value="docker">Docker 容器（需运行 Docker Desktop）</option>
-                    <option value="off">宿主机直跑</option>
-                  </select>
-                </div>
-                <div class="st-field">
-                  <label class="st-lbl" for="st-sbx-network">出站网络策略</label>
-                  <select id="st-sbx-network" class="st-input">
-                    <option value="allowlist">域名白名单代理（推荐）</option>
-                    <option value="off">完全断网</option>
-                    <option value="allow">允许直连</option>
-                  </select>
-                </div>
-                <div class="st-field">
-                  <label class="st-lbl" for="st-sbx-mem">内存上限 (MB) / 进程上限</label>
-                  <div style="display:flex;gap:8px;">
-                    <input id="st-sbx-mem" class="st-input mono" type="number" min="256" max="65536" step="256" placeholder="4096" />
-                    <input id="st-sbx-procs" class="st-input mono" type="number" min="8" max="1024" step="8" placeholder="64" />
-                  </div>
-                </div>
-              </div>
-              <div class="st-field" style="margin-top:10px;">
-                <label class="st-lbl" for="st-sbx-domains">网络白名单域名（每行一个，支持 <code>*.github.com</code>）</label>
-                <textarea id="st-sbx-domains" class="st-input mono" rows="4" spellcheck="false" placeholder="pypi.org&#10;github.com"></textarea>
-              </div>
-              <div class="st-field" style="margin-top:8px;">
-                <label class="st-lbl" for="st-sbx-extra-dirs">额外允许写入目录（每行一个绝对路径，留空则仅当前工作区可写）</label>
-                <textarea id="st-sbx-extra-dirs" class="st-input mono" rows="2" spellcheck="false" placeholder="例如：E:\shared\cache"></textarea>
-              </div>
-              <div id="st-sbx-backends-info" class="st-hint" style="margin-top:6px;"></div>
-              <div id="st-sbx-test-out" class="st-sbx-test-out hidden"></div>
-              <div style="display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap;">
-                <button id="st-sbx-test" class="btn ghost sm" type="button">一键测试沙盒</button>
-                <button id="st-sbx-save" class="btn primary sm" type="button">保存沙盒配置</button>
-                <span id="st-sbx-feedback" class="st-hint" style="margin:0;"></span>
-              </div>
-              </div>
-            </details>
-
             <details class="st-sec st-sec-collapsible" data-st-sec="ws-profile">
               <summary class="st-sec-title st-sec-sum">
                 <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
-                <span>当前工作区安全与环境轮廓</span>
+                <span>当前工作区覆盖轮廓</span>
               </summary>
               <div class="st-sec-body">
-                <div class="st-hint">针对当前工作区覆盖专属 Python 解释器、验收命令、沙盒模式、额外放行域名与 AI 审批上限；切换工作区自动生效。</div>
+                <div class="st-hint">仅对当前工作区生效：覆写专属 Python 路径、验收命令、沙盒模式、工具集预设与 AI 审批上限。</div>
                 <div class="st-row">
                   <label class="st-field">
                     <span class="st-lbl">专属 Python 路径（可选）</span>
                     <input id="st-wsp-python" class="st-input mono" type="text" placeholder="留空自动探测，如 C:\...\envs\qtagent\python.exe" />
                   </label>
                   <label class="st-field">
-                    <span class="st-lbl">完成前验收命令（可选）</span>
-                    <input id="st-wsp-verify" class="st-input mono" type="text" placeholder="留空自动探测，如 pytest -q" />
+                    <span class="st-lbl">工作区验收命令（可选）</span>
+                    <input id="st-wsp-verify" class="st-input mono" type="text" placeholder="留空则沿用全局或自动探测，如 pytest -q" />
                   </label>
                 </div>
                 <div class="st-row">
@@ -1458,9 +1297,9 @@
                   <label class="st-field">
                     <span class="st-lbl">工具集预设（精简前缀 Token）</span>
                     <select id="st-wsp-tool-preset" class="st-input">
-                      <option value="">默认（按工具列表手动配置）</option>
+                      <option value="">默认（按工具列表配置）</option>
                       <option value="full">完整工具集</option>
-                      <option value="coding-minimal">精简编程（仅核心读写、搜索、终端与记忆）</option>
+                      <option value="coding-minimal">精简编程（核心读写、搜索、终端与记忆）</option>
                       <option value="read-only">只读审计（仅只读检索与分析工具）</option>
                     </select>
                   </label>
@@ -1469,30 +1308,13 @@
                     <input id="st-wsp-domains" class="st-input mono" type="text" placeholder="例如：api.example.com, data.local.org" />
                   </label>
                 </div>
-                <div style="display:flex;align-items:center;gap:8px;margin-top:6px;">
-                  <button id="st-wsp-save" class="btn primary sm" type="button">保存当前工作区轮廓</button>
-                  <span id="st-wsp-feedback" class="st-hint" style="margin:0;"></span>
-                </div>
               </div>
             </details>
 
-            <details class="st-sec st-sec-collapsible" data-st-sec="app">
-              <summary class="st-sec-title st-sec-sum">
-                <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
-                <span data-i18n="st.gen.app_sec">应用与服务</span>
-              </summary>
-              <div class="st-sec-body">
-              <div class="st-app-acts">
-                <button id="st-quit-app" class="btn ghost sm danger-txt" type="button" data-i18n="st.gen.quit_app">停止服务 / 退出应用</button>
-              </div>
-              </div>
-            </details>
-
-            <div id="st-gen-feedback" class="st-feedback hidden"></div>
+            <div id="st-sec-feedback" class="st-feedback hidden"></div>
             <div class="modal-actions st-actions st-actions-sticky">
-              <span id="st-gen-dirty" class="st-dirty-badge hidden">有未保存的更改</span>
               <span class="st-spacer"></span>
-              <button id="st-gen-save" class="btn primary" type="button" data-i18n="st.gen.save">保存通用设置</button>
+              <button id="st-sec-save" class="btn primary" type="button">保存安全与联网设置</button>
             </div>
           </section>
 
@@ -1610,6 +1432,54 @@
 
             <button id="st-prov-add" class="st-prov-add" type="button" data-i18n="st.mod.add_provider">+ 添加模型提供商</button>
 
+            <!-- Unified Auxiliary Model & Routing Card -->
+            <details class="st-sec st-sec-collapsible" data-st-sec="cost" open style="margin-top:14px;">
+              <summary class="st-sec-title st-sec-sum">
+                <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+                <span data-i18n="st.gen.cost_sec">辅助模型与花费保护</span>
+              </summary>
+              <div class="st-sec-body">
+                <datalist id="st-model-datalist"></datalist>
+                <div class="st-grid">
+                  <div class="st-field">
+                    <label class="st-lbl" for="st-gen-aux-model" data-i18n="st.gen.aux_model">统一辅助轻量模型</label>
+                    <input id="st-gen-aux-model" class="st-input mono" type="text" list="st-model-datalist" placeholder="压缩摘要 / 输入预测 / 审批 / 网页提炼共用" autocomplete="off" />
+                  </div>
+                  <div class="st-field">
+                    <label class="st-lbl" for="st-gen-cost-limit" data-i18n="st.gen.cost_limit">单轮花费保护上限 USD (0 = 不限)</label>
+                    <input id="st-gen-cost-limit" class="st-input mono" type="number" min="0" max="1000" step="0.1" />
+                  </div>
+                </div>
+                <details class="st-sub-details">
+                  <summary class="st-sub-sum">高级覆盖（子代理与压缩摘要独立模型）</summary>
+                  <div class="st-grid" style="margin-top:10px;">
+                    <div class="st-field">
+                      <label class="st-lbl" for="st-gen-sub-model" data-i18n="st.gen.sub_model">子代理模型</label>
+                      <input id="st-gen-sub-model" class="st-input mono" type="text" list="st-model-datalist" placeholder="留空则继承主模型" autocomplete="off" />
+                    </div>
+                    <div class="st-field">
+                      <label class="st-lbl" for="st-gen-sub-effort" data-i18n="st.gen.sub_effort">子代理思考深度</label>
+                      <select id="st-gen-sub-effort" class="st-input">
+                        <option value="low" data-i18n="st.gen.effort_low">Low（推荐，省花费）</option>
+                        <option value="off" data-i18n="st.gen.effort_off">Off（关闭思考）</option>
+                        <option value="auto" data-i18n="st.gen.effort_auto">Auto（模型默认）</option>
+                        <option value="medium">Medium</option>
+                        <option value="high">High</option>
+                      </select>
+                    </div>
+                    <div class="st-field">
+                      <label class="st-lbl" for="st-gen-compact-model" data-i18n="st.gen.compact_model">压缩摘要模型覆写</label>
+                      <input id="st-gen-compact-model" class="st-input mono" type="text" list="st-model-datalist" placeholder="留空则沿用统一辅助模型" autocomplete="off" />
+                    </div>
+                  </div>
+                </details>
+                <div style="display:flex;align-items:center;gap:8px;margin-top:10px;">
+                  <button id="st-route-save" class="btn primary sm" type="button">保存模型路由</button>
+                  <span id="st-route-feedback" class="st-hint" style="margin:0;"></span>
+                </div>
+              </div>
+            </details>
+
             <!-- Dedicated Fast Decision Model (System-1 / Jev) Card -->
             <div id="st-jev-section" class="st-jev-section">
               <div id="st-jev-card" class="st-prov-card st-jev-card">
@@ -1652,40 +1522,19 @@
                   </label>
                   <label class="st-field">
                     <span class="st-lbl">API 密钥 <span id="st-jev-key-status" class="st-key-status"></span></span>
-                    <input id="st-jev-api-key" class="st-input mono" type="password" placeholder="留空则保留已保存的密钥" autocomplete="new-password" />
+                    <input id="st-jev-api-key" class="st-input mono" type="password" placeholder="加密保存 · 留空则保留已保存的密钥" autocomplete="new-password" />
                   </label>
                 </div>
 
-                <div class="st-row">
-                  <label class="st-field">
-                    <span class="st-lbl">决策模型 ID</span>
-                    <input id="st-jev-model" class="st-input mono" type="text" placeholder="typesafe/jev-1.14" autocomplete="off" />
-                  </label>
-                  <label class="st-field">
-                    <span class="st-lbl">调用协议</span>
-                    <select id="st-jev-protocol" class="st-input">
-                      <option value="auto">自动探测（推荐）</option>
-                      <option value="systemone">System One 原生 (/v1/systemone)</option>
-                      <option value="openai_chat">OpenAI 兼容 (/chat/completions)</option>
-                    </select>
-                  </label>
-                </div>
-
-                <div class="st-row">
-                  <label class="st-field">
-                    <span class="st-lbl">置信度阈值 (0.50 - 0.99)</span>
-                    <input id="st-jev-threshold" class="st-input mono" type="number" min="0.50" max="0.99" step="0.05" value="0.80" />
-                  </label>
-                  <label class="st-field">
-                    <span class="st-lbl">超时上限（秒）</span>
-                    <input id="st-jev-timeout" class="st-input mono" type="number" min="0.5" max="30" step="0.5" value="6.0" />
-                  </label>
-                </div>
+                <label class="st-field">
+                  <span class="st-lbl">决策模型 ID</span>
+                  <input id="st-jev-model" class="st-input mono" type="text" placeholder="typesafe/jev-1.14" autocomplete="off" />
+                </label>
 
                 <div class="st-jev-features">
                   <span class="st-lbl">启用优化场景</span>
                   <label class="st-check-row"><input id="st-jev-f-router" type="checkbox" checked /><span>灰区意图路由（防止问答误改代码）</span></label>
-                  <label class="st-check-row"><input id="st-jev-f-effort" type="checkbox" checked /><span>动态思考深度路由（简单任务降 reasoning_effort，不换主模型保缓存）</span></label>
+                  <label class="st-check-row"><input id="st-jev-f-effort" type="checkbox" checked /><span>动态思考深度路由（简单任务降档，自动避开 Claude 保缓存）</span></label>
                   <label class="st-check-row"><input id="st-jev-f-bash" type="checkbox" checked /><span>NORMAL 模式高置信只读命令免确认（硬危险黑名单不变）</span></label>
                 </div>
 
@@ -1730,54 +1579,41 @@
             </div>
           </section>
 
-          <!-- Tab 3.5: Autonomy & Proactivity -->
+          <!-- Tab 3.5: Autonomy (Slimmed to core controls + collapsible experimental) -->
           <section class="st-pane hidden" data-st-pane="autonomy">
             <details class="st-sec st-sec-collapsible" data-st-sec="auto-supervisor" open>
               <summary class="st-sec-title st-sec-sum">
                 <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
-                <span>小模型智能审批官</span>
+                <span>智能审批与规则记忆</span>
               </summary>
               <div class="st-sec-body">
                 <div class="st-opt-row">
-                  <div class="st-opt-info"><b>启用小模型自主审批</b><small>灰区命令与常规修改由辅助小模型做风险评估并自动放行；硬红线（实盘/凭据/破坏性命令/强制推送）永远转人工或硬拦截，异常与超时一律退回人工</small></div>
+                  <div class="st-opt-info"><b>启用小模型自主审批</b><small>灰区命令与常规修改由辅助模型做风险评估并自动放行；硬红线永远转人工或硬拦截</small></div>
                   <label class="toggle-switch"><input id="st-auto-sv-on" type="checkbox" /><span class="toggle-track"></span></label>
                 </div>
-                <div class="st-row">
-                  <label class="st-field">
-                    <span class="st-lbl">自治档位</span>
-                    <select id="st-auto-sv-level" class="st-input">
-                      <option value="conservative">保守（仅代审低风险只读/测试命令）</option>
-                      <option value="balanced">均衡（代审低风险开发修改与本地测试）</option>
-                      <option value="autonomous">高自主（低/中风险可放行，高风险仍转人工）</option>
-                    </select>
-                  </label>
-                  <label class="st-field">
-                    <span class="st-lbl">审批模型（留空自动用 aux_model）</span>
-                    <input id="st-auto-sv-model" class="st-input mono" type="text" placeholder="留空自动沿用辅助小模型" />
-                  </label>
-                </div>
-                <div class="st-row">
-                  <label class="st-field">
-                    <span class="st-lbl">最低放行置信度 (0.50 - 0.99)</span>
-                    <input id="st-auto-sv-conf" class="st-input mono" type="number" min="0.50" max="0.99" step="0.05" value="0.80" />
-                  </label>
-                  <label class="st-field">
-                    <span class="st-lbl">单轮连续拦截熔断次数</span>
-                    <input id="st-auto-sv-max-deny" class="st-input mono" type="number" min="1" max="20" step="1" value="3" />
-                  </label>
-                </div>
-                <div class="st-opt-row">
-                  <div class="st-opt-info"><b>允许代审沙盒被拦重试</b><small>沙盒拦截后，是否允许小模型评估是否放行宿主机重试（默认关闭；主动绕过沙盒永远需人工确认）</small></div>
-                  <label class="toggle-switch"><input id="st-auto-sv-sbx" type="checkbox" /><span class="toggle-track"></span></label>
-                </div>
-                <div class="st-opt-row">
-                  <div class="st-opt-info"><b>允许代审插件交互确认</b><small>是否允许小模型代审插件通过 ctx.confirm() 发起的二级确认（命中硬红线仍强制人工确认）</small></div>
-                  <label class="toggle-switch"><input id="st-auto-sv-plugin" type="checkbox" /><span class="toggle-track"></span></label>
+                <div class="st-field">
+                  <label class="st-lbl" for="st-auto-sv-level">自治档位</label>
+                  <select id="st-auto-sv-level" class="st-input">
+                    <option value="conservative">保守（仅代审低风险只读/测试命令）</option>
+                    <option value="balanced">均衡（代审低风险开发修改与本地测试）</option>
+                    <option value="autonomous">高自主（低/中风险可放行，高风险仍转人工）</option>
+                  </select>
                 </div>
                 <div class="st-opt-row">
                   <div class="st-opt-info"><b>工作区审批规则记忆</b><small>点击「批准并记住」后在当前工作区记住该安全模式，后续零耗时自动放行</small></div>
                   <label class="toggle-switch"><input id="st-auto-mem-on" type="checkbox" checked /><span class="toggle-track"></span></label>
                 </div>
+                <details class="st-sub-details">
+                  <summary class="st-sub-sum">高级代审权限</summary>
+                  <div class="st-opt-row" style="margin-top:8px;">
+                    <div class="st-opt-info"><b>允许代审沙盒被拦重试</b><small>沙盒拦截后允许评估宿主机重试（主动绕过沙盒仍永远需人工）</small></div>
+                    <label class="toggle-switch"><input id="st-auto-sv-sbx" type="checkbox" /><span class="toggle-track"></span></label>
+                  </div>
+                  <div class="st-opt-row">
+                    <div class="st-opt-info"><b>允许代审插件交互确认</b><small>允许代审插件通过 ctx.confirm() 发起的二级确认（红线仍强制人工）</small></div>
+                    <label class="toggle-switch"><input id="st-auto-sv-plugin" type="checkbox" /><span class="toggle-track"></span></label>
+                  </div>
+                </details>
                 <div class="st-auto-subbox">
                   <div class="st-auto-subhead"><span>当前工作区已记住规则</span><button id="st-auto-rules-refresh" class="btn ghost sm" type="button">刷新</button></div>
                   <div id="st-auto-rules-list" class="st-auto-list"><div class="st-hint">暂无记住的规则</div></div>
@@ -1785,10 +1621,10 @@
               </div>
             </details>
 
-            <details class="st-sec st-sec-collapsible" data-st-sec="auto-checkpoint" open>
+            <details class="st-sec st-sec-collapsible" data-st-sec="auto-safety" open>
               <summary class="st-sec-title st-sec-sum">
                 <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
-                <span>自动检查点与一键回滚</span>
+                <span>自动检查点与完成前验收</span>
               </summary>
               <div class="st-sec-body">
                 <div class="st-opt-row">
@@ -1799,99 +1635,47 @@
                   <div class="st-auto-subhead"><span>当前工作区检查点</span><button id="st-auto-cp-refresh" class="btn ghost sm" type="button">刷新</button></div>
                   <div id="st-auto-cp-list" class="st-auto-list"><div class="st-hint">暂无检查点</div></div>
                 </div>
+                <div class="st-opt-row" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border);">
+                  <div class="st-opt-info"><b>完成前强制验收闭环</b><small>本轮修改过代码后，结束前自动执行验收命令，失败则自动自修</small></div>
+                  <label class="toggle-switch"><input id="st-auto-verify-on" type="checkbox" /><span class="toggle-track"></span></label>
+                </div>
+                <label class="st-field">
+                  <span class="st-lbl">默认验收命令（留空自动探测 pytest / npm test）</span>
+                  <input id="st-auto-verify-cmd" class="st-input mono" type="text" placeholder="如 pytest -q 或留空自动探测" />
+                </label>
               </div>
             </details>
 
-            <details class="st-sec st-sec-collapsible" data-st-sec="auto-proactive">
+            <details class="st-sec st-sec-collapsible" data-st-sec="auto-experimental">
               <summary class="st-sec-title st-sec-sum">
                 <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
-                <span>主动建议与过程自检</span>
+                <span>实验性后台自治</span>
               </summary>
               <div class="st-sec-body">
                 <div class="st-opt-row">
-                  <div class="st-opt-info"><b>轮末下一步建议芯片</b><small>每轮回答结束后由辅助小模型异步生成 2–3 个可直接点击执行的下一步建议</small></div>
-                  <label class="toggle-switch"><input id="st-auto-sug-on" type="checkbox" /><span class="toggle-track"></span></label>
-                </div>
-                <div class="st-opt-row">
-                  <div class="st-opt-info"><b>工作区开场脉搏卡片</b><small>新建对话或切换工作区时自动汇总 Git 改动、未完成 Todo 与待关注任务，给出建议切入点</small></div>
+                  <div class="st-opt-info"><b>工作区开场脉搏卡片</b><small>新建对话时汇总 Git 改动与待关注任务，给出建议切入点</small></div>
                   <label class="toggle-switch"><input id="st-auto-pulse-on" type="checkbox" /><span class="toggle-track"></span></label>
                 </div>
                 <div class="st-opt-row">
-                  <div class="st-opt-info"><b>卡死检测与自动换路</b><small>连续重复调用同一工具或反复报错时自动注入策略反思提示，避免空转</small></div>
-                  <label class="toggle-switch"><input id="st-auto-stuck-on" type="checkbox" /><span class="toggle-track"></span></label>
-                </div>
-                <div class="st-row">
-                  <label class="st-field">
-                    <span class="st-lbl">卡死触发阈值（连续重复/报错次数）</span>
-                    <input id="st-auto-stuck-th" class="st-input mono" type="number" min="2" max="10" step="1" value="3" />
-                  </label>
-                  <label class="st-field">
-                    <span class="st-lbl">建议生成模型（留空用 aux_model）</span>
-                    <input id="st-auto-sug-model" class="st-input mono" type="text" placeholder="留空自动沿用辅助小模型" />
-                  </label>
+                  <div class="st-opt-info"><b>会话后静默复盘</b><small>复杂任务结束后由辅助模型异步提炼候选经验卡，一键确认入库</small></div>
+                  <label class="toggle-switch"><input id="st-auto-reflect-on" type="checkbox" /><span class="toggle-track"></span></label>
                 </div>
                 <div class="st-opt-row">
-                  <div class="st-opt-info"><b>长任务中途纠偏提醒</b><small>连续执行多步工具调用仍未产生代码修改或计划进展时，在工具结果尾部附带极短反思提示（不改系统提示词，不破坏缓存）</small></div>
-                  <label class="toggle-switch"><input id="st-auto-mid-nudge-on" type="checkbox" /><span class="toggle-track"></span></label>
-                </div>
-                <div class="st-row">
-                  <label class="st-field">
-                    <span class="st-lbl">中途纠偏步数间隔（未收敛工具调用数）</span>
-                    <input id="st-auto-mid-nudge-int" class="st-input mono" type="number" min="4" max="40" step="1" value="12" />
-                  </label>
-                  <div class="st-field"></div>
-                </div>
-                <div class="st-opt-row">
-                  <div class="st-opt-info"><b>过程内主动体检轻提示</b><small>修改代码后未跑测试、上下文逼近压缩阈值等情况时给出可忽略的轻量提示</small></div>
-                  <label class="toggle-switch"><input id="st-auto-nudge-on" type="checkbox" /><span class="toggle-track"></span></label>
-                </div>
-              </div>
-            </details>
-
-            <details class="st-sec st-sec-collapsible" data-st-sec="auto-goals-verify">
-              <summary class="st-sec-title st-sec-sum">
-                <svg class="ic st-sec-chev" viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
-                <span>验收自愈、后台目标与静默复盘</span>
-              </summary>
-              <div class="st-sec-body">
-                <div class="st-opt-row">
-                  <div class="st-opt-info"><b>完成前强制验收闭环</b><small>本轮修改过代码后，在结束前自动执行验收命令，失败则自动进入自修循环</small></div>
-                  <label class="toggle-switch"><input id="st-auto-verify-on" type="checkbox" /><span class="toggle-track"></span></label>
-                </div>
-                <div class="st-row">
-                  <label class="st-field">
-                    <span class="st-lbl">验收命令（留空自动探测 pytest / npm test）</span>
-                    <input id="st-auto-verify-cmd" class="st-input mono" type="text" placeholder="如 pytest -q 或留空自动探测" />
-                  </label>
-                  <label class="st-field">
-                    <span class="st-lbl">验收失败最大自动自修次数</span>
-                    <input id="st-auto-verify-retries" class="st-input mono" type="number" min="0" max="6" step="1" value="2" />
-                  </label>
-                </div>
-                <div class="st-opt-row">
-                  <div class="st-opt-info"><b>后台自主目标任务</b><small>允许下发带费用/轮次预算的后台自主目标任务，推进到底或在需拍板时通知你</small></div>
+                  <div class="st-opt-info"><b>后台自主目标任务</b><small>允许下发带费用/轮次预算的后台自主目标任务</small></div>
                   <label class="toggle-switch"><input id="st-auto-goals-on" type="checkbox" /><span class="toggle-track"></span></label>
                 </div>
                 <div class="st-row">
                   <label class="st-field">
-                    <span class="st-lbl">后台目标默认费用预算 (USD)</span>
+                    <span class="st-lbl">目标默认费用预算 (USD)</span>
                     <input id="st-auto-goal-budget" class="st-input mono" type="number" min="0" max="500" step="0.5" value="2.0" />
                   </label>
                   <label class="st-field">
-                    <span class="st-lbl">后台目标默认最大轮次</span>
+                    <span class="st-lbl">目标默认最大轮次</span>
                     <input id="st-auto-goal-turns" class="st-input mono" type="number" min="5" max="200" step="5" value="40" />
                   </label>
                 </div>
                 <div class="st-opt-row">
-                  <div class="st-opt-info"><b>Cockpit 自主行为审计面板</b><small>在 Cockpit 中汇总本会话 AI 自动审批、规则命中、检查点与自愈记录</small></div>
-                  <label class="toggle-switch"><input id="st-auto-audit-on" type="checkbox" checked /><span class="toggle-track"></span></label>
-                </div>
-                <div class="st-opt-row">
-                  <div class="st-opt-info"><b>会话后静默复盘</b><small>复杂任务或踩坑解决后由小模型异步提炼候选经验卡 / 偏好记忆，一键确认入库</small></div>
-                  <label class="toggle-switch"><input id="st-auto-reflect-on" type="checkbox" /><span class="toggle-track"></span></label>
-                </div>
-                <div class="st-opt-row">
-                  <div class="st-opt-info"><b>事件驱动观察器与静默预研</b><small>监听指定日志文件报错或分支变动，先在后台只读预研并推送带操作按钮的诊断卡</small></div>
+                  <div class="st-opt-info"><b>事件驱动观察器与静默预研</b><small>监听指定日志报错或分支变动并推送诊断卡</small></div>
                   <label class="toggle-switch"><input id="st-auto-watch-on" type="checkbox" /><span class="toggle-track"></span></label>
                 </div>
                 <div id="st-auto-watchers-box" class="st-auto-subbox">
@@ -1917,9 +1701,9 @@
             </details>
 
             <div id="st-auto-feedback" class="st-feedback hidden"></div>
-            <div class="modal-actions st-actions">
+            <div class="modal-actions st-actions st-actions-sticky">
               <span class="st-spacer"></span>
-              <button id="st-auto-save" class="btn primary" type="button">保存自主与主动设置</button>
+              <button id="st-auto-save" class="btn primary" type="button">保存自主能力设置</button>
             </div>
           </section>
 

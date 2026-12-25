@@ -190,8 +190,9 @@ const I18N = {
     "st.title": "设置",
     "st.nav.general": "通用",
     "st.nav.models": "模型与接口",
+    "st.nav.security": "安全与联网",
     "st.nav.plugins": "插件",
-    "st.nav.autonomy": "自主与主动",
+    "st.nav.autonomy": "自主能力",
     "st.nav.about": "关于",
     "st.storage": "存储管理", "st.rescan": "重新扫描", "st.recycle": "移入回收区",
     "st.restore": "全部恢复", "st.purge": "清空回收区",
@@ -401,6 +402,7 @@ const I18N = {
     "st.title": "Settings",
     "st.nav.general": "General",
     "st.nav.models": "Models & API",
+    "st.nav.security": "Security & Network",
     "st.nav.plugins": "Plugins",
     "st.nav.autonomy": "Autonomy",
     "st.nav.about": "About",
@@ -5270,7 +5272,7 @@ function buildPaletteItems(query) {
       name: en ? "Toggle Light / Dark theme" : "切换浅色 / 深色主题",
       desc: en ? "Switch UI color scheme" : "切换界面明暗配色方案",
       kw: "theme dark light 主题 深色 浅色 配色",
-      run: () => $("theme-toggle")?.click(),
+      run: () => toggleLightDarkTheme(),
     },
   ];
   coreActs.forEach((a) => {
@@ -5491,8 +5493,8 @@ function updateEffortUI(effort) {
 function closeEffortMenu() {}
 function onProfile(ev) {
   if (ev.user) {
-    $("user").textContent = ev.user;
-    $("user-avatar").textContent = (ev.user[0] || "?").toUpperCase();
+    if ($("user")) $("user").textContent = ev.user;
+    if ($("user-avatar")) $("user-avatar").textContent = (ev.user[0] || "?").toUpperCase();
   }
   if (ev.mode) updateModeUI(ev.mode);
   if (ev.reasoning_effort) updateEffortUI(ev.reasoning_effort);
@@ -6872,11 +6874,21 @@ function applyTheme(theme) {
   if (theme === "dark" || theme === "light") root.setAttribute("data-theme", theme);
   else root.removeAttribute("data-theme");
   const isDark = theme === "dark" || (!theme && window.matchMedia("(prefers-color-scheme: dark)").matches);
-  $("theme-toggle").innerHTML = isDark ? SVG_SUN : SVG_MOON;
-  $("theme-toggle").title = isDark ? "Switch to light theme" : "Switch to dark theme";
+  const tbtn = $("theme-toggle");
+  if (tbtn) {
+    tbtn.innerHTML = isDark ? SVG_SUN : SVG_MOON;
+    tbtn.title = isDark ? "Switch to light theme" : "Switch to dark theme";
+  }
   const genTheme = $("st-gen-theme");
   if (genTheme) genTheme.value = (theme === "dark" || theme === "light") ? theme : "system";
   syncDesktopTheme();
+}
+function toggleLightDarkTheme() {
+  const cur = document.documentElement.getAttribute("data-theme");
+  const isDark = cur === "dark" || (!cur && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  const next = isDark ? "light" : "dark";
+  try { localStorage.setItem("codelet_theme", next); } catch (_) {}
+  applyTheme(next);
 }
 if (desktopApi()?.isDesktop) {
   document.documentElement.classList.add("is-desktop");
@@ -6890,13 +6902,7 @@ try {
     if (!saved) applyTheme(null);
   });
 } catch (_) {}
-$("theme-toggle").addEventListener("click", () => {
-  const cur = document.documentElement.getAttribute("data-theme");
-  const isDark = cur === "dark" || (!cur && window.matchMedia("(prefers-color-scheme: dark)").matches);
-  const next = isDark ? "light" : "dark";
-  try { localStorage.setItem("codelet_theme", next); } catch (_) {}
-  applyTheme(next);
-});
+$("theme-toggle")?.addEventListener("click", toggleLightDarkTheme);
 $("toggle-sidebar").addEventListener("click", () => {
   const collapsed = $("app").classList.toggle("side-collapsed");
   if (!compactLeft) {
@@ -7381,10 +7387,13 @@ function _buildMentionCandidates(query, files) {
   builtins.forEach((b) => {
     if (!q || b.label.toLowerCase().includes(q) || b.sub.toLowerCase().includes(q)) out.push(b);
   });
-  // Skills loaded in sidebar
-  document.querySelectorAll("#skills .tname, #skills-list .skill-name, #skills .item-name").forEach((elNode) => {
-    const sn = (elNode.textContent || "").trim();
-    if (!sn) return;
+  // Skills loaded in session (cached in availableSkills; DOM fallback if sidebar list exists)
+  const skillNames = availableSkills.length
+    ? availableSkills
+    : [...document.querySelectorAll("#skills .tname, #skills-list .skill-name, #skills .item-name")]
+        .map((n) => (n.textContent || "").trim())
+        .filter(Boolean);
+  skillNames.forEach((sn) => {
     const tok = `@skill:${sn}`;
     if (!q || tok.toLowerCase().includes(q)) {
       out.push({ insert: tok, label: tok, sub: en ? "Load skill procedure" : "引用程序化技能", tag: "SKILL", cls: "ext-md" });
@@ -8547,11 +8556,17 @@ function highlight() {
   applySessionFilter();
 }
 
+let availableSkills = [];
+
 function renderPluginsList(rows) {
-  const ul = $("plugins"); ul.innerHTML = "";
   const list = Array.isArray(rows) ? rows : [];
-  $("cnt-plugins").textContent = `${list.filter((p) => p.enabled).length}/${list.length}`;
+  const cntText = `${list.filter((p) => p.enabled).length}/${list.length}`;
+  if ($("cnt-plugins")) $("cnt-plugins").textContent = cntText;
+  if ($("ext-cnt")) $("ext-cnt").textContent = cntText;
   syncSettingsPluginsLive(list);
+  const ul = $("plugins");
+  if (!ul) return;
+  ul.innerHTML = "";
   if (!list.length) { ul.appendChild(el("li", "meta", "(none)")); return; }
   list.forEach((p) => {
     const li = el("li", "plugin-row" + (p.enabled ? "" : " off"));
@@ -8574,9 +8589,11 @@ function renderPluginsList(rows) {
   });
 }
 function renderToolsList(rows) {
-  const ul = $("tools"); ul.innerHTML = "";
   const list = Array.isArray(rows) ? rows : [];
-  $("cnt-tools").textContent = `${list.filter((t) => t.enabled !== false).length}/${list.length}`;
+  if ($("cnt-tools")) $("cnt-tools").textContent = `${list.filter((t) => t.enabled !== false).length}/${list.length}`;
+  const ul = $("tools");
+  if (!ul) return;
+  ul.innerHTML = "";
   if (!list.length) { ul.appendChild(el("li", "meta", "(none)")); return; }
   const core = [], fromPlugins = [], evolved = [];
   list.forEach((r) => {
@@ -8607,9 +8624,15 @@ function renderToolsList(rows) {
   appendGroup("Self-evolved", evolved, true);
 }
 function renderSkillsList(rows) {
-  const ul = $("skills"); ul.innerHTML = "";
   const list = Array.isArray(rows) ? rows : [];
-  $("cnt-skills").textContent = `${list.filter((s) => s.enabled !== false).length}/${list.length}`;
+  availableSkills = list
+    .filter((s) => s && s.enabled !== false && s.name)
+    .map((s) => String(s.name).trim())
+    .filter(Boolean);
+  if ($("cnt-skills")) $("cnt-skills").textContent = `${list.filter((s) => s.enabled !== false).length}/${list.length}`;
+  const ul = $("skills");
+  if (!ul) return;
+  ul.innerHTML = "";
   if (!list.length) { ul.appendChild(el("li", "meta", "(none)")); return; }
 
   const fromPlugins = [], proj = [], glob = [], builtin = [], other = [];
@@ -9310,8 +9333,24 @@ async function requestCloseSettingsModal() {
   modal.classList.add("hidden");
 }
 
+let selectedCompactPreset = null;
+function _detectCompactPreset(g) {
+  const ratio = Number(g?.compact_threshold_ratio ?? 0.75);
+  if (ratio <= 0.68) return "saving";
+  if (ratio >= 0.82) return "gentle";
+  return "balanced";
+}
+function _highlightCompactPreset(key) {
+  document.querySelectorAll(".st-cp-preset").forEach((b) => {
+    const active = b.dataset.cp === key;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-pressed", active ? "true" : "false");
+  });
+}
+
 function populateGeneralSettings(gen) {
   setGeneralDirty(false);
+  selectedCompactPreset = null;
   const g = gen || {};
   const savedTheme = (() => { try { return localStorage.getItem("codelet_theme"); } catch (_) { return null; } })();
   if ($("st-gen-theme")) $("st-gen-theme").value = (savedTheme === "dark" || savedTheme === "light") ? savedTheme : "system";
@@ -9342,6 +9381,7 @@ function populateGeneralSettings(gen) {
   if ($("st-gen-keep-recent-tok")) $("st-gen-keep-recent-tok").value = g.compact_keep_recent_tokens ?? 60000;
   if ($("st-gen-clear-max-tok")) $("st-gen-clear-max-tok").value = g.compact_clear_max_tokens ?? 250000;
   if ($("st-gen-max-ctx-msgs")) $("st-gen-max-ctx-msgs").value = g.max_context_messages ?? 800;
+  _highlightCompactPreset(_detectCompactPreset(g));
   if ($("st-gen-sub-turns")) $("st-gen-sub-turns").value = g.subagent_max_turns ?? 20;
   if ($("st-gen-sub-depth")) $("st-gen-sub-depth").value = g.subagent_max_depth ?? 2;
   if ($("st-gen-sub-summary")) $("st-gen-sub-summary").value = g.subagent_max_summary_chars ?? 8000;
@@ -9368,11 +9408,15 @@ function populateGeneralSettings(gen) {
   inputPredictionCfg = {
     enabled: ip.enabled !== false,
     mode: ip.mode === "cache_fork" ? "cache_fork" : "aux",
-    inline_ai_enabled: ip.inline_ai_enabled !== false,
+    inline_ai_enabled: Boolean(ip.inline_ai_enabled),
   };
   if ($("st-gen-pred-on")) $("st-gen-pred-on").checked = inputPredictionCfg.enabled;
   if ($("st-gen-pred-mode")) $("st-gen-pred-mode").value = inputPredictionCfg.mode;
   if ($("st-gen-pred-inline")) $("st-gen-pred-inline").checked = inputPredictionCfg.inline_ai_enabled;
+  if ($("st-gen-followup-mode")) {
+    const chipsOn = Boolean(settingsState?.autonomy?.proactive_suggestions_enabled);
+    $("st-gen-followup-mode").value = inputPredictionCfg.enabled ? "ghost" : (chipsOn ? "chips" : "off");
+  }
   if (settingsState && settingsState.sandbox) populateSandboxSection(settingsState.sandbox);
   if (settingsState && settingsState.web_search) populateWebSearchSection(settingsState.web_search);
   setGeneralFeedback("");
@@ -9436,12 +9480,13 @@ function _readSandboxFormPayload() {
       .split(/[\r\n,]+/)
       .map((s) => s.trim())
       .filter(Boolean);
+  const sbxPrev = settingsState?.sandbox || {};
   return {
     mode: _sbxFormMode,
     backend: $("st-sbx-backend")?.value || "auto",
     network: $("st-sbx-network")?.value || "allowlist",
-    memory_limit_mb: Number($("st-sbx-mem")?.value || 4096),
-    max_processes: Number($("st-sbx-procs")?.value || 64),
+    memory_limit_mb: $("st-sbx-mem") ? Number($("st-sbx-mem").value || 4096) : (sbxPrev.memory_limit_mb ?? 4096),
+    max_processes: $("st-sbx-procs") ? Number($("st-sbx-procs").value || 64) : (sbxPrev.max_processes ?? 64),
     allowed_domains: splitLines("st-sbx-domains"),
     extra_writable_dirs: splitLines("st-sbx-extra-dirs"),
   };
@@ -9452,7 +9497,7 @@ document.querySelectorAll("#st-sbx-mode-seg .st-seg-btn").forEach((btn) => {
 });
 
 $("sandbox-pill")?.addEventListener("click", async () => {
-  await openSettingsModal("general");
+  await openSettingsModal("security");
   const sec = document.querySelector('[data-st-sec="sandbox"]');
   if (sec) {
     sec.open = true;
@@ -9626,9 +9671,10 @@ function _readWebSearchFormPayload() {
     const val = String($("st-ws-key-input")?.value || "").trim();
     if (val) keys[engine] = val;
   }
+  const wsPrev = settingsState?.web_search || {};
   return {
     provider: $("st-ws-provider")?.value || "auto",
-    timeout_seconds: Number($("st-ws-timeout")?.value || 15),
+    timeout_seconds: $("st-ws-timeout") ? Number($("st-ws-timeout").value || 15) : (wsPrev.timeout_seconds ?? 15),
     searxng_url: String($("st-ws-searxng")?.value || "").trim(),
     fetch_summarize_enabled: Boolean($("st-ws-fetch-sum")?.checked),
     allowed_domains: splitDomains("st-ws-allowed-domains"),
@@ -9744,6 +9790,7 @@ function updateSettingsPaneTitle() {
   const titles = {
     general: t("st.nav.general"),
     models: t("st.nav.models"),
+    security: t("st.nav.security"),
     plugins: activeSettingsPlugin ? `${t("st.nav.plugins")} · ${activeSettingsPlugin}` : t("st.nav.plugins"),
     autonomy: t("st.nav.autonomy"),
     about: t("st.nav.about"),
@@ -9752,7 +9799,7 @@ function updateSettingsPaneTitle() {
 }
 
 function switchSettingsTab(tab, pluginName = null) {
-  const target = (tab === "general" || tab === "models" || tab === "plugins" || tab === "autonomy" || tab === "about") ? tab : "general";
+  const target = (tab === "general" || tab === "models" || tab === "security" || tab === "plugins" || tab === "autonomy" || tab === "about") ? tab : "general";
   activeSettingsTab = target;
   activeSettingsPlugin = target === "plugins" ? (pluginName || null) : null;
 
@@ -9765,7 +9812,11 @@ function switchSettingsTab(tab, pluginName = null) {
 
   updateSettingsPaneTitle();
 
-  if (target === "plugins") {
+  if (target === "security") {
+    if (settingsState && settingsState.sandbox) populateSandboxSection(settingsState.sandbox);
+    if (settingsState && settingsState.web_search) populateWebSearchSection(settingsState.web_search);
+    if (typeof loadWorkspaceProfileSettings === "function") loadWorkspaceProfileSettings();
+  } else if (target === "plugins") {
     if (activeSettingsPlugin) {
       openPluginSettingsDetail(activeSettingsPlugin);
     } else {
@@ -10209,6 +10260,7 @@ async function openSettingsModal(initialTab = null, pluginName = null) {
 }
 
 $("open-settings")?.addEventListener("click", () => openSettingsModal());
+$("open-extensions")?.addEventListener("click", () => openSettingsModal("plugins"));
 $("st-close-x")?.addEventListener("click", () => { requestCloseSettingsModal(); });
 $("st-cancel")?.addEventListener("click", closeProviderEditor);
 $("settings-modal").addEventListener("click", (e) => { if (e.target === $("settings-modal")) requestCloseSettingsModal(); });
@@ -10300,6 +10352,7 @@ function populateJevCard(data) {
 }
 
 function collectJevForm() {
+  const dmPrev = settingsState?.decision_model || {};
   return {
     enabled: Boolean($("st-jev-enabled")?.checked),
     source: $("st-jev-source")?.value || "profile",
@@ -10307,9 +10360,9 @@ function collectJevForm() {
     base_url: ($("st-jev-base-url")?.value || "").trim(),
     api_key: ($("st-jev-api-key")?.value || "").trim(),
     model: ($("st-jev-model")?.value || "typesafe/jev-1.14").trim(),
-    protocol: $("st-jev-protocol")?.value || "auto",
-    confidence_threshold: Number($("st-jev-threshold")?.value || 0.8),
-    timeout_s: Number($("st-jev-timeout")?.value || 4.0),
+    protocol: $("st-jev-protocol") ? ($("st-jev-protocol").value || "auto") : (dmPrev.protocol || "auto"),
+    confidence_threshold: $("st-jev-threshold") ? Number($("st-jev-threshold").value || 0.8) : (dmPrev.confidence_threshold ?? 0.8),
+    timeout_s: $("st-jev-timeout") ? Number($("st-jev-timeout").value || 6.0) : (dmPrev.timeout_s ?? 6.0),
     features: {
       intent_router: Boolean($("st-jev-f-router")?.checked),
       dynamic_effort: Boolean($("st-jev-f-effort")?.checked),
@@ -10317,6 +10370,37 @@ function collectJevForm() {
     },
   };
 }
+
+$("st-route-save")?.addEventListener("click", async () => {
+  const btn = $("st-route-save");
+  const fb = $("st-route-feedback");
+  if (btn) btn.disabled = true;
+  if (fb) fb.textContent = currentLang === "en" ? "Saving…" : "正在保存…";
+  try {
+    const payload = {
+      aux_model: ($("st-gen-aux-model")?.value || "").trim(),
+      turn_cost_limit_usd: Number($("st-gen-cost-limit")?.value ?? 0),
+      subagent_model: ($("st-gen-sub-model")?.value || "").trim(),
+      subagent_reasoning_effort: $("st-gen-sub-effort")?.value || "low",
+      compact_model: ($("st-gen-compact-model")?.value || "").trim(),
+    };
+    const r = await (await workspaceFetch("/api/settings/general", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    })).json();
+    if (!r || !r.ok) {
+      if (fb) fb.textContent = "✕ " + ((r && r.error) || "保存失败");
+      return;
+    }
+    settingsState = r;
+    if (fb) fb.textContent = currentLang === "en" ? "✓ Model routing saved" : "✓ 已保存并生效";
+  } catch (err) {
+    if (fb) fb.textContent = "✕ " + String(err.message || err);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
 
 $("st-jev-toggle-btn")?.addEventListener("click", () => {
   const ed = $("st-jev-editor");
@@ -10422,11 +10506,8 @@ document.querySelectorAll("#st-gen-fontsize-seg .st-seg-btn").forEach((btn) => {
 // Mark General settings dirty when manual-save fields change.
 [
   "st-gen-startup-view", "st-gen-open-at-login", "st-gen-windows-wake",
-  "st-gen-max-turns", "st-gen-max-tokens", "st-gen-ctx-win", "st-gen-compact-ratio",
-  "st-gen-keep-recent", "st-gen-keep-recent-tok", "st-gen-clear-max-tok",
-  "st-gen-max-ctx-msgs", "st-gen-cache-ttl", "st-gen-auto-continue", "st-gen-auto-continue-max",
-  "st-gen-auto-refresh", "st-gen-sub-turns", "st-gen-sub-depth", "st-gen-sub-summary",
-  "st-gen-sub-effort", "st-gen-compact-model", "st-gen-sub-model", "st-gen-aux-model", "st-gen-cost-limit"
+  "st-gen-followup-mode", "st-gen-pred-mode", "st-gen-pred-inline",
+  "st-gen-max-turns", "st-gen-auto-continue", "st-gen-auto-refresh"
 ].forEach((id) => {
   const node = $(id);
   if (!node) return;
@@ -10540,6 +10621,7 @@ $("st-gen-save")?.addEventListener("click", async () => {
     if (api && typeof api.setDesktopPrefs === "function") {
       await api.setDesktopPrefs({ closeBehavior: closeVal, openAtLogin: openAtLoginVal });
     }
+    const followupMode = $("st-gen-followup-mode")?.value || (inputPredictionCfg.enabled ? "ghost" : "off");
     const payload = {
       language: langVal,
       color_palette: ($("st-gen-palette") && VALID_PALETTES.has($("st-gen-palette").value)) ? $("st-gen-palette").value : "warm",
@@ -10547,32 +10629,24 @@ $("st-gen-save")?.addEventListener("click", async () => {
       close_behavior: closeVal,
       windows_wake: windowsWakeVal,
       queued_message_behavior: queuedMessageBehavior,
-      max_turns: Number($("st-gen-max-turns").value),
-      max_tokens: Number($("st-gen-max-tokens").value),
-      context_window: Number($("st-gen-ctx-win").value),
-      compact_threshold_ratio: Number($("st-gen-compact-ratio").value),
-      compact_keep_recent: Number($("st-gen-keep-recent").value),
-      compact_keep_recent_tokens: Number($("st-gen-keep-recent-tok")?.value ?? 60000),
-      compact_clear_max_tokens: Number($("st-gen-clear-max-tok")?.value ?? 250000),
-      max_context_messages: Number($("st-gen-max-ctx-msgs").value),
-      subagent_max_turns: Number($("st-gen-sub-turns").value),
-      subagent_max_depth: Number($("st-gen-sub-depth").value),
-      subagent_max_summary_chars: Number($("st-gen-sub-summary").value),
-      subagent_reasoning_effort: $("st-gen-sub-effort")?.value || "low",
-      compact_model: ($("st-gen-compact-model")?.value || "").trim(),
-      subagent_model: ($("st-gen-sub-model")?.value || "").trim(),
-      aux_model: ($("st-gen-aux-model")?.value || "").trim(),
-      turn_cost_limit_usd: Number($("st-gen-cost-limit")?.value ?? 0),
-      models_cache_ttl: Number($("st-gen-cache-ttl").value),
-      models_auto_refresh: Boolean($("st-gen-auto-refresh").checked),
+      max_turns: Number($("st-gen-max-turns")?.value ?? 60),
+      models_auto_refresh: Boolean($("st-gen-auto-refresh") ? $("st-gen-auto-refresh").checked : true),
       auto_continue: Boolean($("st-gen-auto-continue")?.checked),
-      auto_continue_max: Number($("st-gen-auto-continue-max")?.value ?? 5),
+      proactive_suggestions_enabled: followupMode === "chips",
       input_prediction: {
-        enabled: $("st-gen-pred-on") ? Boolean($("st-gen-pred-on").checked) : inputPredictionCfg.enabled,
+        enabled: followupMode === "ghost",
         mode: $("st-gen-pred-mode")?.value || inputPredictionCfg.mode,
         inline_ai_enabled: $("st-gen-pred-inline") ? Boolean($("st-gen-pred-inline").checked) : inputPredictionCfg.inline_ai_enabled,
       },
     };
+    if (selectedCompactPreset && _COMPACT_PRESETS[selectedCompactPreset]) {
+      const cp = _COMPACT_PRESETS[selectedCompactPreset];
+      payload.compact_threshold_ratio = cp.ratio;
+      payload.compact_keep_recent = cp.keep_recent;
+      payload.compact_keep_recent_tokens = cp.keep_tok;
+      payload.compact_clear_max_tokens = cp.clear_max;
+      payload.max_context_messages = cp.max_msgs;
+    }
     const r = await (await workspaceFetch("/api/settings/general", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -10582,30 +10656,70 @@ $("st-gen-save")?.addEventListener("click", async () => {
       setGeneralFeedback("✕ " + (r.error || (currentLang === "en" ? "Save failed" : "保存失败")), "err");
       return;
     }
-    // Also persist Web Search & Sandbox sections whenever the sticky General Save button is clicked,
-    // so users never lose keys/config edited in sub-sections before clicking the main Save button.
-    let latestState = r;
-    if ($("st-ws-provider")) {
-      const wsSaved = await _saveWebSearchSettings({ silent: true });
-      if (wsSaved) latestState = wsSaved;
-    }
-    if ($("st-sbx-backend")) {
-      try {
-        const sbxRes = await (await workspaceFetch("/api/settings/sandbox", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(_readSandboxFormPayload()),
-        })).json();
-        if (sbxRes && sbxRes.ok) latestState = sbxRes;
-      } catch (_) {}
-    }
-    settingsState = latestState;
-    populateGeneralSettings(latestState.general);
+    settingsState = r;
+    populateGeneralSettings(r.general);
+    if (r.autonomy) populateAutonomySettings(r.autonomy);
     setGeneralFeedback(currentLang === "en" ? "✓ General settings saved and applied" : "✓ 通用设置已保存并立即生效", "ok");
   } catch (err) {
     setGeneralFeedback((currentLang === "en" ? "✕ Request failed: " : "✕ 保存请求失败: ") + err.message, "err");
   } finally {
     btn.disabled = false;
+  }
+});
+
+// Unified save for Security & Network tab (Sandbox + Web Search + Workspace Profile)
+$("st-sec-save")?.addEventListener("click", async () => {
+  const btn = $("st-sec-save");
+  if (btn) btn.disabled = true;
+  setBoxFeedback("st-sec-feedback", currentLang === "en" ? "Saving security & network settings…" : "正在保存安全与联网设置…");
+  const errors = [];
+  try {
+    let latestState = settingsState;
+    if ($("st-sbx-backend")) {
+      const sbxRes = await (await workspaceFetch("/api/settings/sandbox", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(_readSandboxFormPayload()),
+      })).json();
+      if (sbxRes && sbxRes.ok) {
+        latestState = sbxRes;
+        if (sbxRes.sandbox) populateSandboxSection(sbxRes.sandbox);
+      } else {
+        errors.push("沙盒: " + ((sbxRes && sbxRes.error) || "保存失败"));
+      }
+    }
+    if ($("st-ws-provider")) {
+      const wsSaved = await _saveWebSearchSettings({ silent: true });
+      if (wsSaved) latestState = wsSaved;
+      else errors.push("联网搜索保存失败");
+    }
+    if ($("st-wsp-python")) {
+      const wspRes = await (await workspaceFetch("/api/workspace/profile", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          python_path: ($("st-wsp-python")?.value || "").trim(),
+          verify_command: ($("st-wsp-verify")?.value || "").trim(),
+          sandbox_mode: $("st-wsp-sbx")?.value || "",
+          supervisor_level_cap: $("st-wsp-sv-cap")?.value || "",
+          tool_preset: $("st-wsp-tool-preset")?.value || "",
+          extra_allowed_domains: ($("st-wsp-domains")?.value || "").trim(),
+        }),
+      })).json();
+      if (!wspRes || !wspRes.ok) {
+        errors.push("工作区覆盖: " + ((wspRes && wspRes.error) || "保存失败"));
+      }
+    }
+    if (latestState) settingsState = latestState;
+    if (errors.length) {
+      setBoxFeedback("st-sec-feedback", "✕ " + errors.join("；"), "err");
+    } else {
+      setBoxFeedback("st-sec-feedback", currentLang === "en" ? "✓ Security & network settings saved" : "✓ 安全、联网与工作区设置已保存并立即生效", "ok");
+    }
+  } catch (err) {
+    setBoxFeedback("st-sec-feedback", "✕ 保存失败: " + String(err.message || err), "err");
+  } finally {
+    if (btn) btn.disabled = false;
   }
 });
 
@@ -12399,7 +12513,7 @@ safe("/api/settings").then((d) => {
       inputPredictionCfg = {
         enabled: ip.enabled !== false,
         mode: ip.mode === "cache_fork" ? "cache_fork" : "aux",
-        inline_ai_enabled: ip.inline_ai_enabled !== false,
+        inline_ai_enabled: Boolean(ip.inline_ai_enabled),
       };
     }
   }
@@ -12581,15 +12695,19 @@ const _COMPACT_PRESETS = {
 };
 document.querySelectorAll(".st-cp-preset").forEach((btn) => {
   btn.addEventListener("click", () => {
-    const p = _COMPACT_PRESETS[btn.dataset.cp];
+    const key = btn.dataset.cp;
+    const p = _COMPACT_PRESETS[key];
     if (!p) return;
+    selectedCompactPreset = key;
+    _highlightCompactPreset(key);
     if ($("st-gen-compact-ratio")) $("st-gen-compact-ratio").value = String(p.ratio);
     if ($("st-gen-keep-recent")) $("st-gen-keep-recent").value = String(p.keep_recent);
     if ($("st-gen-keep-recent-tok")) $("st-gen-keep-recent-tok").value = String(p.keep_tok);
     if ($("st-gen-clear-max-tok")) $("st-gen-clear-max-tok").value = String(p.clear_max);
     if ($("st-gen-max-ctx-msgs")) $("st-gen-max-ctx-msgs").value = String(p.max_msgs);
+    setGeneralDirty(true);
     if (typeof setGeneralFeedback === "function") {
-      setGeneralFeedback(`已填入「${p.label}」预设参数，点击「保存通用设置」生效。`, "ok");
+      setGeneralFeedback(`已选择「${p.label}」压缩策略，点击「保存通用设置」生效。`, "ok");
     }
   });
 });
@@ -12881,32 +12999,23 @@ function collectAutonomySettings() {
     const v = Number($(id)?.value);
     return Number.isFinite(v) ? v : fb;
   };
+  // Only transmit fields present in the slimmed Autonomy UI so backend preserves
+  // hidden/JSON-only knobs (e.g. stuck_detector_enabled, proactive_suggestions_enabled,
+  // mid_turn_nudge_*, verify_max_retries, supervisor_model, etc.).
   return {
     supervisor_enabled: chk("st-auto-sv-on", false),
     supervisor_level: str("st-auto-sv-level") || "balanced",
-    supervisor_model: str("st-auto-sv-model"),
-    supervisor_min_confidence: num("st-auto-sv-conf", 0.80),
-    max_supervisor_denies_per_turn: Math.round(num("st-auto-sv-max-deny", 3)),
     supervisor_allow_sandbox_retry: chk("st-auto-sv-sbx", false),
     supervisor_allow_plugin_confirm: chk("st-auto-sv-plugin", false),
     approval_memory_enabled: chk("st-auto-mem-on", true),
     auto_checkpoint_enabled: chk("st-auto-cp-on", false),
-    proactive_suggestions_enabled: chk("st-auto-sug-on", false),
-    proactive_suggestions_model: str("st-auto-sug-model"),
-    workspace_pulse_enabled: chk("st-auto-pulse-on", false),
-    stuck_detector_enabled: chk("st-auto-stuck-on", false),
-    stuck_repeat_threshold: Math.round(num("st-auto-stuck-th", 3)),
-    mid_turn_nudge_enabled: chk("st-auto-mid-nudge-on", true),
-    mid_turn_nudge_interval: Math.round(num("st-auto-mid-nudge-int", 12)),
-    inline_nudges_enabled: chk("st-auto-nudge-on", false),
     verify_before_finish_enabled: chk("st-auto-verify-on", false),
     verify_command: str("st-auto-verify-cmd"),
-    verify_max_retries: Math.round(num("st-auto-verify-retries", 2)),
+    workspace_pulse_enabled: chk("st-auto-pulse-on", false),
+    auto_reflect_enabled: chk("st-auto-reflect-on", false),
     goal_runs_enabled: chk("st-auto-goals-on", false),
     goal_default_budget_usd: num("st-auto-goal-budget", 2.0),
     goal_default_max_turns: Math.round(num("st-auto-goal-turns", 40)),
-    autonomy_audit_enabled: chk("st-auto-audit-on", true),
-    auto_reflect_enabled: chk("st-auto-reflect-on", false),
     watchers_enabled: chk("st-auto-watch-on", false),
   };
 }
@@ -13047,7 +13156,7 @@ let inputIsComposing = false;
 let _inlinePredTimer = null;
 let _inlinePredAbort = null;
 let _inlinePredSeq = 0;
-let inputPredictionCfg = { enabled: true, mode: "aux", inline_ai_enabled: true };
+let inputPredictionCfg = { enabled: true, mode: "aux", inline_ai_enabled: false };
 
 const INPUT_HISTORY_MAX = 200;
 
@@ -13390,13 +13499,6 @@ function renderNextStepSuggestions(items) {
   if (!Array.isArray(items) || !items.length) {
     dock.classList.add("hidden");
     return;
-  }
-  const firstItem = items[0];
-  const firstPrompt = String((firstItem && firstItem.prompt) || "").trim();
-  const firstLabel = String((firstItem && firstItem.label) || "").trim();
-  const ghostFallback = (firstPrompt && firstPrompt.length <= 64) ? firstPrompt : firstLabel;
-  if (ghostFallback && !ghostSuggestion) {
-    setGhostSuggestion(ghostFallback, "llm");
   }
   dock.appendChild(el("span", "ns-lbl", currentLang === "en" ? "Next:" : "下一步："));
   items.slice(0, 3).forEach((item) => {
