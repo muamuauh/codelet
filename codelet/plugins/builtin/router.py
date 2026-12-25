@@ -199,7 +199,7 @@ def llm_classify(client: Any, model: str, text: str, telemetry: Any = None) -> s
         "system": "",
         "tools": [],
         "model": model,
-        "max_tokens": 32,
+        "max_tokens": 512,
     }
     try:
         sig = inspect.signature(client.chat)
@@ -264,11 +264,24 @@ def _host_context_hint(host: Any, after_restricted: bool) -> tuple[bool, str]:
     return has_ctx, "\n".join(parts)
 
 
+def _dc_choose(dc: Any, state: str, instructions: str, criteria: dict[str, str], *, tag: str = "") -> Any:
+    import inspect
+    kw: dict[str, Any] = {"state": state, "instructions": instructions, "criteria": criteria}
+    try:
+        sig = inspect.signature(dc.choose)
+        if "tag" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+            kw["tag"] = tag
+    except (TypeError, ValueError):
+        pass
+    return dc.choose(**kw)
+
+
 def decision_classify(dc: Any, text: str, context_hint: str = "") -> str | None:
     state = f"User message to coding assistant:\n{text[:1500]}"
     if context_hint:
         state = f"Conversation context:\n{context_hint}\n\n{state}"
-    res = dc.choose(
+    res = _dc_choose(
+        dc,
         state=state,
         instructions=(
             "Classify the user's intent for this turn. If the user is confirming, approving, "
@@ -276,14 +289,25 @@ def decision_classify(dc: Any, text: str, context_hint: str = "") -> str | None:
             "classify as 'edit' (never 'unclear')."
         ),
         criteria=_DECISION_CRITERIA,
+        tag="intent_router",
     )
     if res is None:
         return None
     threshold = float(getattr(dc, "confidence_threshold", 0.80))
-    if res.confidence < threshold:
-        return None
     val = str(res.value or "").strip().lower()
-    return val if val in LABELS else None
+    if val not in LABELS:
+        return None
+    if res.confidence >= threshold:
+        return val
+    # Execution actions (`edit` and `command`) share identical unlocked turn permissions;
+    # avoid rejecting hybrid requests ("修掉 bug 并跑下测试") just because probability
+    # split across `edit` and `command`.
+    probs = getattr(res, "probs", None)
+    if val in ("edit", "command") and isinstance(probs, dict):
+        exec_prob = float(probs.get("edit", 0.0) or 0.0) + float(probs.get("command", 0.0) or 0.0)
+        if exec_prob >= threshold:
+            return val
+    return None
 
 
 def _history_indicates_prev_restricted(host: Any) -> bool:

@@ -13,7 +13,7 @@ import json
 import os
 import re
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
 
 import httpx
@@ -35,7 +35,7 @@ DEFAULT_DECISION_CONFIG: dict[str, Any] = {
     "api_key": "",                 # custom api_key when source == "custom"
     "model": "typesafe/jev-1.14",
     "protocol": "auto",            # "auto" | "systemone" | "openai_chat"
-    "timeout_s": 4.0,
+    "timeout_s": 6.0,
     "confidence_threshold": 0.80,
     "features": dict(DEFAULT_DECISION_FEATURES),
 }
@@ -56,9 +56,9 @@ def normalize_decision_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     proto = str(src.get("protocol") or "auto").strip().lower()
     out["protocol"] = proto if proto in ("auto", "systemone", "openai_chat") else "auto"
     try:
-        out["timeout_s"] = max(0.5, min(30.0, float(src.get("timeout_s", 4.0))))
+        out["timeout_s"] = max(0.5, min(30.0, float(src.get("timeout_s", 6.0))))
     except (TypeError, ValueError):
-        out["timeout_s"] = 4.0
+        out["timeout_s"] = 6.0
     try:
         out["confidence_threshold"] = max(0.5, min(0.99, float(src.get("confidence_threshold", 0.80))))
     except (TypeError, ValueError):
@@ -185,10 +185,11 @@ class DecisionClient:
         api_key: str,
         model: str = "typesafe/jev-1.14",
         protocol: str = "auto",
-        timeout_s: float = 4.0,
+        timeout_s: float = 6.0,
         confidence_threshold: float = 0.80,
         features: dict[str, bool] | None = None,
         http_client: httpx.Client | None = None,
+        usage_sink: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.base_url = (base_url or "").strip()
         self.api_key = (api_key or "").strip()
@@ -201,6 +202,7 @@ class DecisionClient:
             self.features.update({k: bool(v) for k, v in features.items() if k in self.features})
         self._detected_protocol: str | None = None
         self._http = http_client
+        self.usage_sink: Callable[[dict[str, Any]], None] | None = usage_sink
         self._last_errors: list[str] = []
         self._last_url: str = ""
 
@@ -262,13 +264,75 @@ class DecisionClient:
                 return " ".join(val.split())[:180]
         return ""
 
+    @staticmethod
+    def _extract_usage_metrics(data: dict[str, Any]) -> dict[str, Any]:
+        usage = data.get("usage") if isinstance(data, dict) else None
+        if not isinstance(usage, dict):
+            return {}
+        out: dict[str, Any] = {}
+        for dst, keys in (
+            ("input_tokens", ("input_tokens", "prompt_tokens")),
+            ("output_tokens", ("output_tokens", "completion_tokens")),
+        ):
+            for k in keys:
+                val = usage.get(k)
+                if val is not None:
+                    try:
+                        out[dst] = int(val)
+                        break
+                    except (TypeError, ValueError):
+                        pass
+        for k in ("provider_cost_usd", "cost_usd", "cost", "total_cost"):
+            val = usage.get(k)
+            if val is not None:
+                try:
+                    out["provider_cost_usd"] = float(val)
+                    break
+                except (TypeError, ValueError):
+                    pass
+        return out
+
+    def _emit_usage(
+        self,
+        *,
+        tag: str,
+        ok: bool,
+        protocol: str,
+        latency_ms: float,
+        usage: dict[str, Any] | None = None,
+        answers: dict[str, DecisionResult] | None = None,
+        error: str = "",
+    ) -> None:
+        sink = self.usage_sink
+        if sink is None:
+            return
+        first = next(iter((answers or {}).values()), None)
+        event: dict[str, Any] = {
+            "model": self.model,
+            "tag": (tag or "").strip(),
+            "ok": bool(ok),
+            "protocol": protocol,
+            "latency_ms": round(float(latency_ms or 0.0), 1),
+            "input_tokens": int((usage or {}).get("input_tokens", 0) or 0),
+            "output_tokens": int((usage or {}).get("output_tokens", 0) or 0),
+            "value": first.value if first is not None else None,
+            "confidence": first.confidence if first is not None else None,
+            "error": error[:200] if error else "",
+        }
+        if usage and usage.get("provider_cost_usd") is not None:
+            event["provider_cost_usd"] = usage["provider_cost_usd"]
+        try:
+            sink(event)
+        except Exception:
+            pass
+
     # ---------- Native TypeSafe System One protocol ----------
 
     def _eval_systemone(
         self,
         state: str,
         questions: dict[str, dict[str, Any]],
-    ) -> tuple[dict[str, DecisionResult], float] | None:
+    ) -> tuple[dict[str, DecisionResult], float, dict[str, Any]] | None:
         url = _systemone_url(self.base_url)
         self._last_url = url
         payload = {
@@ -331,7 +395,8 @@ class DecisionClient:
                     latency_ms=elapsed_ms,
                     raw=ans,
                 )
-        return (out, elapsed_ms) if out else None
+        usage_metrics = self._extract_usage_metrics(data)
+        return (out, elapsed_ms, usage_metrics) if out else None
 
     # ---------- OpenAI Chat Completions relay protocol ----------
 
@@ -339,7 +404,7 @@ class DecisionClient:
         self,
         state: str,
         questions: dict[str, dict[str, Any]],
-    ) -> tuple[dict[str, DecisionResult], float] | None:
+    ) -> tuple[dict[str, DecisionResult], float, dict[str, Any]] | None:
         url = _openai_chat_url(self.base_url)
         self._last_url = url
         schema_lines: list[str] = []
@@ -424,7 +489,8 @@ class DecisionClient:
                 latency_ms=elapsed_ms,
                 raw=content,
             )
-        return (out, elapsed_ms) if out else None
+        usage_metrics = self._extract_usage_metrics(data)
+        return (out, elapsed_ms, usage_metrics) if out else None
 
     @staticmethod
     def _parse_chat_json(content: str, questions: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -476,10 +542,13 @@ class DecisionClient:
         self,
         state: str,
         questions: dict[str, dict[str, Any]],
+        *,
+        tag: str = "",
     ) -> dict[str, DecisionResult]:
         if not self.base_url or not self.api_key or not questions:
             return {}
         self._last_errors = []
+        t0 = time.perf_counter()
         mode = self._detected_protocol or self.protocol
         order = (
             ["systemone"] if mode == "systemone"
@@ -505,17 +574,33 @@ class DecisionClient:
                     else self._eval_openai_chat(state, questions)
                 )
                 if res is not None:
-                    answers, _ = res
+                    answers, elapsed_ms, usage_metrics = res
                     if self.protocol == "auto":
                         self._detected_protocol = proto
+                    self._emit_usage(
+                        tag=tag,
+                        ok=True,
+                        protocol=proto,
+                        latency_ms=elapsed_ms,
+                        usage=usage_metrics,
+                        answers=answers,
+                    )
                     return answers
             except Exception as exc:
                 self._last_errors.append(f"{proto}: {type(exc).__name__}: {str(exc)[:160]}")
                 continue
+        total_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        self._emit_usage(
+            tag=tag,
+            ok=False,
+            protocol=order[-1] if order else mode,
+            latency_ms=total_ms,
+            error=" | ".join(self._last_errors[-2:]),
+        )
         return {}
 
-    def judge_bool(self, state: str, instructions: str) -> DecisionResult | None:
-        res = self.evaluate(state, {"q": {"type": "noul", "instructions": instructions}})
+    def judge_bool(self, state: str, instructions: str, *, tag: str = "") -> DecisionResult | None:
+        res = self.evaluate(state, {"q": {"type": "noul", "instructions": instructions}}, tag=tag)
         return res.get("q")
 
     def choose(
@@ -523,10 +608,13 @@ class DecisionClient:
         state: str,
         instructions: str,
         criteria: dict[str, str],
+        *,
+        tag: str = "",
     ) -> DecisionResult | None:
         res = self.evaluate(
             state,
             {"q": {"type": "choice", "instructions": instructions, "criteria": criteria}},
+            tag=tag,
         )
         return res.get("q")
 
@@ -535,10 +623,13 @@ class DecisionClient:
         state: str,
         instructions: str,
         criteria: list[str],
+        *,
+        tag: str = "",
     ) -> DecisionResult | None:
         res = self.evaluate(
             state,
             {"q": {"type": "score", "instructions": instructions, "criteria": criteria}},
+            tag=tag,
         )
         return res.get("q")
 

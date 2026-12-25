@@ -658,6 +658,13 @@ class AgentLoop:
             and (getattr(self.config, "reasoning_effort", "auto") or "auto").lower() == "auto"
         ):
             try:
+                _de_kw: dict[str, Any] = {}
+                with contextlib.suppress(TypeError, ValueError):
+                    _sig = inspect.signature(dc.choose)
+                    if "tag" in _sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in _sig.parameters.values()
+                    ):
+                        _de_kw["tag"] = "dynamic_effort"
                 res = await asyncio.to_thread(
                     dc.choose,
                     f"User task:\n{user_message[:1500]}",
@@ -667,12 +674,19 @@ class AgentLoop:
                         "standard": "Normal single-file edit, routine feature, or standard debugging",
                         "deep": "Multi-file architecture design, complex bug hunt, or large refactor",
                     },
+                    **_de_kw,
                 )
                 if res is not None and res.confidence >= float(getattr(dc, "confidence_threshold", 0.80)):
                     if res.value == "simple":
                         self._turn_effort_override = "low"
                     elif res.value == "deep":
                         self._turn_effort_override = "high"
+                    if self._turn_effort_override:
+                        self._sink.notice(
+                            f"⚡ Jev 动态思考档位 → {self._turn_effort_override} "
+                            f"(conf {res.confidence:.2f}, {res.latency_ms:.0f}ms)",
+                            level="dim",
+                        )
             except Exception:
                 pass
 
@@ -1617,7 +1631,24 @@ class AgentLoop:
             from .llm.decision import DecisionClient
             from .settings import load_settings
             data = settings_data if settings_data is not None else load_settings(self.workspace)
-            self.decision_client = DecisionClient.from_settings(data)
+            dc = DecisionClient.from_settings(data)
+            if dc is not None:
+                def _on_decision_usage(ev: dict[str, Any]) -> None:
+                    tag = str(ev.get("tag") or "").strip()
+                    kind = (f"decision:{tag}" if tag else "decision") if ev.get("ok") else (
+                        f"decision_error:{tag}" if tag else "decision_error"
+                    )
+                    usage: dict[str, Any] = {
+                        "input_tokens": int(ev.get("input_tokens") or 0),
+                        "output_tokens": int(ev.get("output_tokens") or 0),
+                        "latency_ms": float(ev.get("latency_ms") or 0.0),
+                    }
+                    if ev.get("provider_cost_usd") is not None:
+                        usage["provider_cost_usd"] = ev["provider_cost_usd"]
+                    self.telemetry.record_aux(str(ev.get("model") or dc.model), usage, kind)
+
+                dc.usage_sink = _on_decision_usage
+            self.decision_client = dc
         except Exception:
             self.decision_client = None
         if hasattr(self, "permission_gate") and self.permission_gate is not None:

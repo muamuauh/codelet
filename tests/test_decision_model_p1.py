@@ -252,3 +252,107 @@ def test_decision_client_test_connection_surfaces_real_http_error():
     assert "https://zenmux.ai/api/v1/systemone" in probe["error"]
     assert "HTTP 401" in probe["error"]
     assert "invalid api key" in probe["error"]
+
+
+def test_decision_client_usage_sink_and_agent_loop_telemetry():
+    events: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode())
+        if "FAIL" in body.get("state", ""):
+            return httpx.Response(503, json={"error": "upstream unavailable"})
+        return httpx.Response(200, json={
+            "model": "typesafe/jev-1.14",
+            "usage": {"prompt_tokens": 42, "completion_tokens": 3, "cost": 0.00005},
+            "answers": {
+                "q": {
+                    "type": "choice",
+                    "choice": "edit",
+                    "confidence": 0.91,
+                    "probabilities": {"edit": 0.91, "question": 0.09},
+                }
+            },
+        })
+
+    dc = DecisionClient(
+        base_url="https://zenmux.ai/api/v1",
+        api_key="zm-key",
+        model="typesafe/jev-1.14",
+        protocol="systemone",
+        http_client=_mock_http(handler),
+        usage_sink=events.append,
+    )
+    ok_res = dc.choose("fix bug", "Classify", {"edit": "edit", "question": "q"}, tag="intent_router")
+    assert ok_res is not None and ok_res.value == "edit"
+    fail_res = dc.choose("FAIL", "Classify", {"edit": "edit", "question": "q"}, tag="intent_router")
+    assert fail_res is None
+    assert len(events) == 2
+    assert events[0]["ok"] is True
+    assert events[0]["tag"] == "intent_router"
+    assert events[0]["input_tokens"] == 42
+    assert events[0]["output_tokens"] == 3
+    assert events[0]["provider_cost_usd"] == 0.00005
+    assert events[1]["ok"] is False
+    assert events[1]["tag"] == "intent_router"
+
+    # Reload via AgentLoop binds usage_sink -> telemetry.aux
+    loop = AgentLoop(Config(model="main-model"))
+    loop.reload_decision_client({
+        "decision_model": {
+            "enabled": True,
+            "source": "custom",
+            "base_url": "https://zenmux.ai/api/v1",
+            "api_key": "zm-key",
+            "model": "typesafe/jev-1.14",
+            "protocol": "systemone",
+        }
+    })
+    assert loop.decision_client is not None
+    loop.decision_client._http = _mock_http(handler)
+    loop.decision_client.choose("fix bug", "Classify", {"edit": "edit", "question": "q"}, tag="intent_router")
+    loop.decision_client.choose("FAIL", "Classify", {"edit": "edit", "question": "q"}, tag="dynamic_effort")
+    kinds = [row.kind for row in loop.telemetry.aux]
+    assert kinds == ["decision:intent_router", "decision_error:dynamic_effort"]
+    assert loop.telemetry.aux[0].model == "typesafe/jev-1.14"
+
+
+def test_router_decision_classify_combines_edit_command_and_llm_max_tokens():
+    from codelet.plugins.builtin.router import decision_classify, llm_classify
+
+    class _SplitExecDecision:
+        confidence_threshold = 0.80
+
+        def choose(self, state: str, instructions: str, criteria: dict[str, str], **kw: Any) -> DecisionResult:
+            return DecisionResult(
+                value="edit",
+                confidence=0.53,
+                probs={"edit": 0.53, "command": 0.44, "question": 0.02, "plan": 0.01},
+                protocol="systemone",
+                latency_ms=120.0,
+            )
+
+    assert decision_classify(_SplitExecDecision(), "帮我把这个bug修掉并跑下测试") == "edit"
+
+    class _UncertainQuestionDecision:
+        confidence_threshold = 0.80
+
+        def choose(self, state: str, instructions: str, criteria: dict[str, str], **kw: Any) -> DecisionResult:
+            return DecisionResult(
+                value="question",
+                confidence=0.55,
+                probs={"question": 0.55, "edit": 0.40, "command": 0.03, "plan": 0.02},
+                protocol="systemone",
+                latency_ms=120.0,
+            )
+
+    assert decision_classify(_UncertainQuestionDecision(), "帮我看下这个") is None
+
+    seen_max_tokens: list[int] = []
+
+    class _CapCheckClient:
+        def chat(self, **kw: Any) -> LLMResponse:
+            seen_max_tokens.append(int(kw.get("max_tokens") or 0))
+            return LLMResponse(text_blocks=["question"], usage={"input_tokens": 50, "output_tokens": 10})
+
+    assert llm_classify(_CapCheckClient(), "deepseek/deepseek-v4.1-flash", "帮我核查一下") == "question"
+    assert seen_max_tokens == [512]

@@ -113,6 +113,16 @@ class PermissionGate:
                 if ckey in cache:
                     return cache[ckey]
                 try:
+                    import inspect
+                    _dc_kw: dict[str, Any] = {}
+                    try:
+                        _sig = inspect.signature(dc.choose)
+                        if "tag" in _sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in _sig.parameters.values()
+                        ):
+                            _dc_kw["tag"] = "safe_readonly_bash"
+                    except (TypeError, ValueError):
+                        pass
                     res = dc.choose(
                         state=f"Shell command: {ckey}",
                         instructions=(
@@ -123,6 +133,7 @@ class PermissionGate:
                             "safe_readonly": "Purely read-only inspection (e.g. git log/diff/status, ls, find, grep, read-only python/node print)",
                             "mutating_or_risky": "Writes/deletes files, modifies git/system state, runs arbitrary scripts, or uncertain",
                         },
+                        **_dc_kw,
                     )
                     min_conf = max(0.92, float(getattr(dc, "confidence_threshold", 0.80)))
                     needs_confirm = not (res is not None and res.value == "safe_readonly" and res.confidence >= min_conf)
