@@ -12,6 +12,7 @@ from .base import Tool, ToolResult
 
 class ScheduleTaskTool(Tool):
     name = "schedule_task"
+    deferred = True
     description = (
         "Create, list, toggle, delete, or immediately run persistent user scheduled tasks "
         "(5-field cron like '0 9 * * 1-5', fixed interval in seconds, or one-shot reminder). "

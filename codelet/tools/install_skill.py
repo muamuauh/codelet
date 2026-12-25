@@ -20,6 +20,7 @@ from .base import Tool, ToolResult
 class InstallSkillTool(Tool):
     read_only = False
     confirm_in_ask = True
+    deferred = True
 
     @property
     def name(self) -> str:

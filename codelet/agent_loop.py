@@ -383,6 +383,9 @@ class AgentLoop:
         # system-prompt index.
         self._disabled_tools: set[str] = set()
         self._disabled_skills: set[str] = set()
+        # Deferred tools activated on demand (via `tool_search`, slash commands,
+        # or direct invocation) for the lifetime of this session.
+        self._activated_deferred_tools: set[str] = set()
         # Stable prompt-cache routing key (bound to session_id when persisted)
         # and the permission mode baked into the current static system prompt.
         self._cache_key: str = uuid.uuid4().hex[:16]
@@ -1149,6 +1152,8 @@ class AgentLoop:
             maybe("plugin_info", lambda: PluginInfoTool(self))
             from .tools.schedule_tool import ScheduleTaskTool
             maybe("schedule_task", ScheduleTaskTool)
+            from .tools.tool_search import ToolSearchTool
+            maybe("tool_search", lambda: ToolSearchTool(self))
 
     def _apply_plugins(self) -> None:
         """Discover + apply plugins to this loop. Failures are non-fatal."""
@@ -1703,6 +1708,19 @@ class AgentLoop:
 
     # ---------- runtime tool/skill toggles (GUI hot-plug) ----------
 
+    def activate_deferred_tools(self, names: Any) -> list[str]:
+        """Activate deferred tool schemas for the remainder of this session."""
+        activated: list[str] = []
+        for raw in (names or ()):
+            name = str(raw or "").strip()
+            if not name or name in self._disabled_tools:
+                continue
+            tool = self.registry.get(name)
+            if tool is not None and getattr(tool, "deferred", False):
+                self._activated_deferred_tools.add(name)
+                activated.append(name)
+        return activated
+
     def tools_state(self) -> list[dict[str, Any]]:
         return [
             {
@@ -1711,6 +1729,8 @@ class AgentLoop:
                 "enabled": t.name not in self._disabled_tools,
                 "source": self._tool_origins.get(t.name, "core"),
                 "read_only": bool(getattr(t, "read_only", False)),
+                "deferred": bool(getattr(t, "deferred", False)),
+                "activated": (not getattr(t, "deferred", False)) or (t.name in self._activated_deferred_tools),
             }
             for t in self.registry.all_tools()
         ]
@@ -2253,9 +2273,21 @@ class AgentLoop:
 
     def _prepare_chat_request(self) -> tuple[dict[str, Any], dict[str, Any]]:
         """Build provider kwargs and cache-shape metadata on the event-loop thread."""
+        has_any_deferred = any(
+            getattr(t, "deferred", False) and t.name not in self._disabled_tools
+            for t in self.registry.all_tools()
+        )
+        visible_tools: list[Tool] = []
+        for t in self.registry.all_tools():
+            if t.name in self._disabled_tools:
+                continue
+            if t.name == "tool_search" and not has_any_deferred:
+                continue
+            if getattr(t, "deferred", False) and t.name not in self._activated_deferred_tools:
+                continue
+            visible_tools.append(t)
         schemas = sorted(
-            (s for s in self.registry.api_schemas()
-             if s.get("name") not in self._disabled_tools),
+            (t.to_api_schema() for t in visible_tools),
             key=lambda s: str(s.get("name") or ""),
         )
         if self._turn is not None and self._turn.label == "continue_text":
@@ -2486,6 +2518,8 @@ class AgentLoop:
             msg = f"Unknown tool '{call.name}'"
             self._emit_tool("tool_result", call.id, call.name, msg, True)
             return self._error_result(call.id, msg), "unknown_tool", msg
+        if getattr(tool, "deferred", False) and call.name not in self._activated_deferred_tools:
+            self._activated_deferred_tools.add(call.name)
         if call.name in self._disabled_tools:
             msg = f"Tool '{call.name}' is disabled."
             self._emit_tool("tool_result", call.id, call.name, msg, True)

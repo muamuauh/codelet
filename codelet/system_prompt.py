@@ -173,10 +173,19 @@ def build_system_prompt(
     disabled_skills: "set[str] | None" = None,
     sandbox_summary: str | None = None,
 ) -> str:
-    tool_list = "\n".join(
+    all_sorted = sorted(registry.all_tools(), key=lambda t: t.name)
+    active_tools = [t for t in all_sorted if not getattr(t, "deferred", False)]
+    deferred_tools = [t for t in all_sorted if getattr(t, "deferred", False)]
+    tool_lines = [
         f"- **{t.name}**: {_compact_tool_summary(t.description)}"
-        for t in sorted(registry.all_tools(), key=lambda t: t.name)
-    )
+        for t in active_tools
+    ]
+    if deferred_tools:
+        deferred_names = ", ".join(t.name for t in deferred_tools)
+        tool_lines.append(
+            f"- *Deferred (call `tool_search` to load schema on demand)*: {deferred_names}"
+        )
+    tool_list = "\n".join(tool_lines)
 
     # Tell the model which model is serving it, so "what model are you?" gets a
     # truthful answer instead of a guess (the id lives in config, not the chat).

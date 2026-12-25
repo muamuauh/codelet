@@ -493,6 +493,7 @@ class CockpitRuntime:
 
 class CockpitStatusTool(Tool):
     read_only = True
+    deferred = True
 
     def __init__(self, runtime: CockpitRuntime) -> None:
         self._rt = runtime

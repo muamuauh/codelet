@@ -25,6 +25,7 @@ CONFIG_LOADING = (
 
 class PluginInfoTool(Tool):
     read_only = True
+    deferred = True
 
     def __init__(self, host: Any) -> None:
         self._host = host

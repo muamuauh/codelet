@@ -189,6 +189,8 @@ class CreateToolTool(Tool):
     """The meta-tool. Bound to the live AgentLoop (`host`) so it can hot-activate
     what it writes."""
 
+    deferred = True
+
     def __init__(self, host: Any, evolved_dir: Path) -> None:
         self._host = host
         self._dir = evolved_dir
@@ -419,6 +421,7 @@ class CreatePluginPackTool(Tool):
 
     read_only = False
     confirm_in_ask = True
+    deferred = True
 
     def __init__(self, host: Any, plugins_dir: Path | None = None) -> None:
         self._host = host
@@ -865,6 +868,7 @@ class SkillManageTool(Tool):
     """
 
     confirm_in_ask = True
+    deferred = True
 
     def __init__(
         self,
@@ -1166,6 +1170,7 @@ class EvolveAuditTool(Tool):
     and `/evolve` status inspection directly from natural-language conversation."""
 
     read_only = True
+    deferred = True
 
     def __init__(self, evolved_dir: Path, library: ExperienceLibrary) -> None:
         self._dir = evolved_dir
@@ -1317,7 +1322,7 @@ class EvolvePlugin:
         exp_section = library.render_prompt_section(max_chars=min(3200, index_max // 3))
         if exp_section:
             ctx.add_system_prompt_section(exp_section)
-        ctx.register_command("evolve", lambda args: self._cmd(evolved_dir, library, args))
+        ctx.register_command("evolve", lambda args: self._cmd(evolved_dir, library, args, host=ctx.host))
         # Re-load previously evolved tools so they persist across sessions.
         self._load_existing(ctx, evolved_dir)
 
@@ -1336,7 +1341,9 @@ class EvolvePlugin:
                     import sys
                     print(f"[plugin] evolved tool {f.name} failed to load: {exc}", file=sys.stderr)
 
-    def _cmd(self, evolved_dir: Path, library: ExperienceLibrary, args: str) -> str:
+    def _cmd(self, evolved_dir: Path, library: ExperienceLibrary, args: str, host: Any = None) -> str:
+        if host is not None and hasattr(host, "activate_deferred_tools"):
+            host.activate_deferred_tools(("create_tool", "create_plugin_pack", "skill_manage", "evolve_audit"))
         parts = (args or "").strip().split()
         sub = parts[0].lower() if parts else ""
         if sub in ("exp", "experience"):

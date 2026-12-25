@@ -31,6 +31,8 @@ TIMEOUT_S = 120
 
 
 class SandboxTool(Tool):
+    deferred = True
+
     def __init__(self, image: str, network: bool) -> None:
         self._image = image
         self._network = network

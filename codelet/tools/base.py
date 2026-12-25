@@ -48,6 +48,10 @@ class Tool(ABC):
     # and read-only turns allow only these; an undeclared tool counts as writing,
     # so a plugin or self-evolved tool is blocked until it says otherwise.
     read_only: bool = False
+    # True: omit this tool's full JSON schema from the default API `tools` payload
+    # until activated via `tool_search` (or a slash command / direct call). Keeps
+    # the active tool surface lean and preserves prompt KV cache on normal turns.
+    deferred: bool = False
 
     @property
     @abstractmethod
