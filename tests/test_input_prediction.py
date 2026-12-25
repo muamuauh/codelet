@@ -212,13 +212,20 @@ def test_web_settings_and_inline_predict_api(tmp_path: Path, monkeypatch) -> Non
     ip0 = r0.json()["general"]["input_prediction"]
     assert ip0["enabled"] is True
     assert ip0["mode"] == "aux"
-    assert ip0["inline_ai_enabled"] is True
+    assert ip0["inline_ai_enabled"] is False
 
     # Invalid mode rejected
     r_bad = client.post("/api/settings/general", json={"input_prediction": {"mode": "bogus"}})
     assert r_bad.status_code == 400
 
-    # Save cache_fork & toggle inline_ai_enabled off
+    # Save cache_fork & toggle inline_ai_enabled on then off
+    r_on = client.post(
+        "/api/settings/general",
+        json={"input_prediction": {"enabled": True, "mode": "cache_fork", "inline_ai_enabled": True}},
+    )
+    assert r_on.status_code == 200
+    assert r_on.json()["general"]["input_prediction"]["inline_ai_enabled"] is True
+
     r1 = client.post(
         "/api/settings/general",
         json={"input_prediction": {"enabled": True, "mode": "cache_fork", "inline_ai_enabled": False}},

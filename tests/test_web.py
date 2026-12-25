@@ -220,7 +220,8 @@ def test_ws_set_workspace(client, tmp_path):
 def test_api_plugins_and_ws_plugin_toggle(client):
     plugins = client.get("/api/plugins").json()
     names = {p["name"] for p in plugins}
-    assert {"sandbox", "rag", "evolve", "memory", "router"}.issubset(names)
+    assert {"cockpit", "rag", "evolve", "memory", "router"}.issubset(names)
+    assert "sandbox" not in names
 
     with client.websocket_connect("/ws") as ws:
         tools = _recv_until(ws, "tools")["tools"]

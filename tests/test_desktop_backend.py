@@ -677,7 +677,8 @@ def test_settings_general_and_plugin_config_endpoints(tmp_path, monkeypatch):
     assert "plugins" in init
     plugins_by_name = {p["name"]: p for p in init["plugins"]}
     assert "rag" in plugins_by_name
-    assert "sandbox" in plugins_by_name
+    assert "cockpit" in plugins_by_name
+    assert "sandbox" not in plugins_by_name
     rag_keys = [f["key"] for f in plugins_by_name["rag"]["settings_schema"]]
     assert "inject" in rag_keys and "top_k" in rag_keys
 
@@ -1505,10 +1506,9 @@ def test_general_settings_subagent_and_context_message_ceiling(tmp_path, monkeyp
     client = TestClient(app)
 
     html = client.get("/").text
-    assert 'id="st-gen-max-ctx-msgs"' in html
-    assert 'id="st-gen-sub-turns"' in html
-    assert 'id="st-gen-sub-depth"' in html
-    assert 'id="st-gen-sub-summary"' in html
+    assert 'class="btn ghost sm st-cp-preset"' in html
+    assert 'id="st-gen-sub-model"' in html
+    assert 'id="st-gen-sub-effort"' in html
 
     r = client.post(
         "/api/settings/general",
