@@ -411,13 +411,9 @@ class WebFetchTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Fetch a URL and return readable Markdown (preserving absolute links) "
-            "or plain text. Use for reading specific web pages, docs, or API "
-            "references -- use `web_search` instead for searching the web. "
-            "Pass optional `prompt` on long pages to extract only relevant facts "
-            "and URLs via a lightweight model instead of dumping full page text. "
-            f"Download capped at {MAX_DOWNLOAD_BYTES // (1024 * 1024)}MB, "
-            f"output capped at ~{MAX_OUTPUT_CHARS} characters."
+            "Fetch a URL as Markdown/text (use `web_search` for web queries). "
+            "Pass `prompt` on long pages to extract only relevant facts/links via a lightweight model. "
+            f"Caps: {MAX_DOWNLOAD_BYTES // (1024 * 1024)}MB download, ~{MAX_OUTPUT_CHARS} chars."
         )
 
     @property
@@ -425,24 +421,10 @@ class WebFetchTool(Tool):
         return {
             "type": "object",
             "properties": {
-                "url": {"type": "string", "description": "Absolute URL (http/https)."},
-                "prompt": {
-                    "type": "string",
-                    "description": (
-                        "Optional extraction focus (e.g. 'Extract 2026 contribution base, rates, "
-                        "effective date, and official notice links'). When provided on long pages, "
-                        "a lightweight model extracts only relevant facts and URLs to keep context lean."
-                    ),
-                },
-                "format": {
-                    "type": "string",
-                    "enum": ["markdown", "text", "raw"],
-                    "description": "Output format for HTML pages: 'markdown' (default, keeps links & headings), 'text' (plain text), or 'raw' (unstripped).",
-                },
-                "timeout_seconds": {
-                    "type": "number",
-                    "description": f"Request timeout. Default {DEFAULT_TIMEOUT_SECONDS}s.",
-                },
+                "url": {"type": "string", "description": "http/https URL."},
+                "prompt": {"type": "string", "description": "Optional extraction focus for long pages."},
+                "format": {"type": "string", "enum": ["markdown", "text", "raw"], "description": "Default: 'markdown'."},
+                "timeout_seconds": {"type": "number", "description": f"Default {DEFAULT_TIMEOUT_SECONDS}s."},
             },
             "required": ["url"],
         }

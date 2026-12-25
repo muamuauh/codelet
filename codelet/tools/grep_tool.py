@@ -35,24 +35,20 @@ class GrepTool(Tool):
 
     @property
     def description(self) -> str:
-        return (
-            "Search file contents using regex or literal text (read-only). "
-            "Always prefer this tool over running rg/grep/Select-String in bash. "
-            "Uses ripgrep (rg) if available, else Python re."
-        )
+        return "Search file contents via regex or literal text (read-only; prefer over rg/grep/Select-String in bash)."
 
     @property
     def input_schema(self) -> dict[str, Any]:
         return {
             "type": "object",
             "properties": {
-                "pattern": {"type": "string", "description": "Regex pattern (or literal string when fixed_strings=true)."},
-                "path": {"type": "string", "description": "File or directory to search (default: '.')."},
-                "include": {"type": "string", "description": "Glob to filter files (e.g. '*.py')."},
-                "ignore_case": {"type": "boolean", "description": "Case-insensitive search (default: false)."},
-                "fixed_strings": {"type": "boolean", "description": "Treat pattern as a literal string rather than regex (default: false)."},
-                "context_lines": {"type": "integer", "description": "Lines of context to show before and after each match (0-10, default: 0)."},
-                "files_only": {"type": "boolean", "description": "Return only matching file paths without line content (default: false)."},
+                "pattern": {"type": "string", "description": "Regex (or literal if fixed_strings=true)."},
+                "path": {"type": "string", "description": "Target file/dir (default '.')."},
+                "include": {"type": "string", "description": "File glob filter (e.g. '*.py')."},
+                "ignore_case": {"type": "boolean"},
+                "fixed_strings": {"type": "boolean"},
+                "context_lines": {"type": "integer", "description": "Context lines (0-10)."},
+                "files_only": {"type": "boolean"},
             },
             "required": ["pattern"],
         }

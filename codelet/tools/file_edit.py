@@ -111,11 +111,8 @@ class FileEditTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Edit a file by replacing exact strings. Single change: old_string + new_string "
-            "(old_string must be unique unless replace_all=true). Several changes to the SAME "
-            "file: pass them together in `edits` (applied in order, all-or-nothing) instead of "
-            "calling edit_file repeatedly -- each extra call costs a full model round-trip. "
-            "Provide enough context in each old_string to uniquely identify the target."
+            "Exact string replacement in a file. Pass `old_string` + `new_string` (must be unique unless "
+            "`replace_all=true`), or batch multiple changes to the same file in `edits` (atomic, applied in order)."
         )
 
     @property
@@ -123,13 +120,13 @@ class FileEditTool(Tool):
         return {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Path to the file to edit."},
-                "old_string": {"type": "string", "description": "Exact text to find (must be unique in the file unless replace_all)."},
-                "new_string": {"type": "string", "description": "Text to replace it with."},
-                "replace_all": {"type": "boolean", "description": "Replace every occurrence of old_string (e.g. a rename). Default false."},
+                "path": {"type": "string"},
+                "old_string": {"type": "string", "description": "Exact unique target text."},
+                "new_string": {"type": "string"},
+                "replace_all": {"type": "boolean", "description": "Replace all occurrences (default false)."},
                 "edits": {
                     "type": "array",
-                    "description": "Multiple replacements in this file, applied in order; if any one fails, nothing is written.",
+                    "description": "Atomic list of replacements for this file.",
                     "items": {
                         "type": "object",
                         "properties": {

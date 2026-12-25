@@ -40,13 +40,8 @@ class TaskTool(Tool):
         max_depth = int(getattr(self._parent.config, "subagent_max_depth", MAX_SUBAGENT_DEPTH))
         max_turns = int(getattr(self._parent.config, "subagent_max_turns", 20))
         return (
-            "Spawn a SubAgent to handle a focused task in an isolated context. "
-            "Multiple Task calls in one turn run in parallel. The subagent "
-            "returns a single concise summary string. Use this for: research "
-            "across many files, repetitive analysis you'd otherwise loop, or "
-            "any subtask whose intermediate state would clutter the main "
-            f"context. Defaults: up to {max_turns} tool steps per subagent, "
-            f"recursion capped at depth {max_depth}."
+            "Spawn a SubAgent in an isolated context (multiple calls run in parallel) and return a concise summary. "
+            f"Use for broad exploration or heavy log/file analysis. Defaults: {max_turns} steps, max depth {max_depth}."
         )
 
     @property
@@ -54,31 +49,12 @@ class TaskTool(Tool):
         return {
             "type": "object",
             "properties": {
-                "description": {
-                    "type": "string",
-                    "description": "Short label for this subagent (3-7 words).",
-                },
-                "prompt": {
-                    "type": "string",
-                    "description": "Self-contained task description; the subagent has no parent context.",
-                },
-                "agent_type": {
-                    "type": "string",
-                    "description": "Optional role hint (e.g. 'researcher', 'reviewer'). Default: general.",
-                },
-                "allowed_tools": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional whitelist of tool names; defaults to all parent tools.",
-                },
-                "max_turns": {
-                    "type": "integer",
-                    "description": "Optional per-subagent step cap override (defaults to settings.subagent_max_turns).",
-                },
-                "timeout_seconds": {
-                    "type": "number",
-                    "description": "Optional soft wall-clock timeout in seconds (defaults to 180s; 0 = unlimited).",
-                },
+                "description": {"type": "string", "description": "Short task label (3-7 words)."},
+                "prompt": {"type": "string", "description": "Self-contained task prompt (no parent context)."},
+                "agent_type": {"type": "string", "description": "Role hint (default: general)."},
+                "allowed_tools": {"type": "array", "items": {"type": "string"}, "description": "Tool name whitelist."},
+                "max_turns": {"type": "integer", "description": "Step cap override."},
+                "timeout_seconds": {"type": "number", "description": "Soft timeout in seconds (0 = unlimited)."},
             },
             "required": ["description", "prompt"],
         }

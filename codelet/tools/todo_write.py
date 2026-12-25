@@ -113,14 +113,8 @@ class TodoWriteTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Replace the in-memory todo list shown live in the Tasks panel. Use this for "
-            "multi-step tasks to stream step-by-step progress. Provide the FULL list each call "
-            "(it overwrites). Each item has: content, status (pending|in_progress|completed), "
-            "and an optional activeForm shown while in_progress (at most one in_progress). "
-            "IMPORTANT: call `todo_write` IN PARALLEL with the first tool call of each new step "
-            "(zero extra round-trip cost) to immediately mark the just-finished step `completed` "
-            "and advance the next step to `in_progress` -- NEVER wait until the end to mark "
-            "multiple steps `completed` all at once. Pass todos=[] to clear an obsolete checklist."
+            "Overwrite the live Tasks checklist (full list each call; at most one `in_progress`). "
+            "Call in parallel with each step's first tool call to update progress; pass `todos=[]` to clear."
         )
 
     @property
@@ -130,7 +124,6 @@ class TodoWriteTool(Tool):
             "properties": {
                 "todos": {
                     "type": "array",
-                    "description": "Full replacement list of todos.",
                     "items": {
                         "type": "object",
                         "properties": {

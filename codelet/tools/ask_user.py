@@ -154,12 +154,8 @@ class AskUserQuestionTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Ask the user 1 to 4 concise multiple-choice clarifying questions with "
-            "interactive option cards before finalizing a plan or making ambiguous "
-            "design decisions. Put the recommended option first (`recommended: true`) "
-            "and explain trade-offs briefly in each option's `description`. "
-            "Wait for the user's selections in the tool result, then generate the "
-            "final plan incorporating their choices."
+            "Ask 1-4 concise multiple-choice clarifying questions with interactive option cards "
+            "before finalizing a plan or ambiguous decision. Put the recommended choice first (`recommended: true`)."
         )
 
     @property
@@ -171,22 +167,12 @@ class AskUserQuestionTool(Tool):
                     "type": "array",
                     "minItems": 1,
                     "maxItems": 4,
-                    "description": "1 to 4 concise clarifying questions for the user.",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "header": {
-                                "type": "string",
-                                "description": "Short 1-3 word topic tag (e.g. 'Storage', 'Scope', 'UI').",
-                            },
-                            "question": {
-                                "type": "string",
-                                "description": "Clear, specific decision question.",
-                            },
-                            "multiSelect": {
-                                "type": "boolean",
-                                "description": "Allow selecting multiple options (default false).",
-                            },
+                            "header": {"type": "string", "description": "1-3 word tag (e.g. 'Storage', 'UI')."},
+                            "question": {"type": "string", "description": "Decision question."},
+                            "multiSelect": {"type": "boolean", "description": "Multi-select (default false)."},
                             "options": {
                                 "type": "array",
                                 "minItems": 2,
@@ -194,18 +180,9 @@ class AskUserQuestionTool(Tool):
                                 "items": {
                                     "type": "object",
                                     "properties": {
-                                        "label": {
-                                            "type": "string",
-                                            "description": "Short option label.",
-                                        },
-                                        "description": {
-                                            "type": "string",
-                                            "description": "Brief trade-off or implication of this choice.",
-                                        },
-                                        "recommended": {
-                                            "type": "boolean",
-                                            "description": "Set true on the recommended default option.",
-                                        },
+                                        "label": {"type": "string"},
+                                        "description": {"type": "string", "description": "Brief trade-off."},
+                                        "recommended": {"type": "boolean"},
                                     },
                                     "required": ["label"],
                                 },

@@ -246,12 +246,8 @@ class BashTool(Tool):
                  "cmd": " Commands run in cmd.exe.",
                  "sh": ""}[kind]
         return (
-            "Execute a shell command. Use for running scripts, installing packages, "
-            "git operations, and CLI queries. Commands run in the current working directory "
-            "under the active OS sandbox policy. "
-            "Prefer dedicated read-only tools (grep, glob, read_file) instead of running "
-            "rg/grep/Select-String/cat in bash, and keep independent CLI checks in separate "
-            "commands rather than chaining them."
+            "Execute a shell command in the workspace under the active sandbox. "
+            "Prefer grep/glob/read_file for file inspection, and consolidate multi-step diagnostic checks into one script."
             + where
         )
 
@@ -260,15 +256,9 @@ class BashTool(Tool):
         return {
             "type": "object",
             "properties": {
-                "command": {"type": "string", "description": "The shell command to execute."},
-                "bypass_sandbox": {
-                    "type": "boolean",
-                    "description": "Optional: request one-shot host execution outside the sandbox (requires user confirmation).",
-                },
-                "bypass_reason": {
-                    "type": "string",
-                    "description": "Short reason why sandbox bypass is required (used with bypass_sandbox=true).",
-                },
+                "command": {"type": "string"},
+                "bypass_sandbox": {"type": "boolean", "description": "One-shot unsandboxed host run (requires confirmation)."},
+                "bypass_reason": {"type": "string", "description": "Reason when bypass_sandbox=true."},
             },
             "required": ["command"],
         }

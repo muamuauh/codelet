@@ -984,11 +984,8 @@ class WebSearchTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Search the web and return structured results (title, full URL, snippet). "
-            "ALWAYS prefer `web_search` over scraping search engines with `web_fetch`. "
-            "Supports `domain` / `allowed_domains` / `blocked_domains` filtering and "
-            "automatically uses configured search APIs (DeepSeek/Bocha/Tavily/Perplexity/Exa/"
-            "Serper/Brave/SearXNG) or falls back across zero-key engines (Exa MCP, DDG, Yahoo, 360)."
+            "Search the web (title, URL, snippet). Prefer over scraping search engines with `web_fetch`. "
+            "Supports domain allow/block filtering and auto-selects configured or zero-key backends."
         )
 
     @property
@@ -996,33 +993,12 @@ class WebSearchTool(Tool):
         return {
             "type": "object",
             "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "Search query keywords.",
-                },
-                "max_results": {
-                    "type": "integer",
-                    "description": f"Max results to return (1-{MAX_RESULTS_CAP}, default {DEFAULT_MAX_RESULTS}).",
-                },
-                "domain": {
-                    "type": "string",
-                    "description": "Optional single domain filter (e.g. 'rlsbj.cq.gov.cn' or 'docs.python.org').",
-                },
-                "allowed_domains": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional list of allowed domains; results are restricted to these domains and their subdomains.",
-                },
-                "blocked_domains": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional list of domains to exclude from results (merged with global blocked_domains).",
-                },
-                "provider": {
-                    "type": "string",
-                    "enum": list(WEB_SEARCH_PROVIDERS),
-                    "description": "Optional backend override (default 'auto').",
-                },
+                "query": {"type": "string", "description": "Search query."},
+                "max_results": {"type": "integer", "description": f"1-{MAX_RESULTS_CAP} (default {DEFAULT_MAX_RESULTS})."},
+                "domain": {"type": "string", "description": "Single domain filter (e.g. 'docs.python.org')."},
+                "allowed_domains": {"type": "array", "items": {"type": "string"}, "description": "Allowlist domains."},
+                "blocked_domains": {"type": "array", "items": {"type": "string"}, "description": "Blocklist domains."},
+                "provider": {"type": "string", "enum": list(WEB_SEARCH_PROVIDERS), "description": "Backend override (default 'auto')."},
             },
             "required": ["query"],
         }

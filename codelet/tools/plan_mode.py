@@ -66,23 +66,13 @@ class EnterPlanModeTool(Tool):
 
     @property
     def description(self) -> str:
-        return (
-            "Voluntarily enter read-only PLAN mode before making complex, multi-file, "
-            "or architecturally ambiguous changes. Inspect the codebase, optionally ask "
-            "clarifying questions via `ask_user_question`, and call `exit_plan_mode` "
-            "with your final plan so the user can approve and unlock execution in one click."
-        )
+        return "Enter read-only PLAN mode before complex or ambiguous edits; submit final plan via `exit_plan_mode`."
 
     @property
     def input_schema(self) -> dict[str, Any]:
         return {
             "type": "object",
-            "properties": {
-                "reason": {
-                    "type": "string",
-                    "description": "Concise 1-sentence reason for planning before editing.",
-                },
-            },
+            "properties": {"reason": {"type": "string", "description": "Short reason for planning."}},
             "required": [],
         }
 
@@ -104,34 +94,16 @@ class ExitPlanModeTool(Tool):
 
     @property
     def description(self) -> str:
-        return (
-            "Submit a finalized, structured Markdown implementation plan for interactive "
-            "user approval and exit PLAN mode. When the user clicks Approve, write tools "
-            "unlock immediately in the same turn so you can begin executing right away. "
-            "If the user requests revisions, stay in PLAN mode, refine the plan, and call "
-            "`exit_plan_mode` again."
-        )
+        return "Submit a Markdown implementation plan for user approval; approval unlocks write tools in the same turn."
 
     @property
     def input_schema(self) -> dict[str, Any]:
         return {
             "type": "object",
             "properties": {
-                "title": {
-                    "type": "string",
-                    "description": "Short descriptive title for the plan.",
-                },
-                "plan": {
-                    "type": "string",
-                    "description": (
-                        "Complete, concrete Markdown implementation plan (target files, "
-                        "ordered steps, risks/trade-offs, and verification steps)."
-                    ),
-                },
-                "summary": {
-                    "type": "string",
-                    "description": "Optional 1-2 sentence executive summary shown on the approval card.",
-                },
+                "title": {"type": "string", "description": "Short plan title."},
+                "plan": {"type": "string", "description": "Concrete Markdown plan (files, steps, risks, verification)."},
+                "summary": {"type": "string", "description": "Optional 1-2 sentence summary."},
             },
             "required": ["title", "plan"],
         }
