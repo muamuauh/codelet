@@ -3429,6 +3429,9 @@ class Connection:
         if new_settings.get("subagent_max_summary_chars") is not None:
             with contextlib.suppress(TypeError, ValueError):
                 cfg.subagent_max_summary_chars = max(500, min(32000, int(new_settings["subagent_max_summary_chars"])))
+        if new_settings.get("subagent_timeout_seconds") is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                cfg.subagent_timeout_seconds = max(0.0, min(1800.0, float(new_settings["subagent_timeout_seconds"])))
         if "compact_model" in new_settings:
             cm = str(new_settings.get("compact_model") or "").strip()
             cfg.compact_model = cm or (str(new_settings.get("aux_model") or "").strip() or cfg.model)
@@ -4180,8 +4183,13 @@ def create_app(
             request.state.viewer = viewer
             resp = await call_next(request)
         path = request.url.path
-        if path == "/" or path.startswith("/static/"):
+        if path == "/":
             resp.headers["Cache-Control"] = "no-store"
+        elif path.startswith("/static/"):
+            # Allow browser/Electron ETag conditional revalidation (304 Not Modified)
+            # instead of re-sending ~1MB of static assets on every launch while still
+            # guaranteeing zero stale upgrades.
+            resp.headers["Cache-Control"] = "no-cache"
         return resp
 
     # Registered AFTER `_no_cache_ui_assets` because Starlette wraps `@app.middleware`
@@ -4361,6 +4369,11 @@ def create_app(
             ),
             "subagent_max_summary_chars": int(
                 settings.get("subagent_max_summary_chars") or c.subagent_max_summary_chars
+            ),
+            "subagent_timeout_seconds": float(
+                settings.get("subagent_timeout_seconds")
+                if settings.get("subagent_timeout_seconds") is not None
+                else c.subagent_timeout_seconds
             ),
             "compact_model": str(settings.get("compact_model") or ""),
             "subagent_model": str(settings.get("subagent_model") or ""),
@@ -5183,6 +5196,12 @@ def create_app(
             except (TypeError, ValueError):
                 return JSONResponse({"ok": False, "error": "Invalid compact_threshold_ratio"}, status_code=400)
             user_raw["compact_threshold_ratio"] = round(max(0.3, min(0.95, ratio)), 2)
+        if "subagent_timeout_seconds" in body and body["subagent_timeout_seconds"] not in (None, ""):
+            try:
+                sto = float(body["subagent_timeout_seconds"])
+            except (TypeError, ValueError):
+                return JSONResponse({"ok": False, "error": "Invalid subagent_timeout_seconds"}, status_code=400)
+            user_raw["subagent_timeout_seconds"] = round(max(0.0, min(1800.0, sto)), 1)
         if "auto_continue" in body:
             user_raw["auto_continue"] = bool(body.get("auto_continue"))
         if "models_auto_refresh" in body:
@@ -6219,6 +6238,37 @@ def create_app(
 
         return files, sorted(dirs_set, key=lambda d: (d.count("/"), d.lower()))
 
+    _WS_FILES_CACHE_TTL = 5.0
+    _ws_files_cache: dict[str, tuple[float, list[str], list[str], list[tuple[float, str]] | None]] = {}
+    _ws_files_cache_lock = threading.Lock()
+
+    def _get_cached_workspace_entries(root: Path, *, with_mtimes: bool = False) -> tuple[list[str], list[str], list[tuple[float, str]] | None]:
+        key = os.path.normcase(str(root))
+        now = time.monotonic()
+        with _ws_files_cache_lock:
+            entry = _ws_files_cache.get(key)
+            if entry is not None and (now - entry[0]) < _WS_FILES_CACHE_TTL:
+                ts, files, dirs, mtimes = entry
+                if not with_mtimes or mtimes is not None:
+                    return files, dirs, mtimes
+        files, dirs = _collect_workspace_entries(root)
+        mtimes_out: list[tuple[float, str]] | None = None
+        if with_mtimes:
+            fm: list[tuple[float, str]] = []
+            for rel_path in files[:4000]:
+                try:
+                    mt = (root / rel_path).stat().st_mtime
+                except OSError:
+                    mt = 0.0
+                fm.append((mt, rel_path))
+            fm.sort(key=lambda pair: (-pair[0], pair[1].lower()))
+            mtimes_out = fm
+        with _ws_files_cache_lock:
+            if len(_ws_files_cache) > 16:
+                _ws_files_cache.clear()
+            _ws_files_cache[key] = (now, files, dirs, mtimes_out)
+        return files, dirs, mtimes_out
+
     @app.get("/api/workspace/files")
     def api_workspace_files(
         request: Request,
@@ -6232,7 +6282,7 @@ def create_app(
             return {"ok": True, "workspace": str(root), "files": [], "total": 0}
         needle = (q or "").strip().lower().replace("\\", "/")
         cap = max(1, min(200, int(limit or 60)))
-        all_files, all_dirs = _collect_workspace_entries(root)
+        all_files, all_dirs, cached_mtimes = _get_cached_workspace_entries(root, with_mtimes=not needle)
 
         # (score, sub_rank, rel_path, is_dir)
         matches: list[tuple[int, float, str, bool]] = []
@@ -6273,14 +6323,7 @@ def create_app(
             top_dirs = [d for d in all_dirs if "/" not in d]
             for d in top_dirs[:20]:
                 matches.append((0, 0.0, d, True))
-            file_mtimes: list[tuple[float, str]] = []
-            for rel_path in all_files[:4000]:
-                try:
-                    mt = (root / rel_path).stat().st_mtime
-                except OSError:
-                    mt = 0.0
-                file_mtimes.append((mt, rel_path))
-            file_mtimes.sort(key=lambda pair: (-pair[0], pair[1].lower()))
+            file_mtimes = cached_mtimes or []
             dir_counts: dict[str, int] = {}
             for idx, (_, rel_path) in enumerate(file_mtimes):
                 parent_dir = rel_path.rsplit("/", 1)[0] if "/" in rel_path else ""

@@ -42,6 +42,7 @@ import os
 import re
 import secrets
 import tempfile
+import threading
 import time
 from dataclasses import asdict
 from datetime import datetime
@@ -56,7 +57,8 @@ if TYPE_CHECKING:  # pragma: no cover
 SESSION_DIR = Path.home() / ".codelet" / "sessions"
 PROJECT_REGISTRY_NAME = "sessions.json"
 # Bounded LRU caches so long-running web/desktop processes never leak RAM across sessions.
-_SESSION_META_CACHE_MAX = 256
+_CACHE_LOCK = threading.RLock()
+_SESSION_META_CACHE_MAX = 2048
 _NOTES_CACHE_MAX = 16
 # In-memory metadata cache for `list_sessions()`: path_str -> (mtime_ns, size, summary_dict).
 _SESSION_META_CACHE: "OrderedDict[str, tuple[int, int, dict[str, Any]]]" = OrderedDict()
@@ -68,10 +70,24 @@ _ARCHIVE_CACHE: "OrderedDict[str, tuple[int, int, tuple[list[dict[str, Any]], li
 
 
 def _lru_set(cache: OrderedDict, key: str, value: Any, max_size: int) -> None:
-    cache[key] = value
-    cache.move_to_end(key)
-    while len(cache) > max_size:
-        cache.popitem(last=False)
+    with _CACHE_LOCK:
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > max_size:
+            cache.popitem(last=False)
+
+
+def _lru_get(cache: OrderedDict, key: str) -> Any:
+    with _CACHE_LOCK:
+        val = cache.get(key)
+        if val is not None:
+            cache.move_to_end(key)
+        return val
+
+
+def _lru_pop(cache: OrderedDict, key: str) -> None:
+    with _CACHE_LOCK:
+        cache.pop(key, None)
 
 
 def _validate_session_id(session_id: str, base_dir: Path | None = None) -> str:
@@ -114,7 +130,7 @@ def append_note(session_id: str, entry: dict[str, Any], base_dir: Path | None = 
     line = json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n"
     with path.open("a", encoding="utf-8") as fh:
         fh.write(line)
-    _NOTES_CACHE.pop(str(path), None)
+    _lru_pop(_NOTES_CACHE, str(path))
     return path
 
 
@@ -135,7 +151,7 @@ def write_notes(session_id: str, notes: list[dict[str, Any]], base_dir: Path | N
         except OSError:
             pass
         raise
-    _NOTES_CACHE.pop(str(path), None)
+    _lru_pop(_NOTES_CACHE, str(path))
     return path
 
 
@@ -152,9 +168,8 @@ def load_notes(
     if path.is_file():
         try:
             st = path.stat()
-            cached = _NOTES_CACHE.get(key)
+            cached = _lru_get(_NOTES_CACHE, key)
             if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-                _NOTES_CACHE.move_to_end(key)
                 return list(cached[2])
             rows: list[dict[str, Any]] = []
             with path.open("r", encoding="utf-8", errors="replace") as fh:
@@ -181,9 +196,8 @@ def _load_archive_sidecar(path: Path) -> tuple[list[dict[str, Any]], list[float]
     key = str(path)
     try:
         st = path.stat()
-        cached = _ARCHIVE_CACHE.get(key)
+        cached = _lru_get(_ARCHIVE_CACHE, key)
         if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-            _ARCHIVE_CACHE.move_to_end(key)
             c_msgs, c_ts, c_costs = cached[2]
             return list(c_msgs), list(c_ts), list(c_costs)
     except OSError:
@@ -433,9 +447,8 @@ def list_sessions(base_dir: Path | None = None) -> list[dict[str, Any]]:
             st = path.stat()
         except OSError:
             continue
-        cached = _SESSION_META_CACHE.get(key)
+        cached = _lru_get(_SESSION_META_CACHE, key)
         if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-            _SESSION_META_CACHE.move_to_end(key)
             out.append(dict(cached[2]))
             continue
         try:
@@ -588,11 +601,11 @@ def delete_session(session_id: str, *, base_dir: Path | None = None,
         path.unlink()
     except OSError:
         pass
-    _SESSION_META_CACHE.pop(str(path), None)
+    _lru_pop(_SESSION_META_CACHE, str(path))
     try:
         archive_path(session_id, base_dir).unlink(missing_ok=True)
         archive_path(session_id, base_dir).with_suffix(".idx").unlink(missing_ok=True)
-        _ARCHIVE_CACHE.pop(str(archive_path(session_id, base_dir)), None)
+        _lru_pop(_ARCHIVE_CACHE, str(archive_path(session_id, base_dir)))
     except OSError:
         pass
     if not path.exists() and path.parent == base_dir and base_dir.is_dir():
@@ -607,7 +620,7 @@ def delete_session(session_id: str, *, base_dir: Path | None = None,
         n_path.unlink(missing_ok=True)
     except OSError:
         pass
-    _NOTES_CACHE.pop(str(n_path), None)
+    _lru_pop(_NOTES_CACHE, str(n_path))
     try:
         from .plans import delete_plan_file
         delete_plan_file(session_id)

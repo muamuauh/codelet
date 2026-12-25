@@ -154,6 +154,54 @@ class StdioMCPClient(MCPServerClient):
         self.env = dict(env or {})
         self.cwd = cwd
         self._proc: subprocess.Popen[str] | None = None
+        self._pending_lock = threading.Lock()
+        self._pending: dict[int, tuple[threading.Event, list[Any]]] = {}
+        self._reader_err: Exception | None = None
+        self._reader_thread: threading.Thread | None = None
+
+    def _start_stdout_reader(self, proc: subprocess.Popen[str]) -> None:
+        """Run a single dedicated stdout reader thread per child process so timed-out
+        requests never leave multiple threads competing on `proc.stdout.readline()`."""
+        stdout_stream = proc.stdout
+        if stdout_stream is None:
+            return
+        self._reader_err = None
+
+        def _loop() -> None:
+            err: Exception | None = None
+            try:
+                while True:
+                    line = stdout_stream.readline()
+                    if not line:
+                        err = EOFError(f"MCP stdio server '{self.name}' closed stdout")
+                        break
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        msg = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue  # skip stray log lines printed to stdout
+                    if not isinstance(msg, dict) or "id" not in msg:
+                        continue
+                    rid = msg.get("id")
+                    with self._pending_lock:
+                        slot = self._pending.get(rid) if isinstance(rid, int) else None
+                    if slot is not None:
+                        ev, box = slot
+                        box.append(msg)
+                        ev.set()
+            except Exception as exc:
+                err = exc
+            finally:
+                with self._pending_lock:
+                    self._reader_err = err or EOFError(f"MCP stdio server '{self.name}' closed stdout")
+                    for ev, _ in self._pending.values():
+                        ev.set()
+
+        t = threading.Thread(target=_loop, daemon=True, name=f"mcp-stdout-{self.name}")
+        self._reader_thread = t
+        t.start()
 
     def _ensure_proc(self) -> subprocess.Popen[str]:
         if self._proc is not None and self._proc.poll() is None:
@@ -171,6 +219,7 @@ class StdioMCPClient(MCPServerClient):
             env=merged_env,
             cwd=self.cwd,
         )
+        self._start_stdout_reader(self._proc)
         # Drain stderr in a daemon thread so verbose MCP servers never deadlock on a full pipe buffer.
         if self._proc.stderr is not None:
             stderr_stream = self._proc.stderr
@@ -189,55 +238,42 @@ class StdioMCPClient(MCPServerClient):
         proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
         proc.stdin.flush()
 
-    def _read_response(self, expected_id: int) -> Any:
-        proc = self._ensure_proc()
-        assert proc.stdout is not None
-        result_box: list[Any] = []
-        err_box: list[Exception] = []
-
-        def _reader() -> None:
-            try:
-                while True:
-                    line = proc.stdout.readline()  # type: ignore[union-attr]
-                    if not line:
-                        raise EOFError(f"MCP stdio server '{self.name}' closed stdout")
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        msg = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue  # skip stray log lines printed to stdout
-                    if not isinstance(msg, dict):
-                        continue
-                    if msg.get("id") == expected_id:
-                        result_box.append(msg)
-                        return
-            except Exception as exc:
-                err_box.append(exc)
-
-        t = threading.Thread(target=_reader, daemon=True)
-        t.start()
-        t.join(timeout=self.timeout)
-        if t.is_alive():
-            raise TimeoutError(f"MCP server '{self.name}' timed out after {self.timeout}s")
-        if err_box:
-            raise err_box[0]
-        msg = result_box[0]
-        if "error" in msg and msg["error"] is not None:
-            err = msg["error"]
-            detail = err.get("message", str(err)) if isinstance(err, dict) else str(err)
-            raise RuntimeError(f"MCP error from '{self.name}': {detail}")
-        return msg.get("result")
+    def _read_response(self, expected_id: int, ev: threading.Event, box: list[Any]) -> Any:
+        try:
+            signaled = ev.wait(timeout=self.timeout)
+            if not signaled:
+                raise TimeoutError(f"MCP server '{self.name}' timed out after {self.timeout}s")
+            if not box:
+                with self._pending_lock:
+                    err = self._reader_err
+                raise err or EOFError(f"MCP stdio server '{self.name}' closed stdout")
+            msg = box[0]
+            if "error" in msg and msg["error"] is not None:
+                err = msg["error"]
+                detail = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+                raise RuntimeError(f"MCP error from '{self.name}': {detail}")
+            return msg.get("result")
+        finally:
+            with self._pending_lock:
+                self._pending.pop(expected_id, None)
 
     def request(self, method: str, params: dict[str, Any] | None = None) -> Any:
         with self._lock:
             rid = self._alloc_id()
+            ev = threading.Event()
+            box: list[Any] = []
+            with self._pending_lock:
+                self._pending[rid] = (ev, box)
             payload: dict[str, Any] = {"jsonrpc": "2.0", "id": rid, "method": method}
             if params is not None:
                 payload["params"] = params
-            self._write_msg(payload)
-            return self._read_response(rid)
+            try:
+                self._write_msg(payload)
+            except Exception:
+                with self._pending_lock:
+                    self._pending.pop(rid, None)
+                raise
+            return self._read_response(rid, ev, box)
 
     def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         with self._lock:
