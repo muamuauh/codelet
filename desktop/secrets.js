@@ -1,8 +1,15 @@
 "use strict";
 
+const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
-const { safeStorage } = require("electron");
+
+let _electronSafeStorage = null;
+try {
+  ({ safeStorage: _electronSafeStorage } = require("electron"));
+} catch (_) {
+  _electronSafeStorage = null;
+}
 
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -15,13 +22,14 @@ const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
  * the main process to inject into the local Python backend child env.
  */
 class SecretVault {
-  constructor(userDataDir) {
+  constructor(userDataDir, { storageBackend = null } = {}) {
     this.filePath = path.join(userDataDir, "secrets.dpapi.json");
+    this._storage = storageBackend || _electronSafeStorage;
   }
 
   isAvailable() {
     try {
-      return Boolean(safeStorage && safeStorage.isEncryptionAvailable());
+      return Boolean(this._storage && this._storage.isEncryptionAvailable());
     } catch (_) {
       return false;
     }
@@ -50,9 +58,14 @@ class SecretVault {
       null,
       2
     );
-    const tmp = `${this.filePath}.tmp`;
+    const tmp = `${this.filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
     fs.writeFileSync(tmp, payload, { encoding: "utf8", mode: 0o600 });
-    fs.renameSync(tmp, this.filePath);
+    try {
+      fs.renameSync(tmp, this.filePath);
+    } catch (err) {
+      try { fs.unlinkSync(tmp); } catch (_) {}
+      throw err;
+    }
   }
 
   listSecretNames() {
@@ -71,7 +84,7 @@ class SecretVault {
     if (!secret) {
       return this.deleteSecret(key);
     }
-    const enc = safeStorage.encryptString(secret);
+    const enc = this._storage.encryptString(secret);
     const entries = this._readRaw();
     entries[key] = enc.toString("base64");
     this._writeRaw(entries);
@@ -103,7 +116,7 @@ class SecretVault {
     for (const [k, b64] of Object.entries(entries)) {
       if (!ENV_KEY_RE.test(k) || typeof b64 !== "string" || !b64) continue;
       try {
-        const plain = safeStorage.decryptString(Buffer.from(b64, "base64"));
+        const plain = this._storage.decryptString(Buffer.from(b64, "base64"));
         if (plain) out[k] = plain;
       } catch (_) {
         // Skip corrupt or undecryptable entries cleanly.
@@ -113,4 +126,4 @@ class SecretVault {
   }
 }
 
-module.exports = { SecretVault };
+module.exports = { SecretVault, ENV_KEY_RE };

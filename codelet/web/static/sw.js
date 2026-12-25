@@ -1,10 +1,16 @@
 /* Minimal PWA App-Shell Service Worker: caches static assets only; never intercepts API/WS/Relay traffic. */
-const CACHE_NAME = "codelet-shell-v1";
+const CACHE_NAME = "codelet-shell-v2";
 const SHELL_ASSETS = [
   "/",
   "/static/style.css",
   "/static/activity.css",
   "/static/platform.js",
+  "/static/delivery.js",
+  "/static/turn-state.js",
+  "/static/queue-tray.js",
+  "/static/activity-metrics.js",
+  "/static/activity.js",
+  "/static/app.js",
   "/static/mobile-local-agent.js",
   "/static/manifest.json",
   "/static/icon.svg",

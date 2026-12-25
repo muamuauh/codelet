@@ -17,11 +17,13 @@ which the agent loop applies to tool outputs and notices.
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import re
 import sys
 import threading
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -133,13 +135,18 @@ class SecretStore:
 
     def _write(self, entries: dict[str, str]) -> None:
         self.base_dir.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
+        tmp = self.path.with_suffix(f".{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
         payload = json.dumps({"version": 1, "storage": self.storage, "entries": entries}, indent=2)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(payload)
-        from .persistence.session import _replace_with_retry
-        _replace_with_retry(str(tmp), self.path)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            from .persistence.session import _replace_with_retry
+            _replace_with_retry(str(tmp), self.path)
+        except Exception:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise
         self._cache_sig = self._stat_sig()
         self._cache_entries = dict(entries)
 
@@ -264,6 +271,30 @@ def unregister_redaction(value: str | None) -> None:
         _redact_values.discard(value or "")
         ordered = sorted(_redact_values, key=len, reverse=True)
         _redact_re = re.compile("|".join(re.escape(v) for v in ordered)) if ordered else None
+
+
+def resolve_secret(
+    key: str,
+    *,
+    env_var: str | None = None,
+    store: SecretStore | None = None,
+    redact_value: bool = True,
+) -> tuple[str | None, str]:
+    """Unified secret lookup: check encrypted `SecretStore` first, fall back to
+    `os.environ[env_var]`, and register resolved values for output redaction."""
+    st = store or default_store()
+    val = st.get(key)
+    source = ""
+    if val:
+        source = st.storage
+    elif env_var:
+        env_val = (os.environ.get(env_var) or "").strip()
+        if env_val:
+            val = env_val
+            source = "env"
+    if val and redact_value:
+        register_redaction(val)
+    return val, source
 
 
 def redact(text: str) -> str:
