@@ -148,6 +148,24 @@ def test_stage2_app_js_and_desktop_contracts():
     # Guarded theme toggle works via command palette without #theme-toggle DOM node
     assert "function toggleLightDarkTheme()" in app_js
 
+    # Zero unguarded $("missing-id"). dereferences in app.js
+    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    html_ids = set(re.findall(r'\bid="([^"]+)"', html))
+    js_created_ids = set(re.findall(r'\.id\s*=\s*["\']([^"\']+)["\']', app_js))
+    known_ids = html_ids | js_created_ids
+    unguarded: list[str] = []
+    for lineno, line in enumerate(app_js.splitlines(), 1):
+        for m in re.finditer(r'\$\("([^"]+)"\)\s*\.', line):
+            dom_id = m.group(1)
+            if dom_id in known_ids:
+                continue
+            prefix = line[: m.start()]
+            # Allow guarded patterns on the same line like `if ($("id")) $("id").x` or `$("id") ? $("id").x : ...`
+            if f'$("{dom_id}")' in prefix:
+                continue
+            unguarded.append(f"L{lineno}: {dom_id}")
+    assert not unguarded, f"Unguarded missing DOM ID dereferences in app.js: {unguarded}"
+
     main_js = (ROOT / "desktop" / "main.js").read_text(encoding="utf-8")
     assert "minWidth: 640" in main_js
     assert "minHeight: 540" in main_js

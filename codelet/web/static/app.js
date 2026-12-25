@@ -4628,7 +4628,8 @@ function renderSpendVisuals(usage) {
 function syncCockpitMode(mode) {
   const b = $("ckModeBadge");
   if (b) { b.textContent = mode.toUpperCase(); b.dataset.mode = mode; }
-  $("ckModeDesc").textContent = MODE_DESC[mode] || "";
+  const desc = $("ckModeDesc");
+  if (desc) desc.textContent = MODE_DESC[mode] || "";
   document.querySelectorAll("#ckModeSeg .seg-btn").forEach((btn) => btn.classList.toggle("active", btn.dataset.mode === mode));
 }
 function syncCockpitEffort(effort) {
