@@ -59,12 +59,12 @@ class FanoutSink(TurnEventSink):
 
     def emit(self, frame: dict[str, Any], *, record: bool = True) -> None:
         frame = {**frame, "session_id": self._session.id}
-        self.stamp_seq(frame)
+        stamped = self.stamp_seq(frame)
         if record:
             self._record(frame)
         for q in list(self.subscribers):
             with contextlib.suppress(Exception):
-                q.put_nowait(frame)
+                q.put_nowait(stamped)
 
     _emit = emit
 

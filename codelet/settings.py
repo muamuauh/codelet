@@ -254,6 +254,16 @@ def load_settings(
                         merged_cfg_map[pname] = uv
                 m_pl["config"] = merged_cfg_map
             merged["plugins"] = m_pl
+        elif key in ("sandbox", "autonomy", "web_search", "decision_model", "input_prediction") and isinstance(value, dict):
+            base = dict(user_cfg.get(key) or {}) if isinstance(user_cfg.get(key), dict) else {}
+            for sk, sv in value.items():
+                if isinstance(sv, dict) and isinstance(base.get(sk), dict):
+                    sub = dict(base[sk])
+                    sub.update(sv)
+                    base[sk] = sub
+                else:
+                    base[sk] = sv
+            merged[key] = base
         else:
             merged[key] = value
 

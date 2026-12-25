@@ -54,7 +54,7 @@ def turn_done(agent: AgentLoop, *, cancelled: bool, failed: bool) -> TurnDone:
 def delta_metadata(frame: dict[str, Any]) -> dict[str, Any] | None:
     """Two adjacent text fragments may merge only when all non-seq fields match."""
     if frame.get("type") in ("text_delta", "reasoning_delta") and isinstance(frame.get("text"), str):
-        return {k: v for k, v in frame.items() if k not in ("text", "seq")}
+        return {k: v for k, v in frame.items() if k not in ("text", "seq", "_first_seq")}
     return None
 
 
@@ -93,12 +93,15 @@ class TurnEventSink:
                 tail["text"] = tail["text"] + stamped["text"]
                 tail["seq"] = self._seq
                 return stamped
-        self._seq_ring.append(dict(stamped))
+        entry = dict(stamped)
+        entry["_first_seq"] = self._seq
+        self._seq_ring.append(entry)
         return stamped
 
     def events_since(self, last_seq: int) -> tuple[list[dict[str, Any]], bool]:
         """Return `(events, gap)` after `last_seq`.
-        `gap=True` means `last_seq` fell out of the ring buffer (caller should send full `resumed`)."""
+        `gap=True` means `last_seq` fell out of the ring buffer or landed inside a
+        coalesced text chunk (caller should send full `resumed` to avoid duplicate text)."""
         try:
             since = int(last_seq)
         except (TypeError, ValueError):
@@ -109,12 +112,21 @@ class TurnEventSink:
             return [], False
         if not self._seq_ring:
             return [], True
-        oldest_seq = int(self._seq_ring[0].get("seq", 0))
-        # If the oldest buffered frame is strictly more than 1 ahead of `since` (and not merged from since+1),
-        # some intermediate events were evicted.
-        if since + 1 < oldest_seq:
+        oldest_first = int(self._seq_ring[0].get("_first_seq", self._seq_ring[0].get("seq", 0)))
+        if since + 1 < oldest_first:
             return [], True
-        return [dict(ev) for ev in self._seq_ring if int(ev.get("seq", 0)) > since], False
+        out: list[dict[str, Any]] = []
+        for ev in self._seq_ring:
+            ev_seq = int(ev.get("seq", 0))
+            if ev_seq <= since:
+                continue
+            ev_first = int(ev.get("_first_seq", ev_seq))
+            if ev_first <= since < ev_seq:
+                # Reconnect landed mid-coalesced delta; force clean full resume to avoid duplicate text.
+                return [], True
+            clean = {k: v for k, v in ev.items() if k != "_first_seq"}
+            out.append(clean)
+        return out, False
 
     def start_turn(self) -> None:
         self.end_turn()

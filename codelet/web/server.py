@@ -20,6 +20,7 @@ from collections import OrderedDict
 import asyncio
 import base64
 import contextlib
+import getpass
 import hashlib
 import hmac
 import json
@@ -27,6 +28,8 @@ import mimetypes
 import re
 import os
 import subprocess
+import tempfile
+import threading
 import time
 import sys
 import uuid
@@ -311,10 +314,10 @@ class WebSocketSink(TurnEventSink):
                 q.put_nowait(frame)
 
     def _emit(self, frame: dict[str, Any]) -> None:
-        self.stamp_seq(frame)
+        stamped = self.stamp_seq(frame)
         self._record(frame)
         if self.attached:
-            self.deliver(frame)
+            self.deliver(stamped)
 
 
 _BUILTIN_SLASH_COMMANDS: list[dict[str, str]] = [
@@ -748,7 +751,6 @@ class Connection:
         sbx_mode = str(raw_prof.get("sandbox_mode") or "").strip().lower()
         if sbx_mode in ("workspace-write", "read-only", "off") and getattr(agent.config, "sandbox", None) is not None:
             agent.config.sandbox.mode = sbx_mode
-            agent.config.sandbox.enabled = sbx_mode != "off"
         extra_doms = raw_prof.get("extra_allowed_domains")
         if isinstance(extra_doms, list) and getattr(agent.config, "sandbox", None) is not None:
             for d in extra_doms:
@@ -756,9 +758,13 @@ class Connection:
                 if ds and ds not in agent.config.sandbox.allowed_domains:
                     agent.config.sandbox.allowed_domains.append(ds)
         sv_cap = str(raw_prof.get("supervisor_level_cap") or "").strip().lower()
-        order = {"off": 0, "conservative": 1, "balanced": 2, "aggressive": 3}
+        if sv_cap == "aggressive":
+            sv_cap = "autonomous"
+        order = {"off": 0, "conservative": 1, "balanced": 2, "autonomous": 3}
         if sv_cap in order and getattr(agent.config, "autonomy", None) is not None:
             cur_lvl = str(agent.config.autonomy.supervisor_level or "balanced").lower()
+            if cur_lvl == "aggressive":
+                cur_lvl = "autonomous"
             if sv_cap == "off":
                 agent.config.autonomy.supervisor_enabled = False
             elif order.get(cur_lvl, 2) > order[sv_cap]:
@@ -1162,6 +1168,33 @@ class Connection:
     async def _handle_frame(self, frame: dict[str, Any]) -> None:
         kind = frame.get("type")
         message_id = str(frame.get("client_message_id") or "")
+
+        # Kernel-enforced remote WebSocket frame guard (unbypassable by gateway plugins).
+        if self.origin != "local":
+            _remote_denied_reason = ""
+            if kind in ("set_workspace", "set_plugin_enabled", "set_tool_enabled", "set_skill_enabled", "set_profile"):
+                _remote_denied_reason = f"Remote clients cannot invoke '{kind}' (local desktop only)"
+            elif kind == "set_mode" and str(frame.get("mode") or "").strip().lower() == "auto":
+                _remote_denied_reason = "Switching to AUTO mode is restricted to local desktop only"
+            elif kind == "slash":
+                _raw_line = str(frame.get("line") or "").strip()
+                _parts = _raw_line.split(None, 1)
+                _cmd = _parts[0].lower() if _parts else ""
+                _arg = _parts[1].strip().lower() if len(_parts) > 1 else ""
+                if _cmd in ("/install", "/evolve"):
+                    _remote_denied_reason = f"Slash command '{_cmd}' is restricted to local desktop only"
+                elif _cmd == "/sandbox" and _arg:
+                    _remote_denied_reason = "Modifying sandbox settings via '/sandbox' is restricted to local desktop only"
+                elif _cmd == "/mode" and _arg == "auto":
+                    _remote_denied_reason = "Switching to AUTO mode via '/mode auto' is restricted to local desktop only"
+                elif _cmd == "/plugins" and _arg:
+                    _remote_denied_reason = "Modifying plugins via '/plugins' is restricted to local desktop only"
+            if _remote_denied_reason:
+                if message_id:
+                    sid = str(frame.get("session_id") or (self.store.id if self.store else ""))
+                    self.send({"type": "message_rejected", "id": message_id, "session_id": sid, "reason": "remote_forbidden"})
+                self.send({"type": "error", "message": _remote_denied_reason})
+                return
         if kind == "message_status":
             sid = str(frame.get("session_id") or "")
             accepted = (sid, message_id) in self.receipts
@@ -1245,7 +1278,7 @@ class Connection:
                     if isinstance(frame.get("allow_domains"), list) else []
                 )
                 remember = bool(frame.get("remember"))
-                persist_domain = bool(frame.get("persist_domain"))
+                persist_domain = bool(frame.get("persist_domain")) and (self.origin == "local")
                 if allow_domains or remember or persist_domain:
                     decision = {"allow": True}
                     if allow_domains:
@@ -1634,7 +1667,7 @@ class Connection:
             ctx_tok = int(run_agent.context.estimate_tokens())
         tools_schema: list[dict[str, Any]] = []
         with contextlib.suppress(Exception):
-            tools_schema = list(run_agent.registry.schemas())
+            tools_schema = list(run_agent.active_tool_schemas())
         text_pred, used_mode = await predict_next_input(
             client=run_agent.client,
             config=run_agent.config,
@@ -3071,6 +3104,7 @@ class Connection:
                 events, gap = ms.sink.events_since(last_seq)
                 if not gap:
                     self._leave_managed()
+                    self._detach_foreground_if_busy()
                     self.agent = ms.agent
                     self.store = ms.store
                     self.managed = ms
@@ -3197,6 +3231,20 @@ class Connection:
             self._title_finalized = bg.title_finalized
             self._turn_base_msg_count = bg.base_msg_count
             self._turn_user_text = bg.pending_user_text
+            bg.sink.attached = True
+            _save_last_session_id(session_id)
+
+            if last_seq is not None:
+                events, gap = bg.sink.events_since(last_seq)
+                if not gap:
+                    self.send({
+                        "type": "resumed_delta",
+                        "id": session_id,
+                        "events": events,
+                        "latest_seq": bg.sink.latest_seq,
+                        "busy": self.busy,
+                    })
+                    return
 
             limit_idx = self._effective_turn_limit(self.agent.context, bg.base_msg_count, bg.pending_user_text)
             base_msgs = HistoryView(self.agent.context, limit=limit_idx)
@@ -3206,9 +3254,7 @@ class Connection:
                 base_msgs.headers.append({"role": "user", "text": bg.pending_user_text, "tools": [], "steps": [], "ts": u_ts})
             live_events = bg.sink.turn_events
             self.send({"type": "workspace", **self._workspace_data()})
-            bg.sink.attached = True
             live_events.extend({**f, "background": False} for f in bg.sink.pending_meta.values())
-            _save_last_session_id(session_id)
 
             page = _paginate_messages(base_msgs)
             self.send({
@@ -3530,8 +3576,7 @@ def _save_workspace_state(workspace: str, patch: dict[str, Any]) -> dict[str, An
             entry[k] = v
     all_states[key] = entry
     with contextlib.suppress(OSError):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(all_states, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_json(path, all_states)
     return entry
 
 
@@ -3595,8 +3640,27 @@ def _save_last_session_id(session_id: str | None) -> None:
     g["last_session_id"] = (session_id.strip() or None) if isinstance(session_id, str) else None
     all_states["__global__"] = g
     with contextlib.suppress(OSError):
+        _atomic_write_json(path, all_states)
+
+
+_JSON_WRITE_LOCK = threading.RLock()
+
+
+def _atomic_write_json(path: Path, data: Any) -> None:
+    """Thread-safe atomic JSON write via unique temp file + Windows-safe retry replace."""
+    from ..persistence.session import _replace_with_retry
+    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    with _JSON_WRITE_LOCK:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(all_states, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            _replace_with_retry(tmp_name, path)
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+            raise
 
 
 def _mask_secret(secret: str | None) -> str:
@@ -3624,15 +3688,22 @@ def _read_user_settings_raw() -> dict[str, Any]:
 
 
 def _write_user_settings_raw(data: dict[str, Any]) -> None:
-    path = _user_settings_file()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_json(_user_settings_file(), data)
 
 
 def _current_user() -> str:
     """The signed-in user shown in the GUI. For now a default / env override;
     a real login flow can replace this (e.g. per-connection identity)."""
-    return os.environ.get("CODELET_USER") or "muamuauh"
+    env_user = (os.environ.get("CODELET_USER") or "").strip()
+    if env_user:
+        return env_user
+    try:
+        os_user = (getpass.getuser() or "").strip()
+        if os_user:
+            return os_user
+    except Exception:
+        pass
+    return "user"
 
 
 def _list_drives() -> list[str]:
@@ -3840,8 +3911,10 @@ def create_app(
     shared_bg_registry: dict[str, _BgSession] = {}
 
     def _persist_sandbox_domains(domains: list[str]) -> None:
-        sbx = dict(settings.get("sandbox") or {})
-        cur = [str(d).strip().lower() for d in (sbx.get("allowed_domains") or []) if str(d).strip()]
+        from ..config import SandboxConfig
+        user_raw = _read_user_settings_raw()
+        sbx_raw = SandboxConfig.from_dict(user_raw.get("sandbox") or settings.get("sandbox")).to_dict()
+        cur = [str(d).strip().lower() for d in (sbx_raw.get("allowed_domains") or []) if str(d).strip()]
         changed = False
         for d in domains:
             ds = str(d or "").strip().lower()
@@ -3850,11 +3923,14 @@ def create_app(
                 changed = True
         if not changed:
             return
-        sbx["allowed_domains"] = cur
-        settings["sandbox"] = sbx
+        sbx_raw["allowed_domains"] = cur
+        user_raw["sandbox"] = sbx_raw
         with contextlib.suppress(Exception):
-            save_settings(settings)
+            _write_user_settings_raw(user_raw)
+        settings["sandbox"] = dict(sbx_raw)
         for c in list(connections):
+            if getattr(c, "settings", None) is not None and c.settings is not settings:
+                c.settings["sandbox"] = dict(sbx_raw)
             if getattr(c, "agent", None) is not None and getattr(c.agent.config, "sandbox", None) is not None:
                 for ds in cur:
                     if ds not in c.agent.config.sandbox.allowed_domains:
@@ -4399,7 +4475,7 @@ def create_app(
         app.state.settings = settings
 
         for conn in list(connections):
-            conn.settings = settings
+            conn.settings["sandbox"] = sbx.to_dict()
             if conn.agent is not None:
                 conn.agent.config.sandbox = SandboxConfig.from_dict(sbx.to_dict())
                 conn.agent.rebuild_system_prompt()
@@ -4412,6 +4488,44 @@ def create_app(
 
     def _active_workspace_for_api() -> str:
         return str(_ws.current())
+
+    def _allowed_remote_workspaces() -> set[str]:
+        allowed: set[str] = set()
+        candidates: list[str] = [_active_workspace_for_api()]
+        for c in list(connections):
+            if getattr(c, "workspace", None):
+                candidates.append(str(c.workspace))
+        for ms in list(managed.sessions.values()):
+            if getattr(ms, "workspace", None):
+                candidates.append(str(ms.workspace))
+        with contextlib.suppress(Exception):
+            for rec in list_sessions(limit=200):
+                if rec.get("workspace"):
+                    candidates.append(str(rec["workspace"]))
+        for raw in candidates:
+            with contextlib.suppress(OSError):
+                allowed.add(os.path.normcase(str(Path(raw).expanduser().resolve())))
+        return allowed
+
+    def _resolve_api_workspace(request: Request | None, workspace: str | None) -> str:
+        raw = (workspace or "").strip()
+        ws = raw or _active_workspace_for_api()
+        if request is not None:
+            remote_origin = str(request.headers.get("x-codelet-remote-origin") or "").strip()
+            if remote_origin and remote_origin != "local":
+                if re.search(r"(?i)quant[-_ ]?trading", ws):
+                    raise HTTPException(status_code=403, detail="Remote access to protected workspace is forbidden")
+                if raw:
+                    try:
+                        norm = os.path.normcase(str(Path(raw).expanduser().resolve()))
+                    except OSError:
+                        raise HTTPException(status_code=403, detail="Invalid workspace path") from None
+                    if norm not in _allowed_remote_workspaces():
+                        raise HTTPException(
+                            status_code=403,
+                            detail="Remote clients may only inspect active or registered workspaces",
+                        )
+        return ws
 
     @app.post("/api/settings/autonomy")
     async def api_save_autonomy_settings(request: Request) -> Any:
@@ -4444,7 +4558,7 @@ def create_app(
         app.state.settings = settings
 
         for conn in list(connections):
-            conn.settings = settings
+            conn.settings["autonomy"] = auto_cfg.to_dict()
             if conn.agent is not None:
                 conn.agent.config.autonomy = AutonomyConfig.from_dict(auto_cfg.to_dict())
                 conn.send({"type": "cockpit", **conn._cockpit_snapshot()})
@@ -4454,22 +4568,22 @@ def create_app(
         return {"ok": True, **_settings_view()}
 
     @app.get("/api/autonomy/rules")
-    def api_list_autonomy_rules(workspace: str | None = None) -> dict[str, Any]:
+    def api_list_autonomy_rules(request: Request, workspace: str | None = None) -> dict[str, Any]:
         from ..autonomy import ApprovalMemory
-        ws = (workspace or "").strip() or _active_workspace_for_api()
+        ws = _resolve_api_workspace(request, workspace)
         return {"ok": True, "workspace": ws, "rules": ApprovalMemory().list_rules(ws)}
 
     @app.delete("/api/autonomy/rules/{rule_id}")
-    def api_delete_autonomy_rule(rule_id: str, workspace: str | None = None) -> Any:
+    def api_delete_autonomy_rule(rule_id: str, request: Request, workspace: str | None = None) -> Any:
         from ..autonomy import ApprovalMemory
-        ws = (workspace or "").strip() or _active_workspace_for_api()
+        ws = _resolve_api_workspace(request, workspace)
         removed = ApprovalMemory().remove_rule(ws, rule_id)
         return {"ok": removed, "workspace": ws, "rules": ApprovalMemory().list_rules(ws)}
 
     @app.get("/api/autonomy/checkpoints")
-    def api_list_autonomy_checkpoints(workspace: str | None = None) -> dict[str, Any]:
+    def api_list_autonomy_checkpoints(request: Request, workspace: str | None = None) -> dict[str, Any]:
         from ..autonomy import CheckpointManager
-        ws = (workspace or "").strip() or _active_workspace_for_api()
+        ws = _resolve_api_workspace(request, workspace)
         return {"ok": True, "workspace": ws, "checkpoints": CheckpointManager().list_checkpoints(ws)}
 
     @app.post("/api/autonomy/checkpoints/rollback")
@@ -4481,7 +4595,7 @@ def create_app(
             return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400)
         if not isinstance(body, dict) or not str(body.get("id") or "").strip():
             return JSONResponse({"ok": False, "error": "Missing checkpoint id"}, status_code=400)
-        ws = str(body.get("workspace") or "").strip() or _active_workspace_for_api()
+        ws = _resolve_api_workspace(request, str(body.get("workspace") or ""))
         cp_id = str(body["id"]).strip()
         ok, msg = await asyncio.to_thread(CheckpointManager().rollback, ws, cp_id)
         if ok:
@@ -4527,8 +4641,8 @@ def create_app(
         }
 
     @app.get("/api/workspace/profile")
-    def api_get_workspace_profile(workspace: str | None = None) -> dict[str, Any]:
-        ws = (workspace or "").strip() or _active_workspace_for_api()
+    def api_get_workspace_profile(request: Request, workspace: str | None = None) -> dict[str, Any]:
+        ws = _resolve_api_workspace(request, workspace)
         st = _load_workspace_state(ws)
         prof = st.get("profile") if isinstance(st.get("profile"), dict) else {}
         return {"ok": True, "workspace": ws, "workspace_name": Path(ws).name, "profile": prof}
@@ -4536,7 +4650,7 @@ def create_app(
     @app.post("/api/workspace/profile")
     async def api_save_workspace_profile(request: Request) -> dict[str, Any]:
         body = await request.json()
-        ws = str(body.get("workspace") or "").strip() or _active_workspace_for_api()
+        ws = _resolve_api_workspace(request, str(body.get("workspace") or ""))
         raw_doms = body.get("extra_allowed_domains")
         if isinstance(raw_doms, str):
             doms = [x.strip().lower() for x in re.split(r"[\s,;]+", raw_doms) if x.strip()]
@@ -4548,7 +4662,9 @@ def create_app(
         if sbx_mode not in ("", "workspace-write", "read-only", "off"):
             sbx_mode = ""
         sv_cap = str(body.get("supervisor_level_cap") or "").strip().lower()
-        if sv_cap not in ("", "off", "conservative", "balanced", "aggressive"):
+        if sv_cap == "aggressive":
+            sv_cap = "autonomous"
+        if sv_cap not in ("", "off", "conservative", "balanced", "autonomous"):
             sv_cap = ""
         tool_preset = str(body.get("tool_preset") or "").strip().lower()
         if tool_preset not in ("", "full", "coding-minimal", "read-only"):
@@ -4729,7 +4845,7 @@ def create_app(
         settings.update(fresh)
         app.state.settings = settings
         for conn in list(connections):
-            conn.settings = settings
+            conn.settings["autonomy"] = auto_cfg.to_dict()
             if conn.agent is not None:
                 conn.agent.config.autonomy = AutonomyConfig.from_dict(auto_cfg.to_dict())
         return {"ok": True, "watcher": rule, "watchers": auto_cfg.watchers}
@@ -4749,7 +4865,7 @@ def create_app(
         settings.update(fresh)
         app.state.settings = settings
         for conn in list(connections):
-            conn.settings = settings
+            conn.settings["autonomy"] = auto_cfg.to_dict()
             if conn.agent is not None:
                 conn.agent.config.autonomy = AutonomyConfig.from_dict(auto_cfg.to_dict())
         return {"ok": True, "watchers": auto_cfg.watchers}
@@ -4795,16 +4911,22 @@ def create_app(
             feats = dict(prev["features"])
             feats.update(body["features"])
             merged["features"] = feats
-        # Preserve existing custom API key when left blank in the form.
+        # Store custom API key in encrypted SecretStore (never persist plaintext to settings.json).
+        from ..secret_store import default_store
+        store = default_store()
         raw_key = body.get("api_key")
         if isinstance(raw_key, str) and raw_key.strip():
-            merged["api_key"] = raw_key.strip()
+            store.set("decision_model.api_key", raw_key.strip())
         elif body.get("clear_api_key"):
-            merged["api_key"] = ""
-        else:
-            merged["api_key"] = prev.get("api_key", "")
+            store.delete("decision_model.api_key")
+        elif prev.get("api_key"):
+            # Migrate any legacy plaintext key into SecretStore on save.
+            with contextlib.suppress(Exception):
+                store.set("decision_model.api_key", str(prev["api_key"]).strip())
+        merged["api_key"] = ""
 
         normalized = normalize_decision_config(merged)
+        normalized["api_key"] = ""
         user_raw["decision_model"] = normalized
         _write_user_settings_raw(user_raw)
         fresh = load_settings(user_path=_user_settings_file())
@@ -6095,7 +6217,7 @@ def create_app(
         limit: int = 60,
         workspace: str | None = None,
     ) -> dict[str, Any]:
-        ws = (workspace or "").strip() or _active_workspace_for_api()
+        ws = _resolve_api_workspace(request, workspace)
         root = Path(ws).expanduser().resolve()
         if not root.is_dir():
             return {"ok": True, "workspace": str(root), "files": [], "total": 0}
@@ -6599,11 +6721,13 @@ def create_app(
         clean_headers: dict[str, str] = {}
         for k, v in (headers or {}).items():
             kl = str(k).lower()
-            if kl in ("host", "cookie", "x-codelet-token", "content-length"):
+            if kl in ("host", "cookie", "x-codelet-token", "x-codelet-remote-origin", "content-length"):
                 continue
             clean_headers[str(k)] = str(v)
         if token:
             clean_headers["x-codelet-token"] = token
+        if origin != "local":
+            clean_headers["x-codelet-remote-origin"] = origin
 
         target_url = "/" + str(path or "").lstrip("/")
         if query:

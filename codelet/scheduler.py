@@ -280,20 +280,23 @@ class UserScheduler:
 
     def load(self) -> None:
         with self._lock:
-            self._jobs.clear()
             if not self.path.is_file():
+                self._jobs.clear()
                 return
             try:
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
+                # Preserve existing in-memory jobs on transient read/parse failure.
                 return
             items = raw.get("jobs") if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
             now = datetime.now()
+            loaded: dict[str, ScheduleJob] = {}
             for entry in items or []:
                 job = ScheduleJob.from_dict(entry)
                 if job is not None:
                     job.next_run_at = job.compute_next_run(now)
-                    self._jobs[job.id] = job
+                    loaded[job.id] = job
+            self._jobs = loaded
 
     def save(self) -> None:
         with self._lock:
@@ -519,20 +522,20 @@ def sync_windows_wake_task(enabled: bool, exe_path: str | None = None) -> dict[s
         # Exit code 1 when task doesn't exist is fine on disable.
         return {"ok": True, "removed": res.returncode == 0}
 
-    target = (exe_path or "").strip()
+    target = (exe_path or "").strip() or os.environ.get("CODELET_DESKTOP_EXE", "").strip()
     if not target:
-        # Best-effort detect packaged codelet.exe
+        # Best-effort detect packaged codelet.exe (including from resources/backend/codelet-backend/codelet-backend.exe)
         cand = Path(sys.executable)
+        probes: list[Path] = []
         if cand.name.lower() == "codelet.exe":
-            target = str(cand)
-        else:
-            for probe in (
-                Path(r"D:\codelet-install\codelet.exe"),
-                Path.home() / "AppData" / "Local" / "Programs" / "codelet" / "codelet.exe",
-            ):
-                if probe.is_file():
-                    target = str(probe)
-                    break
+            probes.append(cand)
+        if len(cand.parents) >= 4:
+            probes.append(cand.parents[3] / "codelet.exe")
+        probes.append(Path.home() / "AppData" / "Local" / "Programs" / "codelet" / "codelet.exe")
+        for probe in probes:
+            if probe.is_file():
+                target = str(probe)
+                break
     if not target or not Path(target).is_file():
         return {"ok": False, "error": "未找到 codelet.exe 安装路径，请先安装桌面版或在桌面端内开启。"}
 

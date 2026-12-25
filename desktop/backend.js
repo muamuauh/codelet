@@ -144,6 +144,7 @@ class BackendManager {
       PYTHONUTF8: "1",
       PYTHONIOENCODING: "utf-8",
       CODELET_DESKTOP_TOKEN: this.token,
+      ...(this.packaged ? { CODELET_DESKTOP_EXE: process.execPath } : {}),
     };
 
     const child = spawn(exe, args, {

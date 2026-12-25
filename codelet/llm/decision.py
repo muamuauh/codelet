@@ -23,8 +23,6 @@ DEFAULT_DECISION_FEATURES: dict[str, bool] = {
     "intent_router": True,
     "dynamic_effort": True,
     "safe_readonly_bash": True,
-    "auto_continue_guard": False,
-    "memory_filter": False,
 }
 
 DEFAULT_DECISION_CONFIG: dict[str, Any] = {
@@ -85,7 +83,15 @@ def resolve_decision_credentials(
     cfg = normalize_decision_config(decision_cfg)
     if cfg["source"] == "custom":
         base = cfg["base_url"] or "https://api.typesafe.ai/v1"
-        key = cfg["api_key"] or os.environ.get("TYPESAFE_API_KEY", "").strip()
+        key = cfg["api_key"]
+        if not key:
+            try:
+                from ..secret_store import default_store
+                key = (default_store().get("decision_model.api_key") or "").strip()
+            except Exception:
+                key = ""
+        if not key:
+            key = os.environ.get("TYPESAFE_API_KEY", "").strip()
         return base, key
 
     data = settings_data if isinstance(settings_data, dict) else {}

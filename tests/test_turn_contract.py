@@ -41,7 +41,9 @@ def test_browser_contract_and_live_replay(managed, monkeypatch):
                             last_turn_cost_usd=0.12, last_cost_limit_hit=True)
     sink._emit(turn_done(agent, cancelled=False, failed=False))
     assert sink.turn_events == []
-    assert [queue.get_nowait() for _ in frames] == frames
+    emitted = [queue.get_nowait() for _ in frames]
+    assert [f.get("seq") for f in emitted] == list(range(1, len(frames) + 1))
+    assert [{k: v for k, v in f.items() if k != "seq"} for f in emitted] == frames
     assert queue.empty()
 
 
