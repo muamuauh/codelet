@@ -80,8 +80,8 @@ _PLAN_APPROVE_INLINE = re.compile(
     r"\b(?:proceed with|begin|start)\s+implementing\s+(?:the\s+)?plan\b",
     _I)
 _PLAN = re.compile(
-    r"方案|计划|规划|思路|步骤|先别改|先不要改|不要改代码|别改代码|别动代码|先别动|先不要动|先不要实现|先别实现|设计一下|设计下|怎么设计|"
-    r"不用改|不需要改|不写代码|先不写|利弊|优缺点|权衡|评估一下|想想怎么|想一想怎么|下一步|"
+    r"方案|计划|规划|先别改|先不要改|不要改代码|别改代码|别动代码|先别动|先不要动|先不要实现|先别实现|设计一下|设计下|怎么设计|"
+    r"不用改|不需要改|不写代码|先不写|利弊|优缺点|权衡|评估一下|想想怎么|想一想怎么|"
     r"\btradeoffs?\b|pros and cons|options for|\boutline\b|\bsketch\b|"
     r"\bplan\b|\bdesign\b|\bapproach\b|\bproposal\b|\bstrategy\b|how should (we|i)\b|"
     r"don'?t (change|implement|edit|touch|write)|before (changing|implementing|you change)|no code (yet|changes)",
@@ -179,6 +179,11 @@ NOTES = {
     ),
     "question": "Routed as a question: answer it. Tools that change files are off for this "
                 "turn; if a proper answer needs a change, describe it and ask the user to confirm.",
+    "plan_soft": (
+        "Advisory: the user appears to be asking for a design, plan, or options. "
+        "Inspect with read-only tools and present the plan (or call `enter_plan_mode` / "
+        "`exit_plan_mode`) without modifying source files unless the user explicitly asked for changes."
+    ),
     "plan": "Routed as a planning request: inspect with read-only tools and present the plan "
             "(or call `exit_plan_mode` for interactive approval). Tools that change files are off "
             "for this turn.",
@@ -215,11 +220,18 @@ def llm_classify(client: Any, model: str, text: str, telemetry: Any = None) -> s
     return next((w for w in words if w in LABELS), None)
 
 
-def policy_for(label: str | None, *, strict_question: bool = False) -> TurnPolicy | None:
+def policy_for(
+    label: str | None,
+    *,
+    strict_question: bool = False,
+    explicit_no_edit: bool = True,
+) -> TurnPolicy | None:
     if label is None or label == "unclear":
         return None
     if label == "question" and not strict_question:
         return TurnPolicy(label="question", read_only=False, note=NOTES["question_soft"])
+    if label == "plan" and not explicit_no_edit and not strict_question:
+        return TurnPolicy(label="plan", read_only=False, note=NOTES["plan_soft"])
     restricted = STRICT_RESTRICTED if strict_question else RESTRICTED
     return TurnPolicy(label=label, read_only=label in restricted, note=NOTES.get(label, ""))
 
@@ -376,8 +388,9 @@ class RouterPlugin:
                     label = None        # a failed classifier leaves the turn unrouted
             if label == "unclear":
                 label = None
-            last["label"] = label
-            return policy_for(label, strict_question=strict_question)
+            explicit_no_edit = bool(_NO_EDIT.search(text))
+            last["label"] = label if (label != "plan" or explicit_no_edit or strict_question) else None
+            return policy_for(label, strict_question=strict_question, explicit_no_edit=explicit_no_edit)
 
         ctx.on_turn(decide)
 

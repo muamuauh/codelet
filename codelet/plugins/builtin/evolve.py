@@ -115,45 +115,36 @@ PLUGIN = _Plugin()
 '''
 
 PROMPT_SECTION = (
-    "## Self-evolution — you can build your own tools\n\n"
-    "A **`create_tool`** meta-tool lets you add a new capability to yourself when no "
-    "existing tool fits and the need is reusable or awkward to script inline. Prefer "
-    "your built-in tools and `bash` for one-offs; reach for `create_tool` when you "
-    "catch yourself re-deriving the same non-trivial logic, or when a clean, named "
-    "capability would make the rest of the task tractable.\n\n"
-    "How it works: you supply `name`, `description`, a JSON-schema `parameters` object, "
-    "and a Python `code` body. The body runs with `params` (a dict matching your "
-    "schema) in scope and should `return` a string (or a ToolResult). codelet writes "
-    "it to a plugin file and activates it immediately — the new tool is callable on "
-    "your next turn and persists for future sessions. Keep each tool small and "
-    "single-purpose; put `import`s at the top of the body; validate inputs and return a "
-    "clear error string on bad input. After creating a tool, call it to finish the task.\n\n"
-    "For a whole **plugin** (panels, scheduled/background jobs, chat notifications, waking "
-    "the agent, settings forms, renaming/re-theming the app) use **`create_plugin_pack`**, "
-    "and load the `plugin-creator` skill first: it is the complete PluginContext API "
-    "reference. Do not go looking for codelet's Python source -- the desktop build "
-    "ships only compiled code, so that skill is the source of truth. To check the running "
-    "codelet (API version, a plugin's effective config, what got registered), call the "
-    "read-only `plugin_info` tool instead of writing probe plugins.\n\n"
-    "### Procedural skills (`skill_manage`) & conversational review (`evolve_audit`)\n\n"
-    "Use **`skill_manage`** (`list`/`read`/`create`/`patch`/`delete`) to capture or refine "
-    "reusable multi-step SOP workflows as `SKILL.md` files (project `.codelet/skills/` or user "
-    "`~/.codelet/skills/`) without creating a full plugin. Keep short single-rule lessons in "
-    "`experience` and multi-step procedures in `skill_manage`.\n\n"
-    "When the user asks in natural language to review/audit recent conversations, reflect on "
-    "failures, analyze prompt cache hit rate/cost efficiency, check memory/experience bloat, "
-    "or self-evolve (e.g. \"复盘最近的对话并自进化\", \"audit recent sessions\", \"分析最近缓存命中率\"), "
-    "**call the read-only `evolve_audit` tool directly** (`action='reflect'` for a full reflection "
-    "brief + cache analysis + hygiene check, `'audit'` for metrics + cache + hygiene, `'cache'` "
-    "for dedicated prompt cache hit-rate & miss-attribution analysis, `'hygiene'` for memory/experience "
-    "GC only, or `'status'` for current inventory). NEVER ask the user to manually run `/evolve audit` "
-    "or `/evolve reflect` in chat. Treat **improving prompt cache hit rate** (eliminating `system`/`tools` "
-    "prefix drift, curbing bulky tool outputs that trigger premature compactions, and avoiding "
-    "cache-breaking workflows) as a first-class self-evolution goal alongside error reduction. After "
-    "analyzing the evidence, if the user asked to evolve and the current turn allows writes, "
-    "directly record high-signal, non-duplicate INV/DOM lessons via `experience(action='record', ...)`, "
-    "archive stale/duplicate cards via `experience(action='archive', ...)`, create/patch SOPs via "
-    "`skill_manage`, or build a reusable tool via `create_tool` when warranted."
+    "## Self-evolution (on-demand)\n\n"
+    "Use `experience` for short single-rule lessons; for tool/plugin creation, "
+    "SOP skills, or session/cache self-evolution reviews, load the `self-evolve` "
+    "skill and activate deferred tools (`evolve_audit`, `skill_manage`, `create_tool`, "
+    "`create_plugin_pack`, `plugin_info`) via `tool_search`."
+)
+
+_SELF_EVOLVE_SKILL_BODY = (
+    "# Self-Evolution & Session Audit Guide\n\n"
+    "Activate the needed deferred tools first via `tool_search`:\n"
+    "- **`create_tool`**: build a small, single-purpose Python tool when you catch yourself "
+    "re-deriving non-trivial reusable logic. Supply `name`, `description`, JSON-schema `parameters`, "
+    "and a Python `code` body that reads `params` and returns a string or `ToolResult`. "
+    "Put `import`s at the top of the body and validate inputs; call the tool once created.\n"
+    "- **`create_plugin_pack`**: build a full plugin (panels, scheduled/background jobs, chat "
+    "notifications, settings forms, theming). Load the `plugin-creator` skill first as the "
+    "authoritative PluginContext API reference. Use read-only `plugin_info` to inspect the "
+    "running codelet instead of writing probe plugins.\n"
+    "- **`skill_manage`** (`list`/`read`/`create`/`patch`/`delete`): capture or refine reusable "
+    "multi-step SOP workflows as `SKILL.md` files (project `.codelet/skills/` or user `~/.codelet/skills/`). "
+    "Keep short single-rule lessons in `experience` and multi-step procedures in `skill_manage`.\n"
+    "- **`evolve_audit`**: when the user asks to review/audit recent conversations, reflect on "
+    "failures, analyze prompt cache hit rate/cost efficiency, check memory/experience bloat, or "
+    "self-evolve, call `evolve_audit` directly (`action='reflect'`, `'audit'`, `'cache'`, "
+    "`'hygiene'`, or `'status'`). Never ask the user to manually run `/evolve audit` or `/evolve reflect`. "
+    "Treat improving prompt cache hit rate (eliminating prefix drift and bulky tool outputs) as a "
+    "first-class goal alongside error reduction. If writes are allowed and evolution was requested, "
+    "record high-signal non-duplicate INV/DOM lessons via `experience(action='record', ...)`, archive "
+    "stale/duplicate cards via `experience(action='archive', ...)`, update SOPs via `skill_manage`, "
+    "or build a reusable tool via `create_tool` when warranted."
 )
 
 
@@ -669,6 +660,8 @@ class CreatePluginPackTool(Tool):
 
 class ExperienceTool(Tool):
     """Structured, evidence-backed experience library tool (index / view / record / delete)."""
+
+    confirm_in_ask = True
 
     def __init__(self, library: ExperienceLibrary) -> None:
         self._lib = library
@@ -1318,6 +1311,14 @@ class EvolvePlugin:
         ctx.register_tool(ExperienceTool(library))
         ctx.register_tool(SkillManageTool(ctx.host))
         ctx.register_tool(EvolveAuditTool(evolved_dir, library))
+        ctx.register_skill(
+            name="self-evolve",
+            description="Self-evolution, session/cache audit, skill management, and tool/plugin creation workflow",
+            category="evolve",
+            triggers=("evolve", "self-evolve", "audit", "reflect", "create_tool", "skill_manage", "复盘", "自进化"),
+            allowed_tools=("evolve_audit", "experience", "skill_manage", "create_tool", "create_plugin_pack", "plugin_info"),
+            body=_SELF_EVOLVE_SKILL_BODY,
+        )
         ctx.add_system_prompt_section(PROMPT_SECTION)
         exp_section = library.render_prompt_section(max_chars=min(3200, index_max // 3))
         if exp_section:

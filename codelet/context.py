@@ -1116,20 +1116,35 @@ async def _summarize(client: "LLMClient", middle: list[dict[str, Any]], config: 
 
 
 def load_project_instructions(project_dir: str | Path | None = None, *, max_chars: int = 20_000) -> str:
-    """Load CLAUDE.md from the project root (if present), capped to prevent prompt bloat."""
+    """Load CLAUDE.md and/or AGENTS.md from the project root (if present), capped to prevent prompt bloat."""
     if project_dir is None:
         project_dir = _ws.current()
     else:
         project_dir = Path(project_dir)
 
-    claude_md = project_dir / "CLAUDE.md"
-    if claude_md.exists() and claude_md.is_file():
-        text = claude_md.read_text(errors="replace").strip()
-        if max_chars > 0 and len(text) > max_chars:
-            omitted = len(text) - max_chars
-            return (
-                text[:max_chars].rstrip()
-                + f"\n\n[... {omitted} chars of CLAUDE.md omitted; use read_file on `{claude_md}` for full instructions ...]"
-            )
-        return text
-    return ""
+    found: list[tuple[str, Path, str]] = []
+    seen_texts: set[str] = set()
+    for fname in ("CLAUDE.md", "AGENTS.md"):
+        fpath = project_dir / fname
+        if fpath.exists() and fpath.is_file():
+            content = fpath.read_text(encoding="utf-8", errors="replace").strip()
+            if content and content not in seen_texts:
+                seen_texts.add(content)
+                found.append((fname, fpath, content))
+
+    if not found:
+        return ""
+    if len(found) == 1:
+        fname, fpath, text = found[0]
+    else:
+        fname = " + ".join(item[0] for item in found)
+        fpath = found[0][1]
+        text = "\n\n".join(f"### {name}\n\n{body}" for name, _, body in found)
+
+    if max_chars > 0 and len(text) > max_chars:
+        omitted = len(text) - max_chars
+        return (
+            text[:max_chars].rstrip()
+            + f"\n\n[... {omitted} chars of {fname} omitted; use read_file on `{fpath}` for full instructions ...]"
+        )
+    return text

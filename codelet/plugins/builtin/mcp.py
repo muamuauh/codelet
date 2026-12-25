@@ -468,6 +468,12 @@ class MCPPlugin:
 
         def _dispose() -> None:
             disposed.set()
+            with reg_lock:
+                reg = getattr(ctx, "_registry", None)
+                if reg is not None:
+                    for tname in list(runtime.registered_tools):
+                        reg.unregister(tname)
+                runtime.registered_tools.clear()
             runtime.close_all()
 
         ctx.on_dispose(_dispose)
@@ -485,10 +491,15 @@ class MCPPlugin:
                     if disposed.is_set():
                         cl.close()
                         return False
+                    applied = getattr(ctx.host, "_applied_plugins", None) if ctx.host is not None else None
                     for tspec in tools:
                         proxy = MCPProxyTool(cl, tspec)
                         ctx.register_tool(proxy)
                         runtime.registered_tools.append(proxy.name)
+                        if applied is not None and hasattr(applied, "register_late_tool"):
+                            applied.register_late_tool("mcp", proxy.name)
+                        if ctx.host is not None and isinstance(getattr(ctx.host, "_tool_origins", None), dict):
+                            ctx.host._tool_origins[proxy.name] = "mcp"
                 return True
             except Exception as exc:
                 cl.connecting = False
@@ -532,12 +543,16 @@ class MCPPlugin:
                 if disposed.is_set():
                     return
                 if any_added and ctx.host is not None:
-                    rebuild = getattr(ctx.host, "rebuild_system_prompt", None)
-                    if callable(rebuild):
-                        try:
-                            rebuild()
-                        except Exception:
-                            pass
+                    # Only rebuild system prompt when no conversation history exists yet;
+                    # mutating system prompt mid-session would invalidate the active KV cache.
+                    host_msgs = getattr(getattr(ctx.host, "context", None), "messages", None)
+                    if not host_msgs:
+                        rebuild = getattr(ctx.host, "rebuild_system_prompt", None)
+                        if callable(rebuild):
+                            try:
+                                rebuild()
+                            except Exception:
+                                pass
                 try:
                     ctx.refresh_panel("mcp-servers")
                 except Exception:

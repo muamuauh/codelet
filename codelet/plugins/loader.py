@@ -418,6 +418,19 @@ class AppliedPlugins:
                     _warn(f"plugin '{name}' app scope failed to start: {exc}")
         return handle
 
+    def register_late_tool(self, plugin_name: str, tool_name: str) -> None:
+        """Record a tool registered asynchronously after `setup()` returned (e.g.
+        background HTTP MCP handshake) so `unmount()` cleans it up reliably."""
+        handle = self.handles.get(plugin_name)
+        if handle is None or not handle.active:
+            return
+        if tool_name not in handle.tools:
+            handle.tools.append(tool_name)
+        self.tool_origins[tool_name] = plugin_name
+        det = self.details.get(plugin_name)
+        if isinstance(det, dict) and isinstance(det.get("tools"), list) and tool_name not in det["tools"]:
+            det["tools"].append(tool_name)
+
     def unmount(self, name: str, registry: ToolRegistry) -> list[str]:
         """Unmount `name` and cascade-unmount any active plugins that depend on it.
 

@@ -213,9 +213,6 @@ class RagPlugin:
             ),
         )
         ctx.register_command("rag", self._cmd)
-        ctx.add_system_prompt_section(
-            "Prefer `search_docs` (BM25 workspace retrieval) before reading whole files."
-        )
         if bool(self._cfg.get("inject", False)):
             ctx.on_user_prompt(self._inject)
 

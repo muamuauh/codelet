@@ -48,7 +48,7 @@ You have access to the following tools:
    `web_fetch` when extracting targeted facts/links from long web pages.
 9. Keep tool outputs lean to preserve context: use `read_file` (with `offset`/`limit`
    for large files), `grep`, and `glob` instead of dumping entire files via `bash`,
-   and filter verbose shell outputs (e.g. `-q`, `--stat`, `Select-Object -First/-Last`).
+   and filter verbose shell outputs with native flags (e.g. `-q`, `--stat`, `-n 20`).
 10. Batch independent tool calls and consolidate probes: every response costs a full
    model round-trip, while tool calls issued together in ONE response run in parallel.
    When you already know several files to read, patterns to search, or edits to make
@@ -122,7 +122,10 @@ def environment_section(cwd: str | Path | None = None, shell: str | None = None)
                  "`$env:NAME = 'v'; cmd` instead of `NAME=v cmd`, here-strings `@'...'@` "
                  "instead of heredocs, `& 'C:\\path with spaces\\x.exe'` to run a quoted path. "
                  "`&&` and `||` work. `ls` / `cat` / `rm` are aliases "
-                 "for cmdlets and do not take POSIX flags (`ls -la` fails). Prefer the "
+                 "for cmdlets and do not take POSIX flags (`ls -la` fails). "
+                 "Inside the Windows sandbox, avoid piping native executables (`git`, `python`, `netstat`) "
+                 "into PowerShell cmdlets (`| Select-Object`) — .NET named pipes can fail with Access Denied; "
+                 "use native CLI flags (`git log -n 20`, `--stat`) or Python instead. Prefer the "
                  "read_file / glob / grep tools for inspecting files."),
         "cmd": ("Windows. The `bash` tool runs commands through **cmd.exe**, not bash: "
                 "POSIX-only syntax fails -- `[ ... ]` tests, heredocs (`<<EOF`), "

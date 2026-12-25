@@ -194,8 +194,8 @@ def test_continue_beats_unclear_decision_client_and_injects_policy_reset(tmp_pat
     agent.decision_client = _AlwaysUnclearDC()
     agent.todos = [{"content": "Step 0", "status": "in_progress"}]
 
-    # Turn 1: planning / read-only
-    agent.run("给我一个排查方案")
+    # Turn 1: explicit no-edit planning turn -> hard read-only lock
+    agent.run("先别改代码，给我一个排查方案")
     assert agent._turn is not None and agent._turn.read_only
     assert not (tmp_path / "blocked.py").exists()
 
@@ -233,7 +233,7 @@ def test_decision_classify_receives_conversation_context_hint(tmp_path, monkeypa
 
     agent.decision_client = _RecordingDC()
     agent.todos = [{"content": "Step 0", "status": "pending"}]
-    agent.run("给我一个排查方案")
+    agent.run("先别改代码，给我一个排查方案")
     client.script = [_write("go.py")]
     agent.run("冲吧")
     assert len(seen_states) == 1
