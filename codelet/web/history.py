@@ -6,7 +6,8 @@ import re
 from datetime import datetime
 from typing import Any, Callable, Iterator
 
-from ..persistence.history import describe
+from ..persistence.history import INTERNAL_DIRECTIVE_RE as _INTERNAL_DIRECTIVE_RE
+from ..persistence.history import describe, strip_internal_notes as _strip_internal_notes
 
 
 def _stringify_tool_result_content(content: Any) -> str:
@@ -27,10 +28,6 @@ def _stringify_tool_result_content(content: Any) -> str:
     return str(content)
 
 
-_INTERNAL_DIRECTIVE_RE = re.compile(
-    r"\s*<(?:turn_note|turn_policy_reset|mode_change|max_tokens_recovery)\b[^>]*>.*?</(?:turn_note|turn_policy_reset|mode_change|max_tokens_recovery)>\s*",
-    re.S,
-)
 _SUMMARY_TAG_RE = re.compile(r"</?conversation_summary>")
 _PREVIEW_PREFIX_TAG_RE = re.compile(r"^(?:\[[^\]\n]{1,64}\](?!\()\s*)+")
 _PREVIEW_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
@@ -233,12 +230,6 @@ def _group_transcript_buckets(
                 if prev:
                     cur["preview"] = prev
     return buckets
-
-
-def _strip_internal_notes(text: str) -> str:
-    """Drop loop-internal annotations (`<turn_note>`, `<mode_change>`, `<turn_policy_reset>`,
-    `<max_tokens_recovery>`) from user text shown in the UI."""
-    return _INTERNAL_DIRECTIVE_RE.sub("\n", text).strip()
 
 
 def _summary_display_text(content: str) -> str:
@@ -553,4 +544,13 @@ class HistoryView:
         rendered = iter(self.render(take(self.messages, disk[0]),
                                     message_timestamps=take(self.times, disk[1]),
                                     message_costs=take(self.costs, disk[2]), tool_timestamps=self.tools))
-        return [next(rendered) if "start" in row else row for row in selected]
+        out: list[dict] = []
+        for row in selected:
+            if "start" in row:
+                item = next(rendered, None)
+                if item is not None:
+                    out.append(item)
+            else:
+                out.append(row)
+        out.extend(rendered)
+        return out

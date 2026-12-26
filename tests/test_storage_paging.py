@@ -248,3 +248,40 @@ def test_history_view_archive_before_late_compaction_and_notes_order(tmp_path):
     assert "dec 03 question" in texts
     assert "dec 09 question" in texts
     assert texts.index("dec 03 question") < texts.index("dec 06 preflight") < texts.index("dec 09 question")
+
+
+def test_history_view_filters_mode_change_without_stopiteration(tmp_path):
+    """Sessions containing `<mode_change>` directives in live or archived JSONL
+    (including stale v2 .idx caches) must slice cleanly without StopIteration."""
+    a = agent(tmp_path)
+    ctx = a.context
+    archive = tmp_path / "sess.history.jsonl"
+    rows = [
+        {"ts": 100.0, "cost": 0.0, "msg": {"role": "user", "content": "start task"}},
+        {"ts": 101.0, "cost": 0.01, "msg": {"role": "assistant", "content": [{"type": "text", "text": "step 1"}]}},
+        {"ts": 102.0, "cost": 0.0, "msg": {"role": "user", "content": "<mode_change>\nPermission mode is now **AUTO**.\n</mode_change>"}},
+        {"ts": 103.0, "cost": 0.02, "msg": {"role": "assistant", "content": [{"type": "text", "text": "step 2"}]}},
+    ]
+    archive.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf8")
+    # Write a stale v2 .idx cache where <mode_change> was mistakenly indexed as "user"
+    st = archive.stat()
+    archive.with_suffix(".idx").write_text(json.dumps({
+        "version": 2, "size": st.st_size, "mtime": st.st_mtime_ns,
+        "entries": [[0, 100.0, "user", "start task"], [1, 101.0, "assistant", "step 1"],
+                    [2, 102.0, "user", "<mode_change>"], [3, 103.0, "assistant", "step 2"]],
+    }), encoding="utf8")
+
+    ctx._disk_archive = ArchiveIndex.open(archive)
+    ctx.messages = [
+        {"role": "user", "content": "<mode_change>Permission mode is now **PLAN**.</mode_change>"},
+        {"role": "user", "content": "follow up"},
+        {"role": "assistant", "content": "done"},
+    ]
+    ctx.message_timestamps = [200.0, 201.0, 202.0]
+    ctx.message_costs = [0.0, 0.0, 0.01]
+
+    view = HistoryView(ctx, _transcript, _merge_notes)
+    sliced = view[0:len(view)]
+    roles = [m["role"] for m in sliced]
+    assert roles == ["user", "assistant", "user", "assistant"]
+    assert all("<mode_change>" not in (m.get("text") or "") for m in sliced)

@@ -2,9 +2,21 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+INTERNAL_DIRECTIVE_RE = re.compile(
+    r"\s*<(?:turn_note|turn_policy_reset|mode_change|max_tokens_recovery)\b[^>]*>.*?</(?:turn_note|turn_policy_reset|mode_change|max_tokens_recovery)>\s*",
+    re.S,
+)
+
+
+def strip_internal_notes(text: str) -> str:
+    """Drop loop-internal annotations (`<turn_note>`, `<mode_change>`,
+    `<turn_policy_reset>`, `<max_tokens_recovery>`) from user text."""
+    return INTERNAL_DIRECTIVE_RE.sub("\n", text).strip()
 
 
 def describe(message: dict[str, Any]) -> tuple[str, str]:
@@ -17,15 +29,23 @@ def describe(message: dict[str, Any]) -> tuple[str, str]:
                 return "compaction", ""
             if value.startswith("<auto_continue>"):
                 return "auto_continue", ""
+            cleaned = strip_internal_notes(value)
+            if not cleaned and value.strip():
+                return "skip", ""
+            return "user", cleaned[:96]
         return role or "other", value[:96]
     blocks = [b for b in value or [] if isinstance(b, dict)]
-    text = "".join(str(b["text"])[:96] for b in blocks if b.get("type") == "text" and b.get("text"))[:96]
+    raw_text = "".join(str(b["text"]) for b in blocks if b.get("type") == "text" and b.get("text"))
     if role == "user":
         has_result = any(b.get("type") == "tool_result" for b in blocks)
         has_image = any(b.get("type") == "image" for b in blocks)
-        if text or has_image:
-            return ("user_result" if has_result else "user"), (text or "[image]")
-        return ("skip" if has_result else "reset"), ""
+        cleaned = strip_internal_notes(raw_text)
+        if cleaned or has_image:
+            return ("user_result" if has_result else "user"), (cleaned[:96] or "[image]")
+        if has_result or raw_text:
+            return "skip", ""
+        return "reset", ""
+    text = raw_text[:96]
     if role == "assistant":
         if any(b.get("type") == "tool_use" for b in blocks):
             return "assistant", ""
@@ -53,7 +73,7 @@ class ArchiveIndex:
         if previous is None:
             try:
                 data = json.loads(cache.read_bytes())
-                if (data["version"] == 2 and data["size"] == size and data["mtime"] == mtime
+                if (data["version"] == 3 and data["size"] == size and data["mtime"] == mtime
                         and all(isinstance(pos, int) and 0 <= pos < size and isinstance(ts, (int, float))
                                 and isinstance(role, str) and isinstance(text, str)
                                 for pos, ts, role, text in data["entries"])):
@@ -76,7 +96,7 @@ class ArchiveIndex:
                 except (ValueError, TypeError):
                     continue
         try:
-            _write_atomic(cache, dict(version=2, size=size, mtime=mtime, entries=entries))
+            _write_atomic(cache, dict(version=3, size=size, mtime=mtime, entries=entries))
         except OSError:
             pass  # a read-only archive can still be paged
         return cls(path, size, mtime, entries)
