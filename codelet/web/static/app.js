@@ -5692,6 +5692,7 @@ function openCmdPalette() {
   $("cmd-input").focus();
 }
 $("cmd-palette-btn").addEventListener("click", openCmdPalette);
+$("chat-search-btn")?.addEventListener("click", () => { if (typeof openChatSearch === "function") openChatSearch(); });
 $("composer-telemetry")?.addEventListener("click", (e) => {
   e.stopPropagation();
   $("ctx-pill")?.click();
@@ -6379,30 +6380,32 @@ function appendTransientNote(node) {
 
 function renderHistoryModeBar({ bucketCount = null } = {}) {
   const host = typeof $ === "function" ? $("hist-mode-bar") : null;
-  const statEl = typeof $ === "function" ? $("top-hist-stat") : null;
+  const searchBtn = typeof $ === "function" ? $("chat-search-btn") : null;
   if (!host) return;
   const total = historySessionMeta.totalMessages || 0;
   const isBucketed = historyViewMode === "day" || historyViewMode === "week";
+  if (searchBtn) {
+    searchBtn.classList.toggle("hidden", !activeSession || total <= 0);
+  }
   if (
     !activeSession
     || (total <= 0 && !historySessionMeta.isManaged)
     || (!historySessionMeta.isManaged && !isBucketed && !historySessionMeta.multiDay && total <= 20)
   ) {
     host.classList.add("hidden");
-    if (statEl) statEl.classList.add("hidden");
     return;
   }
 
-  let statText = "";
+  let metaText = "";
   let popCountText = "";
   if (historyViewMode === "day" && bucketCount != null) {
-    statText = currentLang === "en" ? `· ${bucketCount}d · ${total}` : `· ${bucketCount} 天 · ${total} 条`;
+    metaText = currentLang === "en" ? `· ${bucketCount}d ${total}` : `· ${bucketCount} 天 ${total} 条`;
     popCountText = currentLang === "en" ? `${bucketCount}d / ${total}` : `${bucketCount} 天 / ${total} 条`;
   } else if (historyViewMode === "week" && bucketCount != null) {
-    statText = currentLang === "en" ? `· ${bucketCount}w · ${total}` : `· ${bucketCount} 周 · ${total} 条`;
+    metaText = currentLang === "en" ? `· ${bucketCount}w ${total}` : `· ${bucketCount} 周 ${total} 条`;
     popCountText = currentLang === "en" ? `${bucketCount}w / ${total}` : `${bucketCount} 周 / ${total} 条`;
   } else {
-    statText = currentLang === "en" ? `· ${total} items` : `· ${total} 条`;
+    metaText = currentLang === "en" ? `· ${total}` : `· ${total} 条`;
     popCountText = currentLang === "en" ? `${total} items` : `共 ${total} 条`;
   }
 
@@ -6413,10 +6416,6 @@ function renderHistoryModeBar({ bucketCount = null } = {}) {
   };
 
   host.classList.remove("hidden");
-  if (statEl) {
-    statEl.textContent = statText;
-    statEl.classList.remove("hidden");
-  }
 
   let wrap = host.querySelector(".hist-view-wrap");
   if (!wrap) {
@@ -6429,8 +6428,8 @@ function renderHistoryModeBar({ bucketCount = null } = {}) {
     trigger.setAttribute("aria-expanded", "false");
     trigger.title = currentLang === "en" ? "History grouping & folding" : "历史分组与展开设置";
     trigger.innerHTML =
-      `<svg class="ic" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>` +
       `<span class="top-hist-mode-lbl"></span>` +
+      `<span class="top-hist-meta"></span>` +
       `<svg class="ic chev-sm" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>`;
 
     const pop = el("div", "hist-view-pop hidden");
@@ -6481,18 +6480,6 @@ function renderHistoryModeBar({ bucketCount = null } = {}) {
     };
     pop.appendChild(collapseBtn);
 
-    const searchItem = el("button", "hist-pop-item");
-    searchItem.type = "button";
-    searchItem.dataset.act = "search";
-    searchItem.innerHTML = `<span>${currentLang === "en" ? "Search Conversation" : "搜索当前对话"}</span><span class="hist-pop-kbd">Ctrl Shift F</span>`;
-    searchItem.onclick = () => {
-      pop.classList.add("hidden");
-      trigger.classList.remove("open");
-      trigger.setAttribute("aria-expanded", "false");
-      if (typeof openChatSearch === "function") openChatSearch();
-    };
-    pop.appendChild(searchItem);
-
     trigger.onclick = (e) => {
       e.stopPropagation();
       const willOpen = pop.classList.contains("hidden");
@@ -6515,21 +6502,12 @@ function renderHistoryModeBar({ bucketCount = null } = {}) {
     wrap.appendChild(trigger);
     wrap.appendChild(pop);
     host.appendChild(wrap);
-
-    const searchIc = el("button", "top-btn hist-search-ic");
-    searchIc.type = "button";
-    searchIc.dataset.act = "search-ic";
-    searchIc.title = currentLang === "en" ? "Search conversation (Ctrl+Shift+F)" : "搜索当前对话 (Ctrl+Shift+F)";
-    searchIc.setAttribute("aria-label", currentLang === "en" ? "Search conversation" : "搜索当前对话");
-    searchIc.innerHTML = `<svg class="ic" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>`;
-    searchIc.onclick = () => { if (typeof openChatSearch === "function") openChatSearch(); };
-    host.appendChild(searchIc);
-
-    host.appendChild(el("span", "top-sep"));
   }
 
   const modeLbl = wrap.querySelector(".top-hist-mode-lbl");
   if (modeLbl) modeLbl.textContent = modeLabels[historyViewMode] || modeLabels.day;
+  const metaEl = wrap.querySelector(".top-hist-meta");
+  if (metaEl) metaEl.textContent = metaText;
   const infoEl = wrap.querySelector(".hist-mode-info");
   if (infoEl) infoEl.textContent = popCountText;
   const expandBtn = wrap.querySelector('[data-act="expand-all"]');

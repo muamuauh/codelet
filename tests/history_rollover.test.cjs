@@ -430,7 +430,7 @@ test('Plan A center-pane typography stack and live trace 260px auto-scroll contr
   assert.match(css, /\.msg\.user \.body\s*\{\s*align-items:\s*flex-end;/);
   assert.match(css, /\.hist-bucket\s*\{\s*border:\s*0;/);
   assert.match(css, /\.turn-trace\.running \.trace-steps\s*\{[^}]*max-height:\s*260px;/);
-  assert.ok(html.includes('id="top-hist-stat"'));
+  assert.ok(html.includes('id="chat-search-btn"'));
   assert.match(html, /<textarea id="input" rows="1"/);
 
   const ctx = vm.createContext({ requestAnimationFrame: (fn) => fn() });

@@ -550,21 +550,21 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
   background: color-mix(in srgb, var(--panel-2) 72%, transparent); border: 1px solid var(--border);
   color: var(--muted); white-space: nowrap; flex: none; transition: background .14s, border-color .14s, color .14s; }
 
-/* T1 unified single-row topbar history view controls */
+/* Option 3: Title-adjacent calm view switcher + uniform icon-only right actions */
 .top-hist-controls { display: inline-flex; align-items: center; gap: 4px; flex: none; }
 .top-hist-controls.hidden { display: none; }
 .hist-view-wrap { position: relative; display: inline-flex; align-items: center; }
 .top-hist-btn {
-  height: 28px; padding: 0 8px; border-radius: 7px;
-  border: 1px solid transparent; background: transparent; color: var(--muted);
+  height: 26px; padding: 0 9px; border-radius: 999px;
+  border: 1px solid transparent; background: var(--bg-soft); color: var(--muted);
   font-size: 12px; font-weight: 500; display: inline-flex; align-items: center; gap: 5px;
   cursor: pointer; white-space: nowrap; transition: background .14s, border-color .14s, color .14s;
 }
 .top-hist-btn:hover, .top-hist-btn.open { background: var(--panel-2); border-color: var(--border); color: var(--text); }
-.top-hist-btn .ic { width: 13.5px; height: 13.5px; flex: none; }
-.top-hist-btn .chev-sm { width: 12px; height: 12px; color: var(--faint); }
+.top-hist-btn .top-hist-meta { color: var(--faint); font-weight: 400; font-variant-numeric: tabular-nums; }
+.top-hist-btn .chev-sm { width: 12px; height: 12px; color: var(--faint); flex: none; }
 .hist-view-pop {
-  position: absolute; top: calc(100% + 6px); right: 0; width: 226px;
+  position: absolute; top: calc(100% + 6px); left: 0; width: 224px;
   background: var(--panel); border: 1px solid var(--border-strong); border-radius: 12px;
   padding: 9px; box-shadow: var(--shadow); z-index: var(--z-popover);
   display: flex; flex-direction: column; gap: 7px;
@@ -581,7 +581,6 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
 .hist-pop-item:hover { background: var(--panel-2); }
 .hist-pop-item.hidden { display: none; }
 .hist-pop-kbd { font-family: var(--mono); font-size: 11px; color: var(--faint); }
-.top-sep { width: 1px; height: 16px; background: var(--border); margin: 0 3px; flex: none; }
 
 .top-pill { height: 30px; display: inline-flex; align-items: center; gap: 6px; padding: 0 10px;
   border-radius: 999px; border: 1px solid var(--border); background: var(--panel-2); color: var(--text);
@@ -660,12 +659,11 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
 
 #inbox-wrap { flex: none; }
 /* Progressive responsive collapsing inside #topbar */
-@container topbar (max-width: 680px) {
-  .top-hist-stat { display: none; }
+@container topbar (max-width: 640px) {
+  .top-hist-meta { display: none; }
 }
-@container topbar (max-width: 480px) {
-  .top-hist-mode-lbl { display: none; }
-  .kbd-btn kbd { padding: 2px 6px; }
+@container topbar (max-width: 440px) {
+  .top-hist-btn { padding: 0 7px; }
 }
 @container topbar (max-width: 360px) {
   .top-left, .top-right { gap: 3px; }
