@@ -5,11 +5,10 @@ import argparse
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from rich.console import Console
-from rich.panel import Panel
-from rich.table import Table
+if TYPE_CHECKING:
+    from rich.console import Console
 
 from . import __version__
 from .agent_loop import AgentLoop, PromptBlocked
@@ -229,6 +228,7 @@ def run_interactive(
     slash_commands: SlashCommandIndex,
     session_store: SessionStore | None,
 ) -> None:
+    from rich.panel import Panel
     console.print(Panel(BANNER, expand=False, border_style="cyan"))
     if session_store is not None and persist:
         console.print(f"[dim]session id: {session_store.id} (auto-saving to {session_store.path})[/dim]")
@@ -272,6 +272,7 @@ def run_interactive(
 
 
 def _print_sessions(console: Console, *, project_limit: int = 15, global_limit: int = 10) -> None:
+    from rich.table import Table
     """Two stacked sections: sessions touched from this working directory first,
     then the most recent sessions saved anywhere. Each row leads with a title."""
     cwd = Path.cwd()
@@ -334,6 +335,7 @@ def _fmt_price(pricing: dict[str, float] | None) -> str:
 
 
 def _print_models(agent: AgentLoop, console: Console, arg: str) -> None:
+    from rich.table import Table
     c = agent.config
     force = arg.lower() in ("refresh", "--refresh", "-r")
     query = "" if force else arg.lower()
@@ -602,6 +604,7 @@ def _handle_slash(
         import asyncio
         try:
             ans = asyncio.run(agent.ask_btw(q))
+            from rich.panel import Panel
             console.print(Panel(ans or "(empty)", title="btw (isolated)", border_style="magenta", expand=False))
         except Exception as exc:
             console.print(f"[red]/btw failed:[/red] {exc}")
@@ -665,6 +668,7 @@ def _handle_slash(
         return True, None
 
     if cmd == "/help":
+        from rich.panel import Panel
         console.print(Panel(BANNER, expand=False, border_style="cyan"))
         return True, None
 
@@ -688,6 +692,7 @@ def _handle_slash(
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    from rich.console import Console
     console = Console()
 
     # Load .env files first so api_key_env lookups in resolve_profile see them.

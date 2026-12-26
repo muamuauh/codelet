@@ -41,14 +41,13 @@ from typing import Any
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from rich.console import Console
 
 from .. import __version__, workspace as _ws
 from ..agent_loop import AgentLoop
 from ..cli import _build_config
 from ..config import Config, LLMProvider, PermissionMode
 from ..llm.failures import error_frame
-from ..llm.factory import build_client
+from ..llm.factory import build_client, warm_provider_sdk
 from ..llm.models import (
     CatalogSnapshot,
     ModelCatalog,
@@ -701,6 +700,7 @@ class Connection:
         self.mode = config.permission_mode.value
         self.effort = config.reasoning_effort
         import io as _io
+        from rich.console import Console
         quiet = Console(file=_io.StringIO())  # sink handles all output; avoids leaking os.devnull fd
         bound_sink = self.sink
         with _ws.use(Path(self.workspace)):
@@ -3887,6 +3887,7 @@ def create_app(
                              mode=valid_mode, effort=effort, max_turns=None, no_stream=False)
         config = _build_config(ns, cfg_settings)
         import io as _io
+        from rich.console import Console
         quiet = Console(file=_io.StringIO())
         def _managed_mode_sync(new_mode: str, _source: str, _s=session) -> None:
             m = (new_mode or "").strip().lower()
@@ -4155,8 +4156,14 @@ def create_app(
                 sbx_cfg = SandboxConfig.from_dict(settings.get("sandbox"))
                 await asyncio.to_thread(detect_available_backends, sbx_cfg)
 
+        async def _warm_llm_sdk_bg() -> None:
+            with contextlib.suppress(Exception):
+                prof = resolve_profile(settings, None)
+                await asyncio.to_thread(warm_provider_sdk, prof.get("provider"))
+
         restore_task: asyncio.Task[None] = asyncio.create_task(_restore_app_plugins_bg())
         warm_sbx_task: asyncio.Task[None] = asyncio.create_task(_warm_sandbox_cache_bg())
+        warm_sdk_task: asyncio.Task[None] = asyncio.create_task(_warm_llm_sdk_bg())
         watcher_mgr.start()
         task: asyncio.Task[None] | None = None
         if auto_refresh_enabled:
@@ -4165,7 +4172,7 @@ def create_app(
         try:
             yield
         finally:
-            for bg_t in (restore_task, warm_sbx_task, sched_task):
+            for bg_t in (restore_task, warm_sbx_task, warm_sdk_task, sched_task):
                 bg_t.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await bg_t

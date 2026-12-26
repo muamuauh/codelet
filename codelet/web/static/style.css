@@ -678,7 +678,9 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
 #transcript {
   width: 100%; max-width: var(--measure-w, 780px); margin: 0 auto;
   padding: 22px var(--stage-pad, 24px) 22px; display: flex; flex-direction: column; gap: 24px;
+  transition: opacity .12s ease;
 }
+#transcript.is-switching { opacity: .45; pointer-events: none; }
 #transcript.is-bucketed { padding-top: 12px; gap: 14px; }
 
 #dock { position: relative; container-type: inline-size; container-name: dock; }
@@ -698,6 +700,7 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
 
 /* messages & thinking — Plan A Editorial Stream (avatar-free, low-noise chrome) */
 .msg { display: flex; gap: 0; }
+.msg:not(:last-child) { content-visibility: auto; contain-intrinsic-size: auto 96px; }
 .msg .avatar { display: none; }
 .msg .body { min-width: 0; flex: 1; display: flex; flex-direction: column; }
 .msg .turn-trace { order: 1; }
@@ -894,7 +897,7 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
 .md li.md-task { list-style: none; margin-left: -18px; display: flex; align-items: flex-start; gap: 7px; }
 .md li.md-task input[type="checkbox"] { margin-top: 5px; accent-color: var(--accent); pointer-events: none; flex: none; }
 
-.code-block { position: relative; margin: 14px 0; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: var(--code-bg); }
+.code-block { position: relative; margin: 14px 0; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: var(--code-bg); content-visibility: auto; contain-intrinsic-size: auto 120px; }
 .code-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 12px;
   background: var(--code-head); border-bottom: 1px solid color-mix(in srgb, var(--border) 80%, transparent); font-size: 12px; color: var(--muted); }
 .code-lang { font-family: var(--mono); text-transform: lowercase; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

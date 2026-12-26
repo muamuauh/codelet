@@ -2327,6 +2327,7 @@ function render(ev) {
     case "permission_resolved": return onPermissionResolved(ev);
     case "resumed_delta": {
       if (ev.id && resumingId === ev.id) resumingId = "";
+      transcript?.classList?.remove("is-switching");
       if (typeof ev.latest_seq === "number") _lastEventSeq = ev.latest_seq;
       if (typeof ev.busy === "boolean") setBusy(ev.busy);
       if (Array.isArray(ev.events)) {
@@ -2432,6 +2433,7 @@ function render(ev) {
     case "resumed": return onResumed(ev);
     case "error": {
       resumingId = "";
+      transcript?.classList?.remove("is-switching");
       if (current) { flushAssistantMarkdown(current); finalizeAssistantTurn(current, { cancelled: true }); }
       if (isCompacting) setCompactingState(false);
       Activity.failure(ev);
@@ -5438,8 +5440,7 @@ function buildPaletteItems(query) {
         scoreBoost: isCur ? -5 : (g.is_current ? 6 : 0),
         run: () => {
           if (s.id === activeSession) return;
-          send({ type: "resume", id: s.id });
-          highlight();
+          requestResumeSession(s.id, s.title || s.summary || "");
         },
       });
     });
@@ -6754,6 +6755,7 @@ function renderLoadOlderBar() {
 
 function onResumed(ev) {
   setCompactingState(false);
+  transcript?.classList?.remove("is-switching");
   _lastEventSeq = typeof ev.latest_seq === "number" ? ev.latest_seq : 0;
   resetHistoryDays();
   transcript.innerHTML = ""; current = null;
@@ -8720,7 +8722,7 @@ function buildSessionRow(r) {
     metaEl.prepend(badge);
   }
   main.appendChild(metaEl);
-  main.onclick = () => { send({ type: "resume", id: r.id }); highlight(); };
+  main.onclick = () => requestResumeSession(r.id, r.title || r.summary || "");
   const acts = el("div", "s-acts");
   const rename = el("button", "s-btn"); rename.type = "button"; rename.innerHTML = SVG_PENCIL; rename.setAttribute("aria-label", "Rename conversation");
   rename.onclick = (e) => { e.stopPropagation(); startInlineRename(li, r); };
@@ -8734,6 +8736,26 @@ function buildSessionRow(r) {
   li.appendChild(main); li.appendChild(acts);
   li._id = r.id;
   return li;
+}
+function requestResumeSession(id, titleHint = "") {
+  if (!id || id === activeSession) return;
+  // Optimistic <16ms UI feedback: highlight target session and gently dim old transcript
+  // immediately while the WS resume frame loads.
+  const sessUl = $("sessions");
+  if (sessUl) {
+    sessUl.querySelectorAll("li.session").forEach((li) => {
+      li.classList.toggle("active", li._id === id);
+    });
+  }
+  if (titleHint) {
+    const titleEl = $("top-session-title");
+    if (titleEl) {
+      titleEl.textContent = titleHint;
+      titleEl.classList.remove("hidden");
+    }
+  }
+  transcript?.classList?.add("is-switching");
+  send({ type: "resume", id });
 }
 let _loadSessionsRetryTimer = null;
 async function loadSessions(retryCount = 0) {

@@ -524,7 +524,7 @@ function createWindow() {
   });
 }
 
-async function bootBackendAndLoad() {
+function startBackendEarly() {
   const saved = loadState();
   const cliWorkspace = extractWorkspaceArg(process.argv);
   const initialWorkspace = cliWorkspace
@@ -543,19 +543,24 @@ async function bootBackendAndLoad() {
     resourcesPath: process.resourcesPath,
   });
 
+  const secretEnv = vault ? vault.getDecryptedEnv() : {};
+  const promise = backend.start({
+    workspace: initialWorkspace,
+    secretEnv,
+    onUnexpectedExit: (code, logs) => {
+      if (isQuitting) return;
+      dialog.showErrorBox(
+        "codelet 后端意外退出",
+        `后端进程已退出 (code=${code})。\n\n${logs || "(无日志)"}`
+      );
+    },
+  });
+  return { saved, promise };
+}
+
+async function finishLoadBackend({ saved, promise }) {
   try {
-    const secretEnv = vault ? vault.getDecryptedEnv() : {};
-    const info = await backend.start({
-      workspace: initialWorkspace,
-      secretEnv,
-      onUnexpectedExit: (code, logs) => {
-        if (isQuitting) return;
-        dialog.showErrorBox(
-          "codelet 后端意外退出",
-          `后端进程已退出 (code=${code})。\n\n${logs || "(无日志)"}`
-        );
-      },
-    });
+    const info = await promise;
     backendOrigin = info.origin;
     if (mainWindow && !mainWindow.isDestroyed()) {
       // Clear HTTP disk cache only when app version changed to keep cold starts fast.
@@ -605,6 +610,8 @@ if (!gotLock) {
 
   app.whenReady().then(async () => {
     vault = new SecretVault(app.getPath("userData"));
+    // Spawn Python backend immediately so it boots in parallel with Electron window & tray creation.
+    const backendBoot = startBackendEarly();
     registerIpc();
     createWindow();
 
@@ -623,29 +630,33 @@ if (!gotLock) {
       onQuit: () => quitApp(),
     });
 
-    setupAutoUpdater({
-      app,
-      getMainWindow: () => mainWindow,
-      getTray: () => tray,
-      autoUpdate: getAutoUpdate(),
-      onStatus: (status) => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send("desktop:action", { type: "update-status", ...status });
-        }
-      },
-      beforeQuitAndInstall: async () => {
-        isQuitting = true;
-        if (tray) {
-          try { tray.destroy(); } catch (_) {}
-          tray = null;
-        }
-        if (backend) {
-          try { await backend.stop(); } catch (_) {}
-        }
-      },
-    });
+    await finishLoadBackend(backendBoot);
 
-    await bootBackendAndLoad();
+    // Defer auto-updater wiring until after first paint so it never competes with cold boot.
+    setTimeout(() => {
+      if (isQuitting) return;
+      setupAutoUpdater({
+        app,
+        getMainWindow: () => mainWindow,
+        getTray: () => tray,
+        autoUpdate: getAutoUpdate(),
+        onStatus: (status) => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send("desktop:action", { type: "update-status", ...status });
+          }
+        },
+        beforeQuitAndInstall: async () => {
+          isQuitting = true;
+          if (tray) {
+            try { tray.destroy(); } catch (_) {}
+            tray = null;
+          }
+          if (backend) {
+            try { await backend.stop(); } catch (_) {}
+          }
+        },
+      });
+    }, 1500);
   });
 
   app.on("before-quit", (event) => {
