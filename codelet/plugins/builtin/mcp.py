@@ -634,15 +634,31 @@ class MCPPlugin:
             rows = runtime.status_rows()
             if not rows:
                 return {
-                    "sections": [{
-                        "title": "MCP Servers",
-                        "items": [{
-                            "label": "No servers configured",
-                            "value": "Add `plugins.config.mcp.servers` in `.codelet/settings.json`",
-                            "badge": "idle",
-                        }],
-                    }]
+                    "status_bar": {
+                        "tone": "idle",
+                        "label": "尚未配置外部 MCP 服务",
+                        "right": "0 服务",
+                        "sub": "可在「设置 → 插件 → mcp」添加远程或本地 MCP 服务",
+                    },
+                    "sections": [],
                 }
+            connected_cnt = sum(1 for r in rows if r.get("connected"))
+            connecting_cnt = sum(1 for r in rows if r.get("connecting") and not r.get("connected"))
+            total_tools = sum(
+                len(list(runtime.clients[r["name"]].tools))
+                for r in rows
+                if r.get("name") in runtime.clients
+            )
+            if connected_cnt == len(rows):
+                sb_tone = "ok"
+                sb_lbl = f"已连接 {connected_cnt}/{len(rows)} 台服务"
+            elif connecting_cnt > 0:
+                sb_tone = "warn"
+                sb_lbl = f"连接中 ({connected_cnt}/{len(rows)} 就绪)"
+            else:
+                sb_tone = "err" if connected_cnt == 0 else "warn"
+                sb_lbl = f"在线 {connected_cnt}/{len(rows)} 台服务"
+
             sections = []
             for r in rows:
                 cl = runtime.clients.get(r["name"])
@@ -651,7 +667,7 @@ class MCPPlugin:
                 transport_lbl = str(r["transport"] or "").upper()
                 is_connecting = bool(r.get("connecting")) and not r["connected"]
                 if r["connected"]:
-                    status_val = f"Connected · {transport_lbl}"
+                    status_val = f"已连接 · {transport_lbl}"
                     status_badge = "ok"
                     status_sub = f"v{ver} · {len(tool_specs)} 个工具" if ver else f"{len(tool_specs)} 个工具"
                 elif is_connecting:
@@ -659,7 +675,7 @@ class MCPPlugin:
                     status_badge = "info"
                     status_sub = "正在后台握手远程 MCP 服务"
                 else:
-                    status_val = "Disconnected"
+                    status_val = "未连接"
                     status_badge = "err"
                     status_sub = r["error"] or ""
                 items: list[dict[str, Any]] = [
@@ -688,7 +704,14 @@ class MCPPlugin:
                         "sub": sub_text,
                     })
                 sections.append({"title": r["name"], "items": items})
-            return {"sections": sections}
+            return {
+                "status_bar": {
+                    "tone": sb_tone,
+                    "label": sb_lbl,
+                    "right": f"{total_tools} 个工具",
+                },
+                "sections": sections,
+            }
 
         ctx.register_panel(
             "mcp-servers",
