@@ -460,6 +460,29 @@ test('Plan A center-pane typography stack and live trace 260px auto-scroll contr
   assert.equal(a.traceJumpBtn.classList.contains('hidden'), false);
 });
 
+test('Plan 2A right-sidebar switcher and in-chat expandable Tasks contract', () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'codelet', 'web', 'static', 'index.html'), 'utf8');
+  const css = fs.readFileSync(path.join(__dirname, '..', 'codelet', 'web', 'static', 'style.css'), 'utf8');
+
+  // Plan 2A switcher replaces cramped horizontal capsule tab bar
+  assert.ok(html.includes('id="insp-switcher-btn"'));
+  assert.ok(html.includes('id="insp-switcher-menu"'));
+  assert.ok(!html.includes('class="insp-tabs"'));
+  assert.ok(!html.includes('data-pane="tasks"'));
+
+  // Tasks moved into main-chat dock above composer; Goals merged into Automation (schedules)
+  assert.ok(html.includes('id="tb-head"') && html.includes('id="tb-sheet"') && html.includes('id="tasks-list"'));
+  assert.ok(html.includes('id="auto-tab-sched"') && html.includes('id="tasks-tab-goals"') && html.includes('id="tasks-goals-view"'));
+
+  // Plan overflow menu and collapsible git file list exist
+  assert.ok(html.includes('id="plan-more-btn"') && html.includes('id="plan-more-menu"'));
+  assert.ok(html.includes('id="git-files-toggle"'));
+
+  // Inspector adopts calm unified surface and does not auto-wake removed tasks tab
+  assert.match(css, /#inspector\s*\{\s*background:\s*var\(--bg\);/);
+  assert.ok(!app.includes('autoWakeInspectorTab("tasks")'));
+});
+
 
 
 

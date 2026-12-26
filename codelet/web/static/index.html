@@ -161,12 +161,26 @@
           <span class="sb-new-label">有新内容</span>
           <svg class="ic" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg>
         </button>
-        <!-- Sticky live todo bar (appears when agent uses todo_write) -->
-        <div id="todo-bar" class="todo-bar hidden" role="button" tabindex="0" title="Click to open Tasks panel">
-          <span class="tb-dot"></span>
-          <span id="tb-text" class="tb-text">0/0</span>
-          <span id="tb-count" class="tb-cnt mono">0/0</span>
-          <button id="tb-clear" class="tb-clear" type="button" title="清空任务清单" aria-label="Clear tasks">×</button>
+        <!-- In-chat expandable task checklist (Claude Code / AGY / Codex style — docked above composer) -->
+        <div id="todo-bar" class="todo-bar hidden">
+          <div class="tb-progress-track"><div id="tasks-fill" class="tb-progress-fill" style="width:0%"></div></div>
+          <div id="tb-head" class="tb-head" role="button" tabindex="0" aria-expanded="false" title="点击展开或收起任务清单">
+            <span class="tb-dot"></span>
+            <span id="tb-text" class="tb-text">0/0</span>
+            <span id="tb-count" class="tb-cnt mono">0/0</span>
+            <svg class="ic tb-chev" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
+            <button id="tb-clear" class="tb-clear" type="button" title="清空任务清单" aria-label="Clear tasks">×</button>
+          </div>
+          <div id="tb-sheet" class="tb-sheet hidden">
+            <ul id="tasks-list" class="tb-list"></ul>
+            <div id="tasks-acts" class="tb-sheet-foot hidden">
+              <span id="tasks-progress-lbl" class="muted">当前无进行中任务</span>
+              <div class="tb-sheet-btns">
+                <button id="tasks-complete-all" class="tb-mini-btn" type="button" data-i18n="tasks.complete_all">全部完成</button>
+                <button id="tasks-clear" class="tb-mini-btn" type="button" data-i18n="tasks.clear">清空</button>
+              </div>
+            </div>
+          </div>
         </div>
 
         <div class="ws-above">
@@ -374,61 +388,30 @@
 
     <div id="resizer-right" class="resizer" role="separator" aria-orientation="vertical" title="拖动调整右侧栏宽度（双击恢复默认）"></div>
 
-    <!-- ───────────── right inspector drawer (Cockpit / Side / Tasks / Changes) ───────────── -->
+    <!-- ───────────── right inspector drawer (Plan 2A: Minimalist Title Switcher) ───────────── -->
     <aside id="inspector">
       <div class="insp-head">
-        <div class="insp-tabs" role="tablist">
-          <button class="insp-tab active" type="button" data-tab="cockpit" role="tab">
-            <svg class="tab-ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 12l4-3"/><circle cx="12" cy="12" r="1.5"/></svg>
-            <span class="tab-lbl">Cockpit</span>
-            <span class="tab-close" role="button" tabindex="-1" aria-label="Close tab" title="关闭标签 (中键)">×</span>
+        <div class="insp-switcher-wrap">
+          <button id="insp-switcher-btn" class="insp-switcher-btn" type="button" aria-haspopup="menu" aria-expanded="false" title="切换右侧栏面板">
+            <span id="insp-sw-ic" class="insp-sw-ic" aria-hidden="true"></span>
+            <span id="insp-sw-lbl" class="insp-sw-lbl">代码改动</span>
+            <span id="insp-sw-badge" class="insp-sw-badge mono hidden"></span>
+            <svg class="ic insp-sw-chev" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>
           </button>
-          <button class="insp-tab" type="button" data-tab="btw" role="tab">
-            <svg class="tab-ic" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
-            <span class="tab-lbl">Side <span class="tab-sub">/btw</span></span>
-            <span class="tab-close" role="button" tabindex="-1" aria-label="Close tab" title="关闭标签 (中键)">×</span>
+          <div id="insp-switcher-menu" class="insp-switcher-menu hidden" role="menu"></div>
+        </div>
+        <div class="insp-head-acts">
+          <button id="insp-expand-btn" class="top-btn insp-expand-btn" type="button" title="切换宽屏侧栏（标准 / 宽屏）" aria-label="Toggle wide inspector" aria-pressed="false">
+            <svg class="ic" viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
           </button>
-          <button class="insp-tab" type="button" data-tab="plan" role="tab">
-            <svg class="tab-ic" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="9" y1="13" x2="15" y2="13"/><line x1="9" y1="17" x2="13" y2="17"/></svg>
-            <span class="tab-lbl">Plan</span>
-            <span id="tab-plan-dot" class="tab-dot hidden"></span>
-            <span class="tab-close" role="button" tabindex="-1" aria-label="Close tab" title="关闭标签 (中键)">×</span>
-          </button>
-          <button class="insp-tab" type="button" data-tab="tasks" role="tab">
-            <svg class="tab-ic" viewBox="0 0 24 24"><polyline points="9 11 12 14 22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
-            <span class="tab-lbl">Tasks</span>
-            <span id="tab-tasks-cnt" class="tab-cnt">0</span>
-            <span class="tab-close" role="button" tabindex="-1" aria-label="Close tab" title="关闭标签 (中键)">×</span>
-          </button>
-          <button class="insp-tab" type="button" data-tab="changes" role="tab">
-            <svg class="tab-ic" viewBox="0 0 24 24"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg>
-            <span class="tab-lbl">Changes</span>
-            <span id="tab-changes-cnt" class="tab-cnt">0</span>
-            <span class="tab-close" role="button" tabindex="-1" aria-label="Close tab" title="关闭标签 (中键)">×</span>
-          </button>
-          <button class="insp-tab tab-closed" type="button" data-tab="schedules" role="tab">
-            <svg class="tab-ic" viewBox="0 0 24 24"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 1.5"/><path d="M5 3 2 6"/><path d="m22 6-3-3"/></svg>
-            <span class="tab-lbl">Schedules</span>
-            <span id="tab-schedules-cnt" class="tab-cnt">0</span>
-            <span class="tab-close" role="button" tabindex="-1" aria-label="Close tab" title="关闭标签 (中键)">×</span>
+          <button id="close-inspector" class="top-btn" type="button" title="关闭右侧栏" aria-label="Close panel">
+            <svg class="ic" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
           </button>
         </div>
-        <div class="insp-add-wrap">
-          <button id="insp-add-btn" class="insp-add-btn" type="button" title="打开其他面板" aria-label="Add panel tab" aria-expanded="false">
-            <svg class="ic" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-          </button>
-          <div id="insp-add-menu" class="insp-add-menu hidden" role="menu"></div>
-        </div>
-        <button id="insp-expand-btn" class="top-btn insp-expand-btn" type="button" title="切换宽屏侧栏（标准 / 宽屏）" aria-label="Toggle wide inspector" aria-pressed="false">
-          <svg class="ic" viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
-        </button>
-        <button id="close-inspector" class="top-btn" type="button" title="Close drawer" aria-label="Close panel">
-          <svg class="ic" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-        </button>
       </div>
 
       <!-- Tab 1: Agy Cockpit -->
-      <section class="insp-pane active" data-pane="cockpit">
+      <section class="insp-pane" data-pane="cockpit">
         <div id="ck-disabled" class="ck-empty hidden">
           <p><code>cockpit</code> 插件当前未启用。</p>
           <p class="muted">可在「设置 → 插件」中开启 <b>cockpit</b> 以查看实时上下文与花费监控。</p>
@@ -648,13 +631,18 @@
               <select id="plan-ver-select" class="ck-tb-sel plan-ver-sel" title="版本历史"></select>
             </div>
             <div class="plan-pane-tools">
-              <button id="plan-expand-btn" class="ck-mini-btn" type="button" title="在大弹窗中阅读">放大阅读</button>
-              <button id="plan-collapse-btn" class="ck-mini-btn hidden" type="button" data-i18n="plan.pane_collapse">折叠</button>
-              <button id="plan-complete-btn" class="ck-mini-btn hidden" type="button" data-i18n="plan.pane_mark_done">标记完成</button>
-              <button id="plan-copy-btn" class="ck-mini-btn" type="button" data-i18n="plan.pane_copy">复制</button>
-              <button id="plan-dl-btn" class="ck-mini-btn" type="button" data-i18n="plan.pane_download">下载 .md</button>
-              <button id="plan-export-ws-btn" class="ck-mini-btn" type="button" data-i18n="plan.pane_export_ws">存到工作区</button>
-              <button id="plan-clear-btn" class="ck-mini-btn" type="button" data-i18n="tasks.clear">清空</button>
+              <button id="plan-copy-btn" class="insp-ghost-btn" type="button" data-i18n="plan.pane_copy">复制</button>
+              <div class="plan-more-wrap">
+                <button id="plan-more-btn" class="insp-ghost-btn" type="button" title="更多计划操作" aria-haspopup="menu" aria-expanded="false">···</button>
+                <div id="plan-more-menu" class="plan-more-menu hidden" role="menu">
+                  <button id="plan-expand-btn" class="plan-more-item" type="button" title="在大弹窗中阅读">放大阅读</button>
+                  <button id="plan-collapse-btn" class="plan-more-item hidden" type="button" data-i18n="plan.pane_collapse">折叠</button>
+                  <button id="plan-complete-btn" class="plan-more-item hidden" type="button" data-i18n="plan.pane_mark_done">标记完成</button>
+                  <button id="plan-dl-btn" class="plan-more-item" type="button" data-i18n="plan.pane_download">下载 .md</button>
+                  <button id="plan-export-ws-btn" class="plan-more-item" type="button" data-i18n="plan.pane_export_ws">存到工作区</button>
+                  <button id="plan-clear-btn" class="plan-more-item danger" type="button" data-i18n="tasks.clear">清空</button>
+                </div>
+              </div>
             </div>
           </div>
           <div id="plan-pane-path" class="plan-pane-path mono hidden"></div>
@@ -667,31 +655,74 @@
         </div>
       </section>
 
-      <!-- Tab 4: Live Tasks & Background Goals -->
-      <section class="insp-pane" data-pane="tasks">
+      <!-- Tab 4: Git Changes & Diff -->
+      <section class="insp-pane changes-pane active" data-pane="changes">
+        <div class="changes-bar">
+          <span id="git-branch" class="git-branch mono">—</span>
+          <div class="changes-acts">
+            <button id="git-files-toggle" class="insp-ghost-btn hidden" type="button" title="收起或展开文件列表">收起列表 ▴</button>
+            <button id="git-cp-btn" class="insp-ghost-btn" type="button" title="查看并回滚自动检查点">检查点 ▾</button>
+            <div id="git-cp-menu" class="pl-more-menu hidden" role="menu"></div>
+            <button id="git-refresh" class="insp-ghost-btn" type="button">刷新</button>
+          </div>
+        </div>
+        <ul id="git-files" class="git-files"></ul>
+        <div id="git-diff-wrap" class="git-diff-wrap hidden">
+          <div class="git-diff-head">
+            <span id="git-diff-path" class="mono"></span>
+            <button id="git-diff-close" class="insp-ghost-btn" type="button">关闭预览</button>
+          </div>
+          <pre id="git-diff-pre" class="diff git-diff-pre"></pre>
+        </div>
+      </section>
+
+      <!-- Tab 5: Automation (Schedules + Background Goals) -->
+      <section class="insp-pane schedules-pane" data-pane="schedules">
         <div class="tasks-subtabs">
-          <button id="tasks-tab-todo" class="pl-tab-btn active" type="button">当前清单</button>
+          <button id="auto-tab-sched" class="pl-tab-btn active" type="button">定时任务 <span id="tab-schedules-cnt" class="pl-tab-badge">0</span></button>
           <button id="tasks-tab-goals" class="pl-tab-btn" type="button">后台目标 <span id="tasks-goals-cnt" class="pl-tab-badge hidden">0</span></button>
         </div>
-        <div id="tasks-todo-view" class="tasks-view">
-          <div class="tasks-head">
-            <div class="tasks-head-row">
-              <span id="tasks-progress-lbl" class="muted">No active checklist</span>
-              <div id="tasks-acts" class="tasks-acts hidden">
-                <button id="tasks-complete-all" class="ck-mini-btn" type="button" data-i18n="tasks.complete_all">全部完成</button>
-                <button id="tasks-clear" class="ck-mini-btn" type="button" data-i18n="tasks.clear">清空</button>
-              </div>
+        <div id="auto-sched-view" class="tasks-view">
+          <div class="changes-bar">
+            <span class="git-branch">定时任务 · Cron / 提醒</span>
+            <div class="changes-acts">
+              <button id="sched-new-toggle" class="insp-ghost-btn" type="button">+ 新建</button>
+              <button id="sched-refresh" class="insp-ghost-btn" type="button">刷新</button>
             </div>
-            <div class="tasks-track"><div id="tasks-fill" class="tasks-fill" style="width:0%"></div></div>
           </div>
-          <ul id="tasks-list" class="tasks-list"></ul>
+          <div id="sched-create-form" class="sched-form hidden">
+            <input id="sched-name" class="st-input" type="text" placeholder="任务名称（如：每日早报汇总）" />
+            <div class="st-row">
+              <select id="sched-kind" class="st-input">
+                <option value="cron">Cron 表达式</option>
+                <option value="interval">固定间隔（秒）</option>
+                <option value="once">一次性时间</option>
+              </select>
+              <input id="sched-expr" class="st-input mono" type="text" placeholder="0 9 * * 1-5" />
+            </div>
+            <textarea id="sched-prompt" class="st-input" rows="3" placeholder="到点时自动发送给 codelet 的执行指令…"></textarea>
+            <div class="st-row">
+              <select id="sched-mode" class="st-input">
+                <option value="auto">AUTO 模式（自动执行）</option>
+                <option value="plan">PLAN 模式（只读分析）</option>
+                <option value="normal">NORMAL 模式</option>
+              </select>
+              <input id="sched-grace" class="st-input mono" type="number" min="0" max="1440" value="60" title="错点补跑宽限（分钟）" />
+            </div>
+            <div id="sched-form-err" class="st-feedback err hidden"></div>
+            <div style="display:flex;justify-content:flex-end;gap:6px;">
+              <button id="sched-cancel-btn" class="btn ghost sm" type="button">取消</button>
+              <button id="sched-save-btn" class="btn primary sm" type="button">创建任务</button>
+            </div>
+          </div>
+          <div id="sched-list" class="sched-list"></div>
         </div>
         <div id="tasks-goals-view" class="tasks-view hidden">
           <div class="changes-bar">
             <span class="git-branch">后台自主目标 (Goal Runs)</span>
-            <div style="display:flex;gap:6px;">
-              <button id="goals-new-toggle" class="ck-mini-btn" type="button">+ 新建目标</button>
-              <button id="goals-refresh" class="ck-mini-btn" type="button">刷新</button>
+            <div class="changes-acts">
+              <button id="goals-new-toggle" class="insp-ghost-btn" type="button">+ 新建目标</button>
+              <button id="goals-refresh" class="insp-ghost-btn" type="button">刷新</button>
             </div>
           </div>
           <div id="goals-create-form" class="sched-form hidden">
@@ -709,63 +740,6 @@
           </div>
           <div id="goals-list" class="goals-list"><div class="muted" style="padding:8px 4px;">暂无后台目标任务</div></div>
         </div>
-      </section>
-
-      <!-- Tab 5: Git Changes & Diff -->
-      <section class="insp-pane changes-pane" data-pane="changes">
-        <div class="changes-bar">
-          <span id="git-branch" class="git-branch mono">—</span>
-          <div style="display:flex;align-items:center;gap:6px;position:relative;">
-            <button id="git-cp-btn" class="ck-mini-btn" type="button" title="查看并回滚自动检查点">检查点 ▾</button>
-            <div id="git-cp-menu" class="pl-more-menu hidden" role="menu"></div>
-            <button id="git-refresh" class="ck-mini-btn" type="button">刷新</button>
-          </div>
-        </div>
-        <ul id="git-files" class="git-files"></ul>
-        <div id="git-diff-wrap" class="git-diff-wrap hidden">
-          <div class="git-diff-head">
-            <span id="git-diff-path" class="mono"></span>
-            <button id="git-diff-close" class="ck-mini-btn" type="button">收起</button>
-          </div>
-          <pre id="git-diff-pre" class="diff git-diff-pre"></pre>
-        </div>
-      </section>
-
-      <!-- Tab 6: User Schedules (Cron / Interval / One-shot Reminders) -->
-      <section class="insp-pane schedules-pane" data-pane="schedules">
-        <div class="changes-bar">
-          <span class="git-branch">定时任务 · Cron / 提醒</span>
-          <div style="display:flex;gap:6px;">
-            <button id="sched-new-toggle" class="ck-mini-btn" type="button">+ 新建</button>
-            <button id="sched-refresh" class="ck-mini-btn" type="button">刷新</button>
-          </div>
-        </div>
-        <div id="sched-create-form" class="sched-form hidden">
-          <input id="sched-name" class="st-input" type="text" placeholder="任务名称（如：每日早报汇总）" />
-          <div class="st-row">
-            <select id="sched-kind" class="st-input">
-              <option value="cron">Cron 表达式</option>
-              <option value="interval">固定间隔（秒）</option>
-              <option value="once">一次性时间</option>
-            </select>
-            <input id="sched-expr" class="st-input mono" type="text" placeholder="0 9 * * 1-5" />
-          </div>
-          <textarea id="sched-prompt" class="st-input" rows="3" placeholder="到点时自动发送给 codelet 的执行指令…"></textarea>
-          <div class="st-row">
-            <select id="sched-mode" class="st-input">
-              <option value="auto">AUTO 模式（自动执行）</option>
-              <option value="plan">PLAN 模式（只读分析）</option>
-              <option value="normal">NORMAL 模式</option>
-            </select>
-            <input id="sched-grace" class="st-input mono" type="number" min="0" max="1440" value="60" title="错点补跑宽限（分钟）" />
-          </div>
-          <div id="sched-form-err" class="st-feedback err hidden"></div>
-          <div style="display:flex;justify-content:flex-end;gap:6px;">
-            <button id="sched-cancel-btn" class="btn ghost sm" type="button">取消</button>
-            <button id="sched-save-btn" class="btn primary sm" type="button">创建任务</button>
-          </div>
-        </div>
-        <div id="sched-list" class="sched-list"></div>
       </section>
     </aside>
   </div>

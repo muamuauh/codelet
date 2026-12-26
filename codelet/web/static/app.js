@@ -69,7 +69,7 @@ let runningSessions = new Set();
 let activeModel = "", activeMode = "ask", activeEffort = "auto", modelCatalog = [], modelsMeta = {}, activeVendor = "all", refreshingModels = false;
 let availableCommands = [], slashIdx = 0;
 let cockpitData = null, cockpitChartTab = "speed", cockpitSpendUnit = "usd";
-let activeInspectorTab = "cockpit", btwItems = new Map(), cmdIdx = 0, activeDiffPath = "";
+let activeInspectorTab = "changes", btwItems = new Map(), cmdIdx = 0, activeDiffPath = "";
 
 // Crisp Lucide-style SVG icons
 const SVG_PENCIL = '<svg class="ic" viewBox="0 0 24 24"><path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/></svg>';
@@ -2852,29 +2852,32 @@ async function downloadMarkdown(filename, content) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1500);
 }
 
-// ---------- inspector drawer (dynamic closable tabs + auto-wake + idle sleep) ----------
+// ---------- inspector drawer (Plan 2A: Minimalist Title Switcher + auto-wake) ----------
 const BUILTIN_INSPECTOR_TABS = [
-  { id: "cockpit",   label: "Cockpit",   labelZh: "Cockpit 仪表盘" },
-  { id: "btw",       label: "Side /btw", labelZh: "Side /btw 旁枝提问" },
-  { id: "plan",      label: "Plan",      labelZh: "Plan 计划文档" },
-  { id: "tasks",     label: "Tasks",     labelZh: "Tasks 任务清单" },
-  { id: "changes",   label: "Changes",   labelZh: "Changes 代码变更" },
-  { id: "schedules", label: "Schedules", labelZh: "Schedules 定时任务" },
+  {
+    id: "changes", group: "workspace", label: "Changes", labelZh: "代码改动",
+    svg: '<svg viewBox="0 0 24 24"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg>',
+  },
+  {
+    id: "plan", group: "workspace", label: "Plan", labelZh: "实施计划",
+    svg: '<svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="9" y1="13" x2="15" y2="13"/><line x1="9" y1="17" x2="13" y2="17"/></svg>',
+  },
+  {
+    id: "btw", group: "workspace", label: "Side /btw", labelZh: "旁枝提问",
+    svg: '<svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
+  },
+  {
+    id: "cockpit", group: "system", label: "Cockpit", labelZh: "监控仪表盘",
+    svg: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 12l4-3"/><circle cx="12" cy="12" r="1.5"/></svg>',
+  },
+  {
+    id: "schedules", group: "system", label: "Automations", labelZh: "自动化",
+    svg: '<svg viewBox="0 0 24 24"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 1.5"/><path d="M5 3 2 6"/><path d="m22 6-3-3"/></svg>',
+  },
 ];
-let openInspectorTabs = (() => {
-  try {
-    const raw = JSON.parse(localStorage.getItem("codelet_insp_open_tabs") || "null");
-    if (Array.isArray(raw)) return raw.filter((x) => typeof x === "string" && x);
-  } catch (_) {}
-  return ["cockpit"];
-})();
-let pinnedInspectorTabs = (() => {
-  try {
-    const raw = JSON.parse(localStorage.getItem("codelet_insp_pinned_tabs") || "[]");
-    if (Array.isArray(raw)) return new Set(raw.filter((x) => typeof x === "string" && x));
-  } catch (_) {}
-  return new Set();
-})();
+const _PLUGIN_PANEL_SVG = '<svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>';
+const _inspectorBadges = { changes: 0, schedules: 0, planStatus: "" };
+let openInspectorTabs = ["changes", "plan", "btw", "cockpit", "schedules"];
 let autoOpenInspectorEnabled = (() => {
   try { return localStorage.getItem("codelet_insp_auto_open") !== "0"; } catch (_) { return true; }
 })();
@@ -2885,8 +2888,6 @@ let _pendingCockpitEvent = null;
 
 function _saveInspectorTabPrefs() {
   try {
-    localStorage.setItem("codelet_insp_open_tabs", JSON.stringify(openInspectorTabs));
-    localStorage.setItem("codelet_insp_pinned_tabs", JSON.stringify([...pinnedInspectorTabs]));
     localStorage.setItem("codelet_insp_auto_open", autoOpenInspectorEnabled ? "1" : "0");
   } catch (_) {}
 }
@@ -2896,78 +2897,68 @@ function isInspectorOpen() {
 }
 
 function isInspectorTabVisible(tab) {
-  return isInspectorOpen() && activeInspectorTab === tab && openInspectorTabs.includes(tab);
+  return isInspectorOpen() && activeInspectorTab === tab;
+}
+
+function _inspectorTabMeta(tab) {
+  const builtin = BUILTIN_INSPECTOR_TABS.find((t) => t.id === tab);
+  if (builtin) {
+    return {
+      id: builtin.id,
+      label: currentLang === "en" ? builtin.label : (builtin.labelZh || builtin.label),
+      svg: builtin.svg,
+    };
+  }
+  if (tab && tab.startsWith("plugin:")) {
+    const pid = tab.slice(7);
+    const p = pluginPanelsMeta.find((x) => x.id === pid);
+    return {
+      id: tab,
+      label: p ? (p.title || p.id) : pid,
+      svg: _PLUGIN_PANEL_SVG,
+    };
+  }
+  return _inspectorTabMeta("changes");
+}
+
+function _inspectorBadgeText(tab) {
+  if (tab === "changes" && _inspectorBadges.changes > 0) return String(_inspectorBadges.changes);
+  if (tab === "schedules" && _inspectorBadges.schedules > 0) return String(_inspectorBadges.schedules);
+  if (tab === "plan" && _inspectorBadges.planStatus) {
+    return _inspectorBadges.planStatus === "draft" ? (currentLang === "en" ? "Draft" : "草稿") : "";
+  }
+  return "";
+}
+
+function setInspectorBadge(key, val) {
+  if (!(key in _inspectorBadges)) return;
+  _inspectorBadges[key] = val;
+  syncInspectorTabsDOM();
 }
 
 function syncInspectorTabsDOM() {
-  const tabBar = document.querySelector(".insp-tabs");
-  if (!tabBar) return;
-  const openSet = new Set(openInspectorTabs);
-  const pinnedOrder = openInspectorTabs.filter((id) => pinnedInspectorTabs.has(id));
-  const normalOrder = openInspectorTabs.filter((id) => !pinnedInspectorTabs.has(id));
-  const ordered = [...pinnedOrder, ...normalOrder];
-
-  tabBar.querySelectorAll(".insp-tab").forEach((btn) => {
-    const id = btn.dataset.tab || "";
-    const isOpen = openSet.has(id);
-    const isPinned = pinnedInspectorTabs.has(id);
-    btn.classList.toggle("tab-closed", !isOpen);
-    btn.classList.toggle("pinned", isPinned);
-    btn.classList.toggle("active", isOpen && activeInspectorTab === id);
-    const ord = ordered.indexOf(id);
-    btn.style.order = ord >= 0 ? String(ord) : "999";
-    btn.title = isPinned
-      ? (currentLang === "en" ? "Pinned tab (right-click to unpin)" : "已固定标签（右键取消固定）")
-      : (currentLang === "en" ? "Middle-click to close · Right-click to pin" : "中键关闭 · 右键固定");
-  });
-  updateInspectorTabsOverflow();
+  const meta = _inspectorTabMeta(activeInspectorTab);
+  const icEl = $("insp-sw-ic");
+  const lblEl = $("insp-sw-lbl");
+  const badgeEl = $("insp-sw-badge");
+  if (icEl) icEl.innerHTML = meta.svg;
+  if (lblEl) lblEl.textContent = meta.label;
+  if (badgeEl) {
+    const bTxt = _inspectorBadgeText(activeInspectorTab);
+    badgeEl.textContent = bTxt;
+    badgeEl.classList.toggle("hidden", !bTxt);
+  }
+  const menu = $("insp-switcher-menu");
+  if (menu && !menu.classList.contains("hidden")) renderInspectorSwitcherMenu();
 }
 
-function updateInspectorTabsOverflow() {
-  const bar = document.querySelector(".insp-tabs");
-  if (!bar) return;
-  const overflow = bar.scrollWidth > bar.clientWidth + 2;
-  bar.classList.toggle("fade-left", overflow && bar.scrollLeft > 4);
-  bar.classList.toggle("fade-right", overflow && bar.scrollLeft + bar.clientWidth < bar.scrollWidth - 4);
-}
+function updateInspectorTabsOverflow() {}
 
 function ensureInspectorTabOpen(tab) {
   if (!tab) return false;
-  if (!openInspectorTabs.includes(tab)) {
-    openInspectorTabs.push(tab);
-    _saveInspectorTabPrefs();
-  }
+  if (!openInspectorTabs.includes(tab)) openInspectorTabs.push(tab);
   syncInspectorTabsDOM();
   return true;
-}
-
-function closeInspectorTab(tab, { userInitiated = true } = {}) {
-  if (!tab || pinnedInspectorTabs.has(tab)) return;
-  const idx = openInspectorTabs.indexOf(tab);
-  if (idx < 0) return;
-  openInspectorTabs.splice(idx, 1);
-  if (userInitiated) dismissedTabsThisTurn.add(tab);
-  _saveInspectorTabPrefs();
-
-  if (!openInspectorTabs.length) {
-    syncInspectorTabsDOM();
-    closeInspector();
-    return;
-  }
-  if (activeInspectorTab === tab) {
-    const next = openInspectorTabs[Math.min(idx, openInspectorTabs.length - 1)];
-    switchInspectorTab(next);
-  } else {
-    syncInspectorTabsDOM();
-  }
-}
-
-function togglePinInspectorTab(tab) {
-  if (!tab) return;
-  if (pinnedInspectorTabs.has(tab)) pinnedInspectorTabs.delete(tab);
-  else pinnedInspectorTabs.add(tab);
-  _saveInspectorTabPrefs();
-  syncInspectorTabsDOM();
 }
 
 function _isUserTypingInInspector() {
@@ -2979,63 +2970,41 @@ function _isUserTypingInInspector() {
 }
 
 function autoWakeInspectorTab(tab, { forceFocus = false } = {}) {
-  if (!tab) return;
+  if (!tab || tab === "tasks") return;
   if (!autoOpenInspectorEnabled) return;
   if (!forceFocus && dismissedTabsThisTurn.has(tab)) return;
-  ensureInspectorTabOpen(tab);
-  // Don't yank focus away if the user is actively typing in /btw or annotating Plan.
   if (!forceFocus && isInspectorOpen() && activeInspectorTab !== tab && _isUserTypingInInspector()) {
     return;
   }
   openInspector(tab);
 }
 
-function wireInspectorTabEvents(btn) {
-  if (!btn || btn.dataset.wired === "1") return;
-  btn.dataset.wired = "1";
-  const tab = btn.dataset.tab;
-  btn.addEventListener("click", (e) => {
-    if (e.target.closest(".tab-close")) {
-      e.stopPropagation();
-      closeInspectorTab(tab, { userInitiated: true });
-      return;
-    }
-    switchInspectorTab(tab);
-  });
-  btn.addEventListener("auxclick", (e) => {
-    if (e.button === 1) {
-      e.preventDefault();
-      closeInspectorTab(tab, { userInitiated: true });
-    }
-  });
-  btn.addEventListener("contextmenu", (e) => {
-    e.preventDefault();
-    togglePinInspectorTab(tab);
-  });
+function closeInspectorSwitcherMenu() {
+  $("insp-switcher-menu")?.classList.add("hidden");
+  $("insp-switcher-btn")?.setAttribute("aria-expanded", "false");
 }
 
-function closeInspectorAddMenu() {
-  $("insp-add-menu")?.classList.add("hidden");
-  $("insp-add-btn")?.setAttribute("aria-expanded", "false");
-}
-
-function renderInspectorAddMenu() {
-  const menu = $("insp-add-menu");
+function renderInspectorSwitcherMenu() {
+  const menu = $("insp-switcher-menu");
   if (!menu) return;
   menu.innerHTML = "";
-  const openSet = new Set(openInspectorTabs);
 
   const addSection = (title, items) => {
     if (!items.length) return;
     menu.appendChild(el("div", "insp-add-sec", title));
     items.forEach((it) => {
-      const isOpen = openSet.has(it.id);
-      const row = el("button", "insp-add-item" + (isOpen ? " is-open" : ""));
+      const isActive = activeInspectorTab === it.id;
+      const row = el("button", "insp-add-item" + (isActive ? " is-active" : ""));
       row.type = "button";
-      row.appendChild(el("span", null, currentLang === "en" ? it.label : (it.labelZh || it.label)));
-      row.appendChild(el("span", "ia-state", isOpen ? (currentLang === "en" ? "Open" : "已开") : "+"));
+      row.setAttribute("role", "menuitem");
+      const left = el("span", "ia-left");
+      left.innerHTML = it.svg || _PLUGIN_PANEL_SVG;
+      left.appendChild(el("span", "ia-lbl", currentLang === "en" ? it.label : (it.labelZh || it.label)));
+      row.appendChild(left);
+      const badge = _inspectorBadgeText(it.id);
+      row.appendChild(el("span", "ia-state mono", badge || (isActive ? "✓" : "")));
       row.onclick = () => {
-        closeInspectorAddMenu();
+        closeInspectorSwitcherMenu();
         dismissedTabsThisTurn.delete(it.id);
         openInspector(it.id);
       };
@@ -3043,11 +3012,23 @@ function renderInspectorAddMenu() {
     });
   };
 
-  addSection(currentLang === "en" ? "Built-in Panels" : "内置面板", BUILTIN_INSPECTOR_TABS);
+  addSection(
+    currentLang === "en" ? "Workspace" : "工作区面板",
+    BUILTIN_INSPECTOR_TABS.filter((t) => t.group === "workspace")
+  );
+  addSection(
+    currentLang === "en" ? "Monitor & Automation" : "监控与自动化",
+    BUILTIN_INSPECTOR_TABS.filter((t) => t.group === "system")
+  );
   if (pluginPanelsMeta.length) {
     addSection(
       currentLang === "en" ? "Plugin Panels" : "插件面板",
-      pluginPanelsMeta.map((p) => ({ id: "plugin:" + p.id, label: p.title || p.id, labelZh: p.title || p.id }))
+      pluginPanelsMeta.map((p) => ({
+        id: "plugin:" + p.id,
+        label: p.title || p.id,
+        labelZh: p.title || p.id,
+        svg: _PLUGIN_PANEL_SVG,
+      }))
     );
   }
 
@@ -3061,7 +3042,7 @@ function renderInspectorAddMenu() {
     _saveInspectorTabPrefs();
   });
   foot.appendChild(cb);
-  foot.appendChild(el("span", null, currentLang === "en" ? "Auto-open relevant tabs" : "自动打开相关面板"));
+  foot.appendChild(el("span", null, currentLang === "en" ? "Auto-open relevant panel" : "自动打开相关面板"));
   menu.appendChild(foot);
 }
 
@@ -3112,7 +3093,12 @@ document.addEventListener("visibilitychange", () => {
 });
 
 function openInspector(tab) {
-  const target = tab || (openInspectorTabs.includes(activeInspectorTab) ? activeInspectorTab : (openInspectorTabs[0] || "cockpit"));
+  if (tab === "tasks") {
+    if (typeof openInChatTodos === "function") openInChatTodos();
+    return;
+  }
+  const fallback = (activeInspectorTab && activeInspectorTab !== "tasks") ? activeInspectorTab : "changes";
+  const target = tab || fallback;
   ensureInspectorTabOpen(target);
   $("app").classList.add("insp-open");
   if (compactLeft) $("app").classList.add("side-collapsed");
@@ -3125,12 +3111,17 @@ function closeInspector() {
   $("app").classList.remove("insp-open");
   syncPaneLayout();
   $("toggle-inspector").classList.remove("active");
-  closeInspectorAddMenu();
+  closeInspectorSwitcherMenu();
+  $("plan-more-menu")?.classList.add("hidden");
   stopPluginPanelRefresh();
   try { localStorage.setItem("codelet_insp_open", "0"); } catch (_) {}
 }
 function switchInspectorTab(tab) {
   if (!tab) return;
+  if (tab === "tasks") {
+    if (typeof openInChatTodos === "function") openInChatTodos();
+    return;
+  }
   stopPluginPanelRefresh();
   ensureInspectorTabOpen(tab);
   activeInspectorTab = tab;
@@ -3241,49 +3232,23 @@ function formatPluginRefreshOption(seconds) {
 }
 
 function syncPluginPanels(panels) {
-  const tabBar = document.querySelector(".insp-tabs");
   const insp = $("inspector");
-  if (!tabBar || !insp) return;
+  if (!insp) return;
   pluginPanelsMeta = Array.isArray(panels) ? panels : [];
   const keepIds = new Set(pluginPanelsMeta.map((p) => "plugin:" + p.id));
 
-  // Remove tabs/panes belonging to unmounted plugins.
-  tabBar.querySelectorAll(".insp-tab[data-dynamic='1']").forEach((btn) => {
-    if (!keepIds.has(btn.dataset.tab)) btn.remove();
-  });
+  // Remove panes belonging to unmounted plugins.
   insp.querySelectorAll(".insp-pane[data-dynamic='1']").forEach((pane) => {
     if (!keepIds.has(pane.dataset.pane)) pane.remove();
   });
-  const beforeLen = openInspectorTabs.length;
   openInspectorTabs = openInspectorTabs.filter((id) => !id.startsWith("plugin:") || keepIds.has(id));
-  if (openInspectorTabs.length !== beforeLen) _saveInspectorTabPrefs();
 
   if (activeInspectorTab.startsWith("plugin:") && !keepIds.has(activeInspectorTab)) {
-    const fallback = openInspectorTabs[0] || "cockpit";
-    switchInspectorTab(fallback);
+    switchInspectorTab("changes");
   }
 
   pluginPanelsMeta.forEach((p) => {
     const key = "plugin:" + p.id;
-    let btn = tabBar.querySelector(`.insp-tab[data-tab="${CSS.escape(key)}"]`);
-    if (!btn) {
-      btn = document.createElement("button");
-      btn.className = "insp-tab";
-      btn.type = "button";
-      btn.dataset.tab = key;
-      btn.dataset.dynamic = "1";
-      btn.setAttribute("role", "tab");
-      btn.innerHTML = `<svg class="tab-ic" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>`;
-      btn.appendChild(el("span", "tab-lbl", p.title || p.id));
-      const x = el("span", "tab-close", "×");
-      x.setAttribute("role", "button");
-      x.setAttribute("tabindex", "-1");
-      x.setAttribute("aria-label", "Close tab");
-      x.title = currentLang === "en" ? "Close tab (middle-click)" : "关闭标签 (中键)";
-      btn.appendChild(x);
-      wireInspectorTabEvents(btn);
-      tabBar.appendChild(btn);
-    }
     let pane = insp.querySelector(`.insp-pane[data-pane="${CSS.escape(key)}"]`);
     if (!pane) {
       pane = el("section", "insp-pane plugin-pane");
@@ -4168,36 +4133,41 @@ function renderPluginPanelData(ev) {
 }
 $("toggle-inspector").addEventListener("click", () => {
   if ($("app").classList.contains("insp-open")) closeInspector();
-  else openInspector(openInspectorTabs.includes(activeInspectorTab) ? activeInspectorTab : (openInspectorTabs[0] || "cockpit"));
+  else openInspector((activeInspectorTab && activeInspectorTab !== "tasks") ? activeInspectorTab : "changes");
 });
 $("close-inspector").addEventListener("click", closeInspector);
-document.querySelectorAll(".insp-tab").forEach((b) => wireInspectorTabEvents(b));
-document.querySelector(".insp-tabs")?.addEventListener("wheel", (e) => {
-  const bar = e.currentTarget;
-  if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-    bar.scrollLeft += e.deltaY;
-  }
-}, { passive: true });
-document.querySelector(".insp-tabs")?.addEventListener("scroll", updateInspectorTabsOverflow, { passive: true });
-window.addEventListener("resize", updateInspectorTabsOverflow);
 document.addEventListener("click", (e) => {
   if (!e.target.closest(".pl-more-wrap")) _closeAllPluginMoreMenus();
+  if (!e.target.closest(".insp-switcher-wrap")) closeInspectorSwitcherMenu();
+  if (!e.target.closest(".plan-more-wrap")) {
+    $("plan-more-menu")?.classList.add("hidden");
+    $("plan-more-btn")?.setAttribute("aria-expanded", "false");
+  }
 });
-$("insp-add-btn")?.addEventListener("click", (e) => {
+$("insp-switcher-btn")?.addEventListener("click", (e) => {
   e.stopPropagation();
-  const menu = $("insp-add-menu");
+  const menu = $("insp-switcher-menu");
   if (!menu) return;
   const opening = menu.classList.contains("hidden");
   if (opening) {
-    renderInspectorAddMenu();
+    renderInspectorSwitcherMenu();
     menu.classList.remove("hidden");
-    $("insp-add-btn").setAttribute("aria-expanded", "true");
+    $("insp-switcher-btn").setAttribute("aria-expanded", "true");
   } else {
-    closeInspectorAddMenu();
+    closeInspectorSwitcherMenu();
   }
 });
-document.addEventListener("click", (e) => {
-  if (!e.target.closest(".insp-add-wrap")) closeInspectorAddMenu();
+$("plan-more-btn")?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  const menu = $("plan-more-menu");
+  if (!menu) return;
+  const opening = menu.classList.contains("hidden");
+  menu.classList.toggle("hidden", !opening);
+  $("plan-more-btn")?.setAttribute("aria-expanded", String(opening));
+});
+$("plan-more-menu")?.addEventListener("click", () => {
+  $("plan-more-menu")?.classList.add("hidden");
+  $("plan-more-btn")?.setAttribute("aria-expanded", "false");
 });
 syncInspectorTabsDOM();
 
@@ -5052,51 +5022,96 @@ function saveTodos(nextList) {
 }
 let completedTodoBatches = [];
 let _todoDoneTimer = 0;
+let _todoExpanded = false;
+let _todoHovered = false;
+let _todoAutoHidePending = false;
+
+function _scheduleTodoAutoHide() {
+  clearTimeout(_todoDoneTimer);
+  _todoDoneTimer = 0;
+  _todoAutoHidePending = true;
+  if (_todoHovered || _todoExpanded) return;
+  _todoDoneTimer = setTimeout(() => {
+    _todoDoneTimer = 0;
+    if (_todoHovered || _todoExpanded) return;
+    _todoAutoHidePending = false;
+    const bar = $("todo-bar");
+    if (bar) {
+      bar.classList.add("hidden");
+      bar.classList.remove("all-done", "is-expanded");
+    }
+    $("tb-sheet")?.classList.add("hidden");
+    $("tb-head")?.setAttribute("aria-expanded", "false");
+  }, 6000);
+}
+
+function setTodoSheetOpen(open) {
+  _todoExpanded = Boolean(open);
+  const bar = $("todo-bar");
+  const sheet = $("tb-sheet");
+  const head = $("tb-head");
+  if (bar) bar.classList.toggle("is-expanded", _todoExpanded);
+  if (sheet) sheet.classList.toggle("hidden", !_todoExpanded);
+  if (head) head.setAttribute("aria-expanded", String(_todoExpanded));
+  if (!_todoExpanded && _todoAutoHidePending) _scheduleTodoAutoHide();
+}
+
+function openInChatTodos() {
+  const bar = $("todo-bar");
+  if (!bar) return;
+  if (!currentTodos.length && !completedTodoBatches.length) {
+    showToast(currentLang === "en" ? "No active task checklist in this chat" : "当前对话暂无任务清单", { level: "info" });
+    return;
+  }
+  clearTimeout(_todoDoneTimer);
+  _todoDoneTimer = 0;
+  _todoAutoHidePending = false;
+  bar.classList.remove("hidden");
+  setTodoSheetOpen(true);
+}
 
 function renderTodos(todos, completedBatches = undefined, justCompleted = 0) {
-  const prevActiveCount = currentTodos.length;
   const list = Array.isArray(todos) ? todos : [];
   currentTodos = list;
   if (Array.isArray(completedBatches)) {
     completedTodoBatches = completedBatches;
-  }
-  // Smart auto-wake: when a new active checklist starts, surface the Tasks tab automatically.
-  if (list.length > 0 && prevActiveCount === 0 && list.some((t) => t.status !== "completed")) {
-    autoWakeInspectorTab("tasks");
   }
   const done = list.filter((t) => t.status === "completed").length;
   const allDone = list.length > 0 && done === list.length;
   const active = list.find((t) => t.status === "in_progress");
   const hasHistory = completedTodoBatches.length > 0;
 
-  // Badge reflects active checklist only (0 when completed & archived).
-  $("tab-tasks-cnt").textContent = list.length ? `${done}/${list.length}` : "0";
-  $("tasks-progress-lbl").textContent = list.length
-    ? `${done} of ${list.length} completed`
-    : (currentLang === "en" ? "No active checklist" : "当前无进行中任务");
-  $("tasks-fill").style.width = list.length ? `${Math.round((done / list.length) * 100)}%` : "0%";
+  const progressLbl = $("tasks-progress-lbl");
+  if (progressLbl) {
+    progressLbl.textContent = list.length
+      ? (currentLang === "en" ? `${done} of ${list.length} completed` : `已完成 ${done} / ${list.length}`)
+      : (currentLang === "en" ? "No active checklist" : "当前无进行中任务");
+  }
+  const fillEl = $("tasks-fill");
+  if (fillEl) {
+    fillEl.style.width = list.length
+      ? `${Math.round((done / list.length) * 100)}%`
+      : (justCompleted > 0 ? "100%" : "0%");
+  }
   const acts = $("tasks-acts");
   if (acts) acts.classList.toggle("hidden", !list.length && !hasHistory);
   const doneBtn = $("tasks-complete-all");
   if (doneBtn) doneBtn.classList.toggle("hidden", !list.length || allDone);
 
-  // Sticky compact bar above composer: auto-dismiss 6s after a batch finishes.
+  // In-chat expandable bar above composer: auto-collapses & fades out 6s after completion (pauses on hover/open).
   const bar = $("todo-bar");
   clearTimeout(_todoDoneTimer);
   _todoDoneTimer = 0;
+  _todoAutoHidePending = false;
   if (!list.length && justCompleted > 0) {
     bar.classList.remove("hidden");
     bar.classList.add("all-done");
     $("tb-text").textContent = currentLang === "en" ? "All tasks completed" : "全部任务已完成";
     $("tb-count").textContent = `${justCompleted}/${justCompleted}`;
-    _todoDoneTimer = setTimeout(() => {
-      _todoDoneTimer = 0;
-      if (!currentTodos.length) {
-        bar.classList.add("hidden");
-        bar.classList.remove("all-done");
-      }
-    }, 6000);
+    setTodoSheetOpen(false);
+    _scheduleTodoAutoHide();
   } else if (!list.length) {
+    setTodoSheetOpen(false);
     bar.classList.add("hidden");
     bar.classList.remove("all-done");
   } else {
@@ -5105,10 +5120,8 @@ function renderTodos(todos, completedBatches = undefined, justCompleted = 0) {
     $("tb-text").textContent = active ? (active.activeForm || active.content) : (allDone ? (currentLang === "en" ? "All tasks completed" : "全部任务已完成") : list[0].content);
     $("tb-count").textContent = `${done}/${list.length}`;
     if (allDone) {
-      _todoDoneTimer = setTimeout(() => {
-        _todoDoneTimer = 0;
-        bar.classList.add("hidden");
-      }, 6000);
+      setTodoSheetOpen(false);
+      _scheduleTodoAutoHide();
     }
   }
 
@@ -5187,15 +5200,25 @@ function renderTodos(todos, completedBatches = undefined, justCompleted = 0) {
     }
   }
 }
-$("todo-bar").addEventListener("click", (e) => {
+$("tb-head")?.addEventListener("click", (e) => {
   if (e.target.closest("#tb-clear")) return;
-  openInspector("tasks");
+  setTodoSheetOpen(!_todoExpanded);
 });
-$("todo-bar").addEventListener("keydown", (e) => {
-  if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openInspector("tasks"); }
+$("tb-head")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setTodoSheetOpen(!_todoExpanded); }
+});
+$("todo-bar")?.addEventListener("mouseenter", () => {
+  _todoHovered = true;
+  clearTimeout(_todoDoneTimer);
+  _todoDoneTimer = 0;
+});
+$("todo-bar")?.addEventListener("mouseleave", () => {
+  _todoHovered = false;
+  if (_todoAutoHidePending && !_todoExpanded) _scheduleTodoAutoHide();
 });
 $("tb-clear")?.addEventListener("click", (e) => {
   e.stopPropagation();
+  setTodoSheetOpen(false);
   saveTodos([]);
 });
 $("tasks-complete-all")?.addEventListener("click", () => {
@@ -5203,27 +5226,47 @@ $("tasks-complete-all")?.addEventListener("click", () => {
 });
 $("tasks-clear")?.addEventListener("click", () => {
   completedTodoBatches = [];
+  setTodoSheetOpen(false);
   renderTodos([], []);
   send({ type: "set_todos", todos: [], clear_history: true });
 });
 
 // ---------- Git Changes & Diff ----------
+let _gitFilesCollapsed = false;
+function _syncGitFilesToggle(fileCount = 0) {
+  const ul = $("git-files");
+  const btn = $("git-files-toggle");
+  const hasDiff = !$("git-diff-wrap")?.classList.contains("hidden");
+  if (!hasDiff || fileCount <= 0) _gitFilesCollapsed = false;
+  if (ul) ul.classList.toggle("is-collapsed", _gitFilesCollapsed);
+  if (btn) {
+    btn.classList.toggle("hidden", !hasDiff || fileCount <= 0);
+    btn.textContent = _gitFilesCollapsed
+      ? (currentLang === "en" ? `Files (${fileCount}) ▾` : `展开 ${fileCount} 文件 ▾`)
+      : (currentLang === "en" ? "Hide list ▴" : "收起列表 ▴");
+  }
+}
+let _lastGitFileCount = 0;
 async function loadGitChanges() {
   const data = await safe("/api/git/changes");
   const ul = $("git-files"); ul.innerHTML = "";
   if (!data || !data.is_git) {
+    _lastGitFileCount = 0;
     $("git-branch").textContent = "not a git repo";
-    $("tab-changes-cnt").textContent = "0";
+    setInspectorBadge("changes", 0);
     ul.appendChild(el("li", "muted", "Current workspace is not a Git repository."));
     $("git-diff-wrap").classList.add("hidden");
+    _syncGitFilesToggle(0);
     return;
   }
   $("git-branch").textContent = data.branch || "HEAD";
   const files = data.files || [];
-  $("tab-changes-cnt").textContent = String(files.length);
+  _lastGitFileCount = files.length;
+  setInspectorBadge("changes", files.length);
   if (!files.length) {
     ul.appendChild(el("li", "muted", "Working tree clean — no modified files."));
     $("git-diff-wrap").classList.add("hidden");
+    _syncGitFilesToggle(0);
     return;
   }
   files.forEach((f) => {
@@ -5237,6 +5280,7 @@ async function loadGitChanges() {
     li.onclick = () => openGitDiff(f.path);
     ul.appendChild(li);
   });
+  _syncGitFilesToggle(files.length);
 }
 async function openGitDiff(path) {
   activeDiffPath = path;
@@ -5251,9 +5295,18 @@ async function openGitDiff(path) {
     pre.appendChild(el("span", cls, line + "\n"));
   });
   $("git-diff-wrap").classList.remove("hidden");
+  _syncGitFilesToggle(_lastGitFileCount);
 }
 $("git-refresh").addEventListener("click", loadGitChanges);
-$("git-diff-close").addEventListener("click", () => { activeDiffPath = ""; $("git-diff-wrap").classList.add("hidden"); });
+$("git-files-toggle")?.addEventListener("click", () => {
+  _gitFilesCollapsed = !_gitFilesCollapsed;
+  _syncGitFilesToggle(_lastGitFileCount);
+});
+$("git-diff-close").addEventListener("click", () => {
+  activeDiffPath = "";
+  $("git-diff-wrap").classList.add("hidden");
+  _syncGitFilesToggle(_lastGitFileCount);
+});
 
 function renderCockpitCacheInfo(container, cache, en) {
   if (!container) return;
@@ -5413,7 +5466,7 @@ function buildPaletteItems(query) {
       name: en ? "Start Background Goal (/goal)" : "发起后台自主目标 (/goal)",
       desc: en ? "Run an autonomous background goal with budget & turn cap" : "设定预算与步数上限，在后台自动推进任务",
       kw: "goal autonomy background 后台 目标 自主",
-      run: () => { openInspector("tasks"); switchTasksSubtab("goals"); $("goals-create-form")?.classList.remove("hidden"); $("goal-prompt")?.focus(); },
+      run: () => { openInspector("schedules"); switchTasksSubtab("goals"); $("goals-create-form")?.classList.remove("hidden"); $("goal-prompt")?.focus(); },
     },
     {
       tab: "action", icon: "⬇️",
@@ -5452,10 +5505,10 @@ function buildPaletteItems(query) {
     },
     {
       tab: "panel", icon: "📋",
-      name: en ? "Open Tasks & Goals" : "打开任务与后台目标",
-      desc: en ? "Live todo checklist & background goal runs" : "查看当前待办清单与后台自主目标",
-      kw: "tasks todo goals 任务 清单 待办",
-      run: () => openInspector("tasks"),
+      name: en ? "Show In-Chat Task Checklist (/todos)" : "展开当前任务清单 (/todos)",
+      desc: en ? "Expand live todo checklist above the composer" : "在输入框上方就地展开当前对话任务清单",
+      kw: "tasks todo checklist 任务 清单 待办",
+      run: () => openInChatTodos(),
     },
     {
       tab: "panel", icon: "🔔",
@@ -6940,7 +6993,8 @@ function restoreView(id) {
   try { view = JSON.parse(localStorage.getItem(viewKey())); } catch (_) {}
   if (!view) return;
   if (!compactLeft && !$("app").classList.contains("overlay-right")) {
-    if (view.open && [...document.querySelectorAll(".insp-tab")].some(el=>el.dataset.tab===view.tab)) openInspector(view.tab);
+    const targetTab = view.tab === "tasks" ? "changes" : view.tab;
+    if (view.open && [...document.querySelectorAll(".insp-pane")].some(el=>el.dataset.pane===targetTab)) openInspector(targetTab);
     else closeInspector();
   }
   document.querySelectorAll("#inspector details[id]").forEach(d=>{ d.open = view.panes?.includes(d.id) || false; });
@@ -8402,7 +8456,8 @@ document.addEventListener("keydown", (e) => {
     $("tel-popover")?.classList.add("hidden");
     $("inbox-popover")?.classList.add("hidden");
     $("git-cp-menu")?.classList.add("hidden");
-    $("insp-add-menu")?.classList.add("hidden");
+    closeInspectorSwitcherMenu();
+    $("plan-more-menu")?.classList.add("hidden");
     if (typeof hidePlanOverlays === "function") hidePlanOverlays();
   }
 });
@@ -12569,14 +12624,13 @@ function setPlanCollapsed(ver, collapsed) {
 
 function renderPlanPane(plan) {
   activePlan = plan && typeof plan === "object" && plan.content ? plan : null;
-  const dot = $("tab-plan-dot");
   const emptyEl = $("plan-empty");
   const activeEl = $("plan-active");
   if (!emptyEl || !activeEl) return;
 
   if (!activePlan) {
     selectedPlanVer = null;
-    if (dot) { dot.classList.add("hidden"); dot.classList.remove("approved", "completed"); }
+    setInspectorBadge("planStatus", "");
     emptyEl.classList.remove("hidden");
     activeEl.classList.add("hidden");
     return;
@@ -12593,11 +12647,7 @@ function renderPlanPane(plan) {
   const canCollapse = curStatus === "approved" || curStatus === "completed";
   const collapsed = canCollapse && isPlanCollapsed(cur);
 
-  if (dot) {
-    dot.classList.remove("hidden");
-    dot.classList.toggle("approved", latestStatus === "approved");
-    dot.classList.toggle("completed", latestStatus === "completed");
-  }
+  setInspectorBadge("planStatus", latestStatus);
   emptyEl.classList.add("hidden");
   activeEl.classList.remove("hidden");
 
@@ -12825,7 +12875,8 @@ try {
   if (localStorage.getItem("codelet_side_collapsed") === "1") $("app").classList.add("side-collapsed");
   syncPaneLayout();
   const savedTab = localStorage.getItem("codelet_insp_tab");
-  if (savedTab) activeInspectorTab = savedTab;
+  if (savedTab && savedTab !== "tasks") activeInspectorTab = savedTab;
+  syncInspectorTabsDOM();
   if (!$("app").classList.contains("overlay-right") && localStorage.getItem("codelet_insp_open") === "1") openInspector(activeInspectorTab);
 } catch (_) {
   applyTheme(null);
@@ -13079,6 +13130,7 @@ async function loadSchedules() {
 function renderSchedulesList(jobs, pluginJobs = []) {
   const cntEl = $("tab-schedules-cnt");
   const activeCnt = [...jobs, ...pluginJobs].filter((j) => j && j.enabled).length;
+  setInspectorBadge("schedules", activeCnt);
   if (cntEl) {
     cntEl.textContent = String(activeCnt);
     cntEl.classList.toggle("hidden", activeCnt === 0);
@@ -14442,16 +14494,17 @@ document.addEventListener("click", (e) => {
   }
 });
 
-// Tasks panel subtabs: Current Checklist vs Background Goals
+// Automation panel subtabs: Schedules vs Background Goals
 function switchTasksSubtab(which) {
   const isGoals = which === "goals";
-  $("tasks-tab-todo")?.classList.toggle("active", !isGoals);
+  $("auto-tab-sched")?.classList.toggle("active", !isGoals);
   $("tasks-tab-goals")?.classList.toggle("active", isGoals);
-  $("tasks-todo-view")?.classList.toggle("hidden", isGoals);
+  $("auto-sched-view")?.classList.toggle("hidden", isGoals);
   $("tasks-goals-view")?.classList.toggle("hidden", !isGoals);
   if (isGoals) loadGoalsBoard();
+  else loadSchedules();
 }
-$("tasks-tab-todo")?.addEventListener("click", () => switchTasksSubtab("todo"));
+$("auto-tab-sched")?.addEventListener("click", () => switchTasksSubtab("sched"));
 $("tasks-tab-goals")?.addEventListener("click", () => switchTasksSubtab("goals"));
 $("goals-new-toggle")?.addEventListener("click", () => {
   $("goals-create-form")?.classList.toggle("hidden");
