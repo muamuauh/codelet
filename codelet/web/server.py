@@ -3067,14 +3067,50 @@ class Connection:
         except Exception as exc:
             self.send({"type": "error", "message": f"profile switch failed: {exc}"})
 
+    @staticmethod
+    def _append_pending_approvals(
+        events: list[dict[str, Any]],
+        *,
+        sink: WebSocketSink | None = None,
+        managed: ManagedSession | None = None,
+    ) -> list[dict[str, Any]]:
+        """Replay still-pending permission requests on `resumed_delta` reconnects.
+
+        Clients dismiss potentially stale approval modals on reconnect before
+        sending `resume`, and `WebSocketSink` delivers `permission_request`
+        out-of-band from the seq ring buffer.
+        """
+        out = list(events)
+        seen = {
+            (e.get("type"), str(e.get("id")))
+            for e in out
+            if isinstance(e, dict) and e.get("id") is not None
+        }
+        pending_frames: list[dict[str, Any]] = []
+        if managed is not None:
+            for _fut, frame in list(managed.pending.values()):
+                if frame.get("type") == "permission_request":
+                    pending_frames.append(dict(frame))
+        elif sink is not None and hasattr(sink, "pending_meta"):
+            for meta in list(sink.pending_meta.values()):
+                pending_frames.append({**meta, "background": False})
+        for frame in pending_frames:
+            key = (frame.get("type"), str(frame.get("id")))
+            if key not in seen:
+                seen.add(key)
+                out.append(frame)
+        return out
+
     async def _resume(self, session_id: str, *, last_seq: int | None = None) -> None:
         # Incremental reconnect on the currently active session when `last_seq` fits inside
         # the monotonic ring buffer (avoids re-sending full transcripts on mobile weak-net).
         if last_seq is not None:
             active_sink: TurnEventSink | None = None
+            active_managed: ManagedSession | None = None
             active_busy = False
             if self.managed is not None and self.managed.id == session_id:
                 active_sink = self.managed.sink
+                active_managed = self.managed
                 active_busy = self.managed.busy
             elif self.store is not None and self.store.id == session_id:
                 active_sink = self.sink
@@ -3082,6 +3118,11 @@ class Connection:
             if active_sink is not None:
                 events, gap = active_sink.events_since(last_seq)
                 if not gap:
+                    events = self._append_pending_approvals(
+                        events,
+                        sink=None if active_managed is not None else self.sink,
+                        managed=active_managed,
+                    )
                     self.send({
                         "type": "resumed_delta",
                         "id": session_id,
@@ -3109,6 +3150,7 @@ class Connection:
                     self.store = ms.store
                     self.managed = ms
                     ms.attach(self.outbound)
+                    events = self._append_pending_approvals(events, managed=ms)
                     self.send({
                         "type": "resumed_delta",
                         "id": session_id,
@@ -3151,6 +3193,7 @@ class Connection:
             if last_seq is not None:
                 events, gap = self.sink.events_since(last_seq)
                 if not gap:
+                    events = self._append_pending_approvals(events, sink=self.sink)
                     self.send({
                         "type": "resumed_delta",
                         "id": session_id,
@@ -3237,6 +3280,7 @@ class Connection:
             if last_seq is not None:
                 events, gap = bg.sink.events_since(last_seq)
                 if not gap:
+                    events = self._append_pending_approvals(events, sink=bg.sink)
                     self.send({
                         "type": "resumed_delta",
                         "id": session_id,

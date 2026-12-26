@@ -2263,6 +2263,7 @@ function render(ev) {
     case "permission_request": setTurnPhase("waiting"); return showDiff(ev);
     case "permission_resolved": return onPermissionResolved(ev);
     case "resumed_delta": {
+      if (ev.id && resumingId === ev.id) resumingId = "";
       if (typeof ev.latest_seq === "number") _lastEventSeq = ev.latest_seq;
       if (typeof ev.busy === "boolean") setBusy(ev.busy);
       if (Array.isArray(ev.events)) {
@@ -6828,6 +6829,9 @@ function onPermissionResolved(ev) {
 }
 function showDiff(ev) {
   if (!ev) return;
+  const rid = ev.id != null ? String(ev.id) : "";
+  if (rid && _approvalActive && String(_approvalActive.id) === rid) return;
+  if (rid && _approvalQueue.some((x) => x && String(x.id) === rid)) return;
   if (_approvalActive) {
     _approvalQueue.push(ev);
     const suffix = ` (+${_approvalQueue.length})`;

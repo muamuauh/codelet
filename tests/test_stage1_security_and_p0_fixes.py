@@ -452,3 +452,44 @@ def test_frontend_p0_contracts():
     assert "--z-popover: 300;" in style_css
     assert "--z-modal: 500;" in style_css
     assert "--z-modal-top: 600;" in style_css
+
+
+def test_resumed_delta_replays_pending_permission_requests():
+    from codelet.web.server import Connection, WebSocketSink
+
+    class _DummyOut:
+        def put_nowait(self, frame):
+            pass
+
+    sink = WebSocketSink(_DummyOut())  # type: ignore[arg-type]
+    sink.pending_meta["req-1"] = {
+        "type": "permission_request",
+        "id": "req-1",
+        "tool": "write_file",
+        "diff": "+hi",
+        "background": True,
+    }
+    # 1. Replays pending permission_request with background=False when not in delta events
+    out = Connection._append_pending_approvals([], sink=sink)
+    assert len(out) == 1
+    assert out[0]["type"] == "permission_request"
+    assert out[0]["id"] == "req-1"
+    assert out[0]["background"] is False
+
+    # 2. Deduplicates if already present in delta events
+    out_dedup = Connection._append_pending_approvals(
+        [{"type": "permission_request", "id": "req-1", "tool": "write_file"}],
+        sink=sink,
+    )
+    assert len(out_dedup) == 1
+
+    # 3. ManagedSession replays only permission_request (questions/plans stay in seq ring)
+    class _FakeManaged:
+        pending = {
+            "p1": (None, {"type": "permission_request", "id": "p1", "tool": "bash"}),
+            "q1": (None, {"type": "user_question", "id": "q1", "questions": []}),
+        }
+
+    out_m = Connection._append_pending_approvals([], managed=_FakeManaged())  # type: ignore[arg-type]
+    assert [e["id"] for e in out_m] == ["p1"]
+
