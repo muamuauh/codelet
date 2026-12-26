@@ -421,6 +421,45 @@ test('L0/L2 inline prediction helpers match history, advance smoothly, and chunk
   assert.equal(ctx.takeNextPredictionChunk('推送到远端吧'), '推送到');
 });
 
+test('Plan A center-pane typography stack and live trace 260px auto-scroll contract', () => {
+  const css = fs.readFileSync(path.join(__dirname, '..', 'codelet', 'web', 'static', 'style.css'), 'utf8');
+  assert.match(css, /--sans:\s*"Segoe UI Variable Text",\s*"Segoe UI",\s*"PingFang SC",\s*"Noto Sans SC"/);
+  assert.match(css, /--body-fs:\s*15px;/);
+  assert.match(css, /--measure-w:\s*780px;/);
+  assert.match(css, /\.turn-trace\.running \.trace-steps\s*\{[^}]*max-height:\s*260px;/);
+
+  const ctx = vm.createContext({ requestAnimationFrame: (fn) => fn() });
+  vm.runInContext(
+    app.slice(app.indexOf('function _updateTraceScrollCue('), app.indexOf('function ensureTrace(')),
+    ctx
+  );
+  const mkClassList = (init = []) => {
+    const s = new Set(init);
+    return {
+      contains: (c) => s.has(c),
+      toggle: (c, force) => { if (force) s.add(c); else s.delete(c); },
+    };
+  };
+  const a = {
+    traceEl: { open: true, classList: mkClassList(['turn-trace', 'running']) },
+    traceWrap: { classList: mkClassList(['trace-steps-wrap']) },
+    traceSteps: { scrollHeight: 520, clientHeight: 260, scrollTop: 0 },
+    traceJumpBtn: { classList: mkClassList(['trace-jump-bottom', 'hidden']) },
+    _traceUserScrolledUp: false,
+  };
+  ctx._syncTraceAutoScroll(a);
+  assert.equal(a.traceSteps.scrollTop, 520);
+  assert.equal(a.traceWrap.classList.contains('has-top-fade'), true);
+  assert.equal(a.traceJumpBtn.classList.contains('hidden'), true);
+
+  // User scrolls up -> auto-scroll pauses and jump button appears
+  a._traceUserScrolledUp = true;
+  a.traceSteps.scrollTop = 100;
+  ctx._syncTraceAutoScroll(a);
+  assert.equal(a.traceSteps.scrollTop, 100);
+  assert.equal(a.traceJumpBtn.classList.contains('hidden'), false);
+});
+
 
 
 

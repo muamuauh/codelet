@@ -1493,7 +1493,7 @@ function _refreshLiveThinkingStats(a) {
   const nowMs = Date.now();
   for (const card of a._openTools?.cards() || []) {
     if (card && card._ttime && card._startedMs > 0) {
-      const nextToolTime = `${fmtClockTime(card._startedMs / 1000)} · ${fmtDurationMs(Math.max(0, nowMs - card._startedMs), true)}`;
+      const nextToolTime = fmtDurationMs(Math.max(0, nowMs - card._startedMs), true);
       if (card._ttime.textContent !== nextToolTime) {
         card._ttime.textContent = nextToolTime;
         card._ttime.classList.remove("hidden");
@@ -1527,6 +1527,33 @@ function clearThinking(a) {
   if (t) t.remove();
 }
 
+function _updateTraceScrollCue(a) {
+  if (!a || !a.traceSteps || !a.traceWrap) return;
+  const box = a.traceSteps;
+  const isRunning = Boolean(a.traceEl && a.traceEl.classList.contains("running") && a.traceEl.open);
+  const overflowing = isRunning && (box.scrollHeight > box.clientHeight + 4);
+  const scrolledDown = overflowing && box.scrollTop > 8;
+  a.traceWrap.classList.toggle("has-top-fade", scrolledDown);
+  if (a.traceJumpBtn) {
+    const nearBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) < 20;
+    a.traceJumpBtn.classList.toggle("hidden", !overflowing || nearBottom);
+  }
+}
+
+function _syncTraceAutoScroll(a) {
+  if (!a || !a.traceSteps || !a.traceEl) return;
+  if (!a.traceEl.classList.contains("running") || !a.traceEl.open) return;
+  const run = () => {
+    if (!a.traceSteps) return;
+    if (!a._traceUserScrolledUp) {
+      a.traceSteps.scrollTop = a.traceSteps.scrollHeight;
+    }
+    _updateTraceScrollCue(a);
+  };
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
+  else run();
+}
+
 function ensureTrace(a, { open = true, running = true } = {}) {
   if (a.traceEl) return a.traceEl;
   const d = document.createElement("details");
@@ -1539,9 +1566,27 @@ function ensureTrace(a, { open = true, running = true } = {}) {
   const meta = el("span", "trace-meta mono", "");
   sum.appendChild(lbl);
   sum.appendChild(meta);
+  const wrap = el("div", "trace-steps-wrap");
+  const fadeTop = el("div", "trace-fade-top");
   const steps = el("div", "trace-steps");
+  const jumpBtn = el("button", "trace-jump-bottom hidden", currentLang === "en" ? "↓ Latest" : "↓ 最新步骤");
+  jumpBtn.type = "button";
+  jumpBtn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    a._traceUserScrolledUp = false;
+    steps.scrollTop = steps.scrollHeight;
+    _updateTraceScrollCue(a);
+  });
+  steps.addEventListener("scroll", () => {
+    const nearBottom = (steps.scrollHeight - steps.scrollTop - steps.clientHeight) < 24;
+    a._traceUserScrolledUp = !nearBottom;
+    _updateTraceScrollCue(a);
+  }, { passive: true });
+  wrap.appendChild(fadeTop);
+  wrap.appendChild(steps);
+  wrap.appendChild(jumpBtn);
   d.appendChild(sum);
-  d.appendChild(steps);
+  d.appendChild(wrap);
   // Always place the execution trace ABOVE the final answer bubble.
   a.body.insertBefore(d, a.bubble);
   a.traceEl = d;
@@ -1549,7 +1594,10 @@ function ensureTrace(a, { open = true, running = true } = {}) {
     a.traceTouched = true;
     a.keepTrace = !d.open;
   });
+  a.traceWrap = wrap;
   a.traceSteps = steps;
+  a.traceJumpBtn = jumpBtn;
+  a._traceUserScrolledUp = false;
   a.traceLabel = lbl;
   a.traceMeta = meta;
   return d;
@@ -1625,6 +1673,7 @@ function appendTraceNote(a, text) {
   note.innerHTML = renderMarkdown(clean);
   wireCodeCopies(note);
   a.traceSteps.appendChild(note);
+  if (typeof _syncTraceAutoScroll === "function") _syncTraceAutoScroll(a);
 }
 
 function appendTraceEvent(a, text, tsSec = 0) {
@@ -1639,6 +1688,7 @@ function appendTraceEvent(a, text, tsSec = 0) {
   timeEl.title = fmtFullDateTime(tVal);
   row.appendChild(timeEl);
   a.traceSteps.appendChild(row);
+  if (typeof _syncTraceAutoScroll === "function") _syncTraceAutoScroll(a);
 }
 
 function formatThinkingPreview(text) {
@@ -1757,6 +1807,7 @@ function appendTraceThinking(a, text, { streaming = false } = {}) {
   });
   a.traceSteps.appendChild(box);
   a.thinkCount += 1;
+  if (typeof _syncTraceAutoScroll === "function") _syncTraceAutoScroll(a);
   if (streaming) {
     a.activeThinkBox = box;
     a.activeThinkBody = body;
@@ -1871,11 +1922,11 @@ function appendToolCard(a, { name, input, tool_use_id = "", output = "", is_erro
   if (startedMs > 0) {
     ttime.title = fmtFullDateTime(startedMs / 1000);
     if (isRunning) {
-      ttime.textContent = `${fmtClockTime(startedMs / 1000)} · ${fmtDurationMs(Math.max(0, Date.now() - startedMs), true)}`;
+      ttime.textContent = fmtDurationMs(Math.max(0, Date.now() - startedMs), true);
     } else if (durationMs != null && Number.isFinite(Number(durationMs))) {
-      ttime.textContent = `${fmtClockTime(startedMs / 1000)} · ${fmtDurationMs(Number(durationMs))}`;
+      ttime.textContent = fmtDurationMs(Number(durationMs));
     } else {
-      ttime.textContent = fmtClockTime(startedMs / 1000);
+      ttime.classList.add("hidden");
     }
   } else {
     ttime.classList.add("hidden");
@@ -1930,6 +1981,7 @@ function appendToolCard(a, { name, input, tool_use_id = "", output = "", is_erro
   if (!isRunning && !is_error && _RO_EXPLORE_TOOLS.has(name || "")) {
     _compactTrailingReadOnlyTools(a);
   }
+  if (typeof _syncTraceAutoScroll === "function") _syncTraceAutoScroll(a);
   return card;
 }
 
@@ -1984,6 +2036,9 @@ function finalizeAssistantTurn(a, { cancelled = false, mode = "", turnCost = 0 }
   a.bubble.classList.toggle("empty-bubble", !hasFinalText);
   if (a.traceEl) {
     updateTraceSummary(a, { done: true, cancelled, showDuration: true });
+    a._traceUserScrolledUp = false;
+    if (a.traceWrap) a.traceWrap.classList.remove("has-top-fade");
+    if (a.traceJumpBtn) a.traceJumpBtn.classList.add("hidden");
     // Collapse thinking & tool calls automatically once the final answer is ready.
     const selected = window.getSelection();
     const reading = selected && !selected.isCollapsed && a.traceEl.contains(selected.anchorNode);
@@ -2195,7 +2250,7 @@ function render(ev) {
         if (card._ttime && card._startedMs > 0) {
           const endMs = ev.ts ? (ev.ts > 1e12 ? ev.ts : ev.ts * 1000) : Date.now();
           const durMs = Math.max(0, endMs - card._startedMs);
-          card._ttime.textContent = `${fmtClockTime(card._startedMs / 1000)} · ${fmtDurationMs(durMs)}`;
+          card._ttime.textContent = fmtDurationMs(durMs);
           card._ttime.classList.remove("hidden");
         }
         const badge = card.querySelector(".badge");
@@ -5731,7 +5786,7 @@ function fmtDurationMs(ms, live = false) {
 }
 function fmtLiveElapsed(startedMs) {
   if (!startedMs) return currentLang === "en" ? "running" : "运行中";
-  return `${fmtClockTime(startedMs / 1000)} · ${fmtDurationMs(Math.max(0, Date.now() - startedMs), true)}`;
+  return fmtDurationMs(Math.max(0, Date.now() - startedMs), true);
 }
 function fmtSessionTime(raw) {
   if (!raw) return "";
@@ -5749,8 +5804,7 @@ setInterval(() => {
     const now = Date.now();
     for (const card of current._openTools.cards()) {
       if (card._ttime && card._startedMs > 0) {
-        card._ttime.textContent = fmtClockTime(card._startedMs / 1000) + " · " +
-          fmtDurationMs(Math.max(0, now - card._startedMs), true);
+        card._ttime.textContent = fmtDurationMs(Math.max(0, now - card._startedMs), true);
       }
     }
   }
@@ -6985,8 +7039,9 @@ function _dismissStaleApprovalModal() {
   if (typeof approvalFocus !== "undefined") approvalFocus = null;
 }
 function toolBadge(running, failed) {
-  if (currentLang === "en") return running ? "Running" : failed ? "Error" : "Done";
-  return running ? "运行中" : failed ? "失败" : "完成";
+  if (running) return "";
+  if (failed) return currentLang === "en" ? "Error" : "失败";
+  return "✓";
 }
 function setTurnPhase(phase) {
   renderTurnPhase($("turn-phase"), phase, currentLang);
