@@ -147,3 +147,19 @@ test("classifies ASCII/Unicode diagrams vs long plain prose vs normal code", () 
   assert.doesNotMatch(pyHtml, /is-diagram/);
   assert.doesNotMatch(pyHtml, /class="code-fit"/);
 });
+
+test("fenced code blocks inside blockquotes render as styled code cards", () => {
+  const fence = "\x60".repeat(3);
+  const md = [
+    "> tests/telemetry.test.mjs 已完整验证通过 (7/7)，可直接执行：",
+    "> " + fence + "powershell",
+    "> Set-Location 'E:\\codes\\agy-cockpit'; node --test tests/*.test.mjs",
+    "> " + fence,
+    "> 若需要我申请一次性绕过沙箱，告诉我即可。",
+  ].join("\n");
+  const html = ctx.renderMarkdown(md);
+  assert.match(html, /^<blockquote>.*<\/blockquote>$/);
+  assert.match(html, /<div class="code-block">.*<span class="code-lang">powershell<\/span>/);
+  assert.doesNotMatch(html, /```powershell/);
+  assert.equal(incremental(md, 7), html);
+});

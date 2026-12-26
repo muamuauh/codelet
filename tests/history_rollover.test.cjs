@@ -422,11 +422,16 @@ test('L0/L2 inline prediction helpers match history, advance smoothly, and chunk
 });
 
 test('Plan A center-pane typography stack and live trace 260px auto-scroll contract', () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'codelet', 'web', 'static', 'index.html'), 'utf8');
   const css = fs.readFileSync(path.join(__dirname, '..', 'codelet', 'web', 'static', 'style.css'), 'utf8');
   assert.match(css, /--sans:\s*"Segoe UI Variable Text",\s*"Segoe UI",\s*"PingFang SC",\s*"Noto Sans SC"/);
   assert.match(css, /--body-fs:\s*15px;/);
-  assert.match(css, /--measure-w:\s*780px;/);
+  assert.match(css, /--measure-w:\s*clamp\(780px,\s*88cqw,\s*1180px\);/);
+  assert.match(css, /\.msg\.user \.body\s*\{\s*align-items:\s*flex-end;/);
+  assert.match(css, /\.hist-bucket\s*\{\s*border:\s*0;/);
   assert.match(css, /\.turn-trace\.running \.trace-steps\s*\{[^}]*max-height:\s*260px;/);
+  assert.ok(html.includes('id="top-hist-stat"'));
+  assert.match(html, /<textarea id="input" rows="1"/);
 
   const ctx = vm.createContext({ requestAnimationFrame: (fn) => fn() });
   vm.runInContext(

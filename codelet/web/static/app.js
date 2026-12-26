@@ -949,7 +949,7 @@ function _extractFencedBlocks(md, blocks) {
   }
   return outLines;
 }
-function renderMarkdown(md) {
+function renderMarkdown(md, depth = 0) {
   if (!md) return "";
   const blocks = [];
   const lines = _extractFencedBlocks(md, blocks), out = [];
@@ -970,7 +970,8 @@ function renderMarkdown(md) {
     if (/^>\s?/.test(line)) {
       const q = [];
       while (i < lines.length && /^>\s?/.test(lines[i])) { q.push(lines[i].replace(/^>\s?/, "")); i++; }
-      out.push(`<blockquote>${q.map((l) => renderInline(l)).join("<br />")}</blockquote>`);
+      const inner = depth < 4 ? renderMarkdown(q.join("\n"), depth + 1) : q.map((l) => renderInline(l)).join("<br />");
+      out.push(`<blockquote>${inner}</blockquote>`);
       continue;
     }
     if (line.includes("|") && i + 1 < lines.length && /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(lines[i + 1])) {
@@ -6378,6 +6379,7 @@ function appendTransientNote(node) {
 
 function renderHistoryModeBar({ bucketCount = null } = {}) {
   const host = typeof $ === "function" ? $("hist-mode-bar") : null;
+  const statEl = typeof $ === "function" ? $("top-hist-stat") : null;
   if (!host) return;
   const total = historySessionMeta.totalMessages || 0;
   const isBucketed = historyViewMode === "day" || historyViewMode === "week";
@@ -6387,79 +6389,154 @@ function renderHistoryModeBar({ bucketCount = null } = {}) {
     || (!historySessionMeta.isManaged && !isBucketed && !historySessionMeta.multiDay && total <= 20)
   ) {
     host.classList.add("hidden");
+    if (statEl) statEl.classList.add("hidden");
     return;
   }
 
-  let infoText = "";
+  let statText = "";
+  let popCountText = "";
   if (historyViewMode === "day" && bucketCount != null) {
-    infoText = currentLang === "en"
-      ? `${bucketCount} days · ${total} items`
-      : `按天折叠 · ${bucketCount} 天 / ${total} 条`;
+    statText = currentLang === "en" ? `· ${bucketCount}d · ${total}` : `· ${bucketCount} 天 · ${total} 条`;
+    popCountText = currentLang === "en" ? `${bucketCount}d / ${total}` : `${bucketCount} 天 / ${total} 条`;
   } else if (historyViewMode === "week" && bucketCount != null) {
-    infoText = currentLang === "en"
-      ? `${bucketCount} weeks · ${total} items`
-      : `按周折叠 · ${bucketCount} 周 / ${total} 条`;
+    statText = currentLang === "en" ? `· ${bucketCount}w · ${total}` : `· ${bucketCount} 周 · ${total} 条`;
+    popCountText = currentLang === "en" ? `${bucketCount}w / ${total}` : `${bucketCount} 周 / ${total} 条`;
   } else {
-    infoText = currentLang === "en" ? `${total} items` : `共 ${total} 条记录`;
+    statText = currentLang === "en" ? `· ${total} items` : `· ${total} 条`;
+    popCountText = currentLang === "en" ? `${total} items` : `共 ${total} 条`;
   }
 
+  const modeLabels = {
+    flat: currentLang === "en" ? "Flat" : "平铺",
+    day: currentLang === "en" ? "By Day" : "按天",
+    week: currentLang === "en" ? "By Week" : "按周",
+  };
+
   host.classList.remove("hidden");
+  if (statEl) {
+    statEl.textContent = statText;
+    statEl.classList.remove("hidden");
+  }
 
-  let inner = host.querySelector(".hist-mode-inner");
-  if (!inner) {
-    inner = el("div", "hist-mode-inner");
-    inner.appendChild(el("span", "hist-mode-info", infoText));
+  let wrap = host.querySelector(".hist-view-wrap");
+  if (!wrap) {
+    host.innerHTML = "";
+    wrap = el("div", "hist-view-wrap");
 
-    const acts = el("div", "hist-mode-actions");
+    const trigger = el("button", "top-hist-btn");
+    trigger.type = "button";
+    trigger.setAttribute("aria-haspopup", "menu");
+    trigger.setAttribute("aria-expanded", "false");
+    trigger.title = currentLang === "en" ? "History grouping & folding" : "历史分组与展开设置";
+    trigger.innerHTML =
+      `<svg class="ic" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>` +
+      `<span class="top-hist-mode-lbl"></span>` +
+      `<svg class="ic chev-sm" viewBox="0 0 24 24"><polyline points="6 9 12 15 18 9"/></svg>`;
 
-    const searchBtn = el("button", "hist-mode-act-btn", currentLang === "en" ? "Search" : "搜索");
-    searchBtn.type = "button";
-    searchBtn.dataset.act = "search";
-    searchBtn.title = currentLang === "en" ? "Search conversation (Ctrl+Shift+F)" : "搜索当前会话 (Ctrl+Shift+F)";
-    searchBtn.onclick = () => { if (typeof openChatSearch === "function") openChatSearch(); };
-    acts.appendChild(searchBtn);
+    const pop = el("div", "hist-view-pop hidden");
+    pop.setAttribute("role", "menu");
 
-    const expandBtn = el("button", "hist-mode-act-btn", currentLang === "en" ? "Expand All" : "全部展开");
-    expandBtn.type = "button";
-    expandBtn.dataset.act = "expand-all";
-    expandBtn.onclick = () => {
-      document.querySelectorAll(".hist-bucket").forEach((b) => { b.open = true; });
-    };
-    acts.appendChild(expandBtn);
-
-    const collapseBtn = el("button", "hist-mode-act-btn", currentLang === "en" ? "Collapse All" : "全部折叠");
-    collapseBtn.type = "button";
-    collapseBtn.dataset.act = "collapse-all";
-    collapseBtn.onclick = () => {
-      document.querySelectorAll(".hist-bucket").forEach((b) => { b.open = false; });
-    };
-    acts.appendChild(collapseBtn);
+    const popHead = el("div", "hist-pop-head");
+    popHead.appendChild(el("span", "", currentLang === "en" ? "History View" : "历史显示方式"));
+    popHead.appendChild(el("span", "hist-mode-info mono", popCountText));
+    pop.appendChild(popHead);
 
     const seg = el("div", "hist-mode-seg");
-    const modes = [
-      ["flat", currentLang === "en" ? "Flat" : "平铺"],
-      ["day", currentLang === "en" ? "By Day" : "按天"],
-      ["week", currentLang === "en" ? "By Week" : "按周"],
-    ];
-    modes.forEach(([m, label]) => {
+    [["flat", modeLabels.flat], ["day", modeLabels.day], ["week", modeLabels.week]].forEach(([m, label]) => {
       const btn = el("button", "hist-mode-btn" + (historyViewMode === m ? " active" : ""), label);
       btn.type = "button";
       btn.dataset.mode = m;
-      btn.onclick = () => setHistoryViewMode(m);
+      btn.onclick = () => {
+        pop.classList.add("hidden");
+        trigger.classList.remove("open");
+        trigger.setAttribute("aria-expanded", "false");
+        setHistoryViewMode(m);
+      };
       seg.appendChild(btn);
     });
-    acts.appendChild(seg);
-    inner.appendChild(acts);
-    host.appendChild(inner);
+    pop.appendChild(seg);
+    pop.appendChild(el("div", "hist-pop-div"));
+
+    const expandBtn = el("button", "hist-pop-item");
+    expandBtn.type = "button";
+    expandBtn.dataset.act = "expand-all";
+    expandBtn.innerHTML = `<span>${currentLang === "en" ? "Expand All" : "全部展开"}</span>`;
+    expandBtn.onclick = () => {
+      document.querySelectorAll(".hist-bucket").forEach((b) => { b.open = true; });
+      pop.classList.add("hidden");
+      trigger.classList.remove("open");
+      trigger.setAttribute("aria-expanded", "false");
+    };
+    pop.appendChild(expandBtn);
+
+    const collapseBtn = el("button", "hist-pop-item");
+    collapseBtn.type = "button";
+    collapseBtn.dataset.act = "collapse-all";
+    collapseBtn.innerHTML = `<span>${currentLang === "en" ? "Collapse All" : "全部折叠"}</span>`;
+    collapseBtn.onclick = () => {
+      document.querySelectorAll(".hist-bucket").forEach((b) => { b.open = false; });
+      pop.classList.add("hidden");
+      trigger.classList.remove("open");
+      trigger.setAttribute("aria-expanded", "false");
+    };
+    pop.appendChild(collapseBtn);
+
+    const searchItem = el("button", "hist-pop-item");
+    searchItem.type = "button";
+    searchItem.dataset.act = "search";
+    searchItem.innerHTML = `<span>${currentLang === "en" ? "Search Conversation" : "搜索当前对话"}</span><span class="hist-pop-kbd">Ctrl Shift F</span>`;
+    searchItem.onclick = () => {
+      pop.classList.add("hidden");
+      trigger.classList.remove("open");
+      trigger.setAttribute("aria-expanded", "false");
+      if (typeof openChatSearch === "function") openChatSearch();
+    };
+    pop.appendChild(searchItem);
+
+    trigger.onclick = (e) => {
+      e.stopPropagation();
+      const willOpen = pop.classList.contains("hidden");
+      pop.classList.toggle("hidden", !willOpen);
+      trigger.classList.toggle("open", willOpen);
+      trigger.setAttribute("aria-expanded", willOpen ? "true" : "false");
+    };
+    if (!document._histViewPopBound) {
+      document._histViewPopBound = true;
+      document.addEventListener("click", (e) => {
+        const w = $("hist-mode-bar")?.querySelector(".hist-view-wrap");
+        if (!w || w.contains(e.target)) return;
+        const p = w.querySelector(".hist-view-pop");
+        const t = w.querySelector(".top-hist-btn");
+        if (p) p.classList.add("hidden");
+        if (t) { t.classList.remove("open"); t.setAttribute("aria-expanded", "false"); }
+      });
+    }
+
+    wrap.appendChild(trigger);
+    wrap.appendChild(pop);
+    host.appendChild(wrap);
+
+    const searchIc = el("button", "top-btn hist-search-ic");
+    searchIc.type = "button";
+    searchIc.dataset.act = "search-ic";
+    searchIc.title = currentLang === "en" ? "Search conversation (Ctrl+Shift+F)" : "搜索当前对话 (Ctrl+Shift+F)";
+    searchIc.setAttribute("aria-label", currentLang === "en" ? "Search conversation" : "搜索当前对话");
+    searchIc.innerHTML = `<svg class="ic" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>`;
+    searchIc.onclick = () => { if (typeof openChatSearch === "function") openChatSearch(); };
+    host.appendChild(searchIc);
+
+    host.appendChild(el("span", "top-sep"));
   }
 
-  const infoEl = inner.querySelector(".hist-mode-info");
-  if (infoEl) infoEl.textContent = infoText;
-  const expandBtn = inner.querySelector('[data-act="expand-all"]');
+  const modeLbl = wrap.querySelector(".top-hist-mode-lbl");
+  if (modeLbl) modeLbl.textContent = modeLabels[historyViewMode] || modeLabels.day;
+  const infoEl = wrap.querySelector(".hist-mode-info");
+  if (infoEl) infoEl.textContent = popCountText;
+  const expandBtn = wrap.querySelector('[data-act="expand-all"]');
   if (expandBtn) expandBtn.classList.toggle("hidden", !isBucketed);
-  const collapseBtn = inner.querySelector('[data-act="collapse-all"]');
+  const collapseBtn = wrap.querySelector('[data-act="collapse-all"]');
   if (collapseBtn) collapseBtn.classList.toggle("hidden", !isBucketed);
-  inner.querySelectorAll(".hist-mode-btn").forEach((btn) => {
+  wrap.querySelectorAll(".hist-mode-btn").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.mode === historyViewMode);
   });
 }
