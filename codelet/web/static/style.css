@@ -42,6 +42,9 @@
   --body-fw: 420;
   --measure-w: clamp(780px, 88cqw, 1180px);
   --stage-pad: clamp(20px, 3cqw, 40px);
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-fast: 135ms;
+  --dur-mid: 195ms;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
@@ -360,15 +363,17 @@ input:focus-visible, textarea:focus-visible, select:focus-visible { outline: non
   grid-template-rows: minmax(0, 1fr);
   height: 100vh;
   overflow: hidden;
-  transition: grid-template-columns .18s ease;
+  transition: grid-template-columns var(--dur-mid, 195ms) var(--ease-out, cubic-bezier(0.16, 1, 0.3, 1));
 }
 :root.is-desktop #app { height: calc(100vh - 34px); }
 #app.insp-open { grid-template-columns: var(--side-w) 5px minmax(0, 1fr) 5px var(--insp-w); }
 #app.side-collapsed { grid-template-columns: 0px 0px minmax(0, 1fr) 0px 0px; }
 #app.side-collapsed.insp-open { grid-template-columns: 0px 0px minmax(0, 1fr) 5px var(--insp-w); }
 #app.resizing { transition: none; user-select: none; cursor: col-resize; }
-#app.side-collapsed #sidebar { border-right-color: transparent; overflow: hidden; }
-#app:not(.insp-open) #inspector { border-left-color: transparent; overflow: hidden; }
+#sidebar, #inspector { transition: opacity .16s ease, border-color .18s ease; }
+#app.resizing #sidebar, #app.resizing #inspector { transition: none; }
+#app.side-collapsed #sidebar { border-right-color: transparent; opacity: 0; overflow: hidden; }
+#app:not(.insp-open) #inspector { border-left-color: transparent; opacity: 0; overflow: hidden; }
 #app.side-collapsed #resizer-left,
 #app:not(.insp-open) #resizer-right { pointer-events: none; overflow: hidden; }
 
@@ -3951,6 +3956,74 @@ html.page-hidden *, html.page-hidden *::before, html.page-hidden *::after { anim
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
 }
+
+/* ---------- Phase 2: Micro-Transitions & Tactile Click Feedback ---------- */
+@keyframes pop-in-down {
+  from { opacity: 0; transform: translateY(-5px) scale(.97); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes pop-in-up {
+  from { opacity: 0; transform: translateY(6px) scale(.975); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes modal-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes modal-card-in {
+  from { opacity: 0; transform: translateY(8px) scale(.975); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes pane-fade-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes sheet-reveal {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.hist-view-pop:not(.hidden),
+.insp-switcher-menu:not(.hidden),
+.plan-more-menu:not(.hidden),
+.tel-popover:not(.composer-ctx-popover):not(.hidden),
+.chat-search-bar:not(.hidden) {
+  transform-origin: top center;
+  animation: pop-in-down var(--dur-fast, 135ms) var(--ease-out);
+}
+.popover:not(.hidden),
+.composer-ctx-popover:not(.hidden),
+.slash-menu:not(.hidden) {
+  transform-origin: bottom center;
+  animation: pop-in-up var(--dur-fast, 135ms) var(--ease-out);
+}
+.modal:not(.hidden),
+.img-lightbox:not(.hidden) {
+  animation: modal-fade-in 150ms ease-out;
+}
+.modal:not(.hidden) .modal-card,
+.img-lightbox:not(.hidden) .img-lb-img {
+  animation: modal-card-in 175ms var(--ease-out);
+}
+.insp-pane.active,
+#transcript.anim-in {
+  animation: pane-fade-in 150ms var(--ease-out);
+}
+.tb-sheet:not(.hidden) {
+  animation: sheet-reveal 160ms var(--ease-out);
+}
+
+.top-btn:active:not(:disabled),
+.cb-add:active:not(:disabled),
+.cb-btn:active:not(:disabled),
+.btn:active:not(:disabled),
+.side-nav-btn:active:not(:disabled),
+.new-chat:active:not(:disabled),
+.insp-switcher-btn:active:not(:disabled),
+.top-hist-btn:active:not(:disabled) {
+  transform: scale(.97);
+}
+.list li.session .s-main:active { transform: scale(.99); }
 
 .storage-info { white-space: pre-line; overflow-wrap: anywhere; font-size: 13px; line-height: 1.7; }
 .storage-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; }

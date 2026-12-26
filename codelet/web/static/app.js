@@ -6756,6 +6756,11 @@ function renderLoadOlderBar() {
 function onResumed(ev) {
   setCompactingState(false);
   transcript?.classList?.remove("is-switching");
+  if (transcript?.classList) {
+    transcript.classList.remove("anim-in");
+    void transcript.offsetWidth;
+    transcript.classList.add("anim-in");
+  }
   _lastEventSeq = typeof ev.latest_seq === "number" ? ev.latest_seq : 0;
   resetHistoryDays();
   transcript.innerHTML = ""; current = null;
