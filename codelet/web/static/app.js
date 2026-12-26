@@ -1313,6 +1313,30 @@ function summarizeToolInput(name, input) {
 }
 
 // ---------- messages & collapsible turn trace ----------
+function formatUserBubbleHtml(text) {
+  const raw = String(text || "");
+  if (!raw) return "";
+  const fmtMentions = (s) => escHtml(s).replace(
+    /(^|[\s(（【\[])(@[A-Za-z0-9_./:-]{2,})/g,
+    '$1<span class="u-mention-chip mono">$2</span>'
+  );
+  const m = /^(\/[a-zA-Z0-9_-]+)([\s\S]*)$/.exec(raw.trimStart());
+  if (m && (!m[2] || /^\s/.test(m[2]))) {
+    const rest = m[2].replace(/^\s+/, "");
+    return `<span class="u-cmd-chip mono"><span class="u-cmd-ic">⚡</span>${escHtml(m[1])}</span>${rest ? fmtMentions(rest) : ""}`;
+  }
+  return fmtMentions(raw);
+}
+function renderUserBubbleText(entry, text) {
+  const clean = String(text || "");
+  entry.text = clean;
+  if (!entry.bubble) return;
+  if (/^\/[a-zA-Z0-9_-]+(?:\s|$)/.test(clean.trimStart()) || /(?:^|[\s(（【\[])@[A-Za-z0-9_./:-]{2,}/.test(clean)) {
+    entry.bubble.innerHTML = formatUserBubbleHtml(clean);
+  } else {
+    entry.bubble.textContent = clean;
+  }
+}
 function addMessage(role, { ts = null, container = null } = {}) {
   const msg = el("div", `msg ${role}`);
   const avatar = el("div", "avatar", role === "assistant" ? "" : "U");
@@ -1356,23 +1380,21 @@ function addMessage(role, { ts = null, container = null } = {}) {
     const copyBtn = el("button", "msg-copy");
     copyBtn.type = "button";
     copyBtn.innerHTML = SVG_COPY + `<span>${copyLbl}</span>`;
-    copyBtn.onclick = () => copyText(entry.bubble ? (entry.bubble.textContent || "") : "", copyBtn, true);
+    copyBtn.onclick = () => copyText(entry.text || (entry.bubble ? (entry.bubble.textContent || "") : ""), copyBtn, true);
     acts.appendChild(copyBtn);
     const editBtn = el("button", "msg-act-btn", currentLang === "en" ? "Edit" : "编辑重发");
     editBtn.type = "button";
     editBtn.title = currentLang === "en" ? "Load into composer to edit & resend" : "填回输入框编辑并重发";
     editBtn.onclick = () => {
-      if ($("input").value.trim() || attachments.length) {
+      if (getComposedInputText().trim() || attachments.length) {
         showToast(currentLang === "en" ? "Save your current draft first" : "请先处理当前草稿", { level: "warn" });
         return;
       }
       const inp = $("input");
       if (!inp) return;
-      const rawTxt = (entry.bubble && entry.bubble.childNodes[0] && entry.bubble.childNodes[0].nodeType === 3)
-        ? entry.bubble.childNodes[0].textContent
-        : (entry.bubble ? entry.bubble.textContent : "");
-      inp.value = (rawTxt || "").trim();
-      inp.dispatchEvent(new Event("input"));
+      const rawTxt = entry.text || (entry.bubble ? entry.bubble.textContent : "");
+      if (typeof loadComposerText === "function") loadComposerText((rawTxt || "").trim());
+      else { inp.value = (rawTxt || "").trim(); inp.dispatchEvent(new Event("input")); }
       inp.focus();
     };
     acts.appendChild(editBtn);
@@ -2679,8 +2701,7 @@ function onExternalPrompt(ev) {
   const who = b.head && b.head.querySelector(".who");
   if (who) who.textContent = ev.source ? `⚙ ${ev.source}` : "⚙ plugin";
   b.msg.classList.add("auto-prompt");
-  b.text = ev.text || "";
-  b.bubble.textContent = b.text;
+  renderUserBubbleText(b, ev.text || "");
   current = null;
   setBusy(true);
   scroll(true);
@@ -6189,7 +6210,7 @@ function appendHistoryItem(m, { container = transcript } = {}) {
     if (Number(m.cost_usd || 0) > 0) appendMsgCostBadge(b, m.cost_usd);
     return null;
   }
-  b.bubble.textContent = b.text;
+  renderUserBubbleText(b, b.text);
   return null;
 }
 
@@ -7802,6 +7823,95 @@ function hideSlashMenu() {
   $("slash-menu")?.classList.add("hidden");
 }
 
+let activeSlashCmd = null; // { name, desc } when a slash command is rendered inline as a pill
+
+function getComposedInputText() {
+  const raw = $("input")?.value || "";
+  if (!activeSlashCmd) return raw;
+  const trimmed = raw.trimStart();
+  return "/" + activeSlashCmd.name + (trimmed ? " " + trimmed : "");
+}
+
+function _syncInlineSlashUI() {
+  const pill = $("inline-slash-pill");
+  const nameEl = $("inline-slash-name");
+  const inp = $("input");
+  const form = $("composer");
+  if (!pill || !inp) return;
+  if (activeSlashCmd) {
+    if (nameEl) nameEl.textContent = "/" + activeSlashCmd.name;
+    pill.title = activeSlashCmd.desc || ("/" + activeSlashCmd.name);
+    pill.classList.remove("hidden");
+    const desc = activeSlashCmd.desc || "";
+    inp.placeholder = currentLang === "en"
+      ? (desc ? `${desc} · Enter to run · Backspace to remove` : "Optional arguments… · Enter to run")
+      : (desc ? `${desc} · Enter 执行 · Backspace 移除` : "可选补充参数… · Enter 执行 · Backspace 移除");
+    if (form) form.classList.add("is-slash");
+  } else {
+    pill.classList.add("hidden");
+    inp.placeholder = t("composer.ph");
+  }
+}
+
+function setActiveSlashCmd(name, { focus = false, flash = false } = {}) {
+  const clean = String(name || "").replace(/^\/+/, "").trim();
+  if (!clean) { clearActiveSlashCmd(); return; }
+  const known = availableCommands.find((c) => c.name.toLowerCase() === clean.toLowerCase());
+  const desc = known ? _slashZhDesc(known.name, known.description) : "";
+  activeSlashCmd = { name: known ? known.name : clean, desc };
+  if (typeof clearGhostSuggestion === "function") clearGhostSuggestion();
+  if (typeof clearInlineGhost === "function") clearInlineGhost();
+  _syncInlineSlashUI();
+  updateComposerTokens();
+  updateQueueSendBtn();
+  if (flash) {
+    const form = $("composer");
+    if (form) { form.classList.remove("token-flash"); void form.offsetWidth; form.classList.add("token-flash"); }
+  }
+  if (focus) $("input")?.focus();
+}
+
+function clearActiveSlashCmd({ restoreText = false } = {}) {
+  const prev = activeSlashCmd;
+  activeSlashCmd = null;
+  const inp = $("input");
+  if (restoreText && prev && inp) {
+    const rest = inp.value || "";
+    inp.value = "/" + prev.name + (rest ? " " + rest : "");
+    const pos = prev.name.length + 1;
+    inp.setSelectionRange(pos, pos);
+  }
+  _syncInlineSlashUI();
+  updateComposerTokens();
+  updateQueueSendBtn();
+}
+
+function loadComposerText(fullText) {
+  const inp = $("input");
+  if (!inp) return;
+  const raw = String(fullText || "");
+  activeSlashCmd = null;
+  const m = /^\/([a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/.exec(raw.trimStart());
+  const known = m ? availableCommands.find((c) => c.name.toLowerCase() === m[1].toLowerCase()) : null;
+  if (m && known) {
+    inp.value = m[2] || "";
+    setActiveSlashCmd(known.name, { focus: false, flash: false });
+  } else {
+    inp.value = raw;
+    _syncInlineSlashUI();
+    updateComposerTokens();
+  }
+  inp.style.height = "auto";
+  if (inp.value) inp.style.height = Math.min(inp.scrollHeight, 200) + "px";
+  updateQueueSendBtn();
+}
+
+$("inline-slash-rm")?.addEventListener("click", () => {
+  clearActiveSlashCmd({ restoreText: false });
+  saveDraft();
+  $("input")?.focus();
+});
+
 function updateComposerTokens() {
   const inp = $("input");
   const form = $("composer");
@@ -7809,11 +7919,23 @@ function updateComposerTokens() {
   if (!inp || !form || !dock) return;
   const val = inp.value || "";
 
-  // 1. Detect leading /slash command
-  const slashM = /^\/([a-zA-Z0-9_-]+)(?:\s+(.*))?$/.exec(val.trimStart());
-  const isSlash = Boolean(slashM);
-  const slashName = slashM ? slashM[1] : "";
-  const slashKnown = isSlash ? availableCommands.find((c) => c.name.toLowerCase() === slashName.toLowerCase()) : null;
+  // Auto-promote `/cmd ` (known command followed by space) into the inline command pill
+  if (!activeSlashCmd) {
+    const promo = /^\/([a-zA-Z0-9_-]+)\s+([\s\S]*)$/.exec(val.trimStart());
+    if (promo) {
+      const known = availableCommands.find((c) => c.name.toLowerCase() === promo[1].toLowerCase());
+      if (known) {
+        inp.value = promo[2];
+        setActiveSlashCmd(known.name, { focus: false, flash: true });
+        hideSlashMenu();
+        return;
+      }
+    }
+  }
+
+  // 1. Track slash state (no longer duplicates a stacked chip row in #composer-tokens)
+  const slashM = !activeSlashCmd ? /^\/([a-zA-Z0-9_-]+)(?:\s+(.*))?$/.exec(val.trimStart()) : null;
+  const isSlash = Boolean(activeSlashCmd || slashM);
 
   // 2. Detect @mentions in text
   const mentions = [];
@@ -7831,31 +7953,13 @@ function updateComposerTokens() {
   form.classList.toggle("is-slash", isSlash);
   form.classList.toggle("is-mention", !isSlash && mentions.length > 0);
 
-  if (!isSlash && !mentions.length) {
+  if (!mentions.length) {
     dock.classList.add("hidden");
     dock.innerHTML = "";
     return;
   }
 
   dock.innerHTML = "";
-  if (isSlash) {
-    const chip = el("span", "ctok ctok-slash");
-    chip.appendChild(el("span", "ctok-ic", "⚡"));
-    chip.appendChild(el("span", "ctok-name mono", "/" + slashName));
-    const desc = slashKnown ? _slashZhDesc(slashKnown.name, slashKnown.description) : "";
-    if (desc) chip.appendChild(el("span", "ctok-hint", desc));
-    const rm = el("button", "ctok-rm", "×");
-    rm.type = "button";
-    rm.title = currentLang === "en" ? "Clear command" : "清除指令";
-    rm.onclick = () => {
-      inp.value = "";
-      inp.dispatchEvent(new Event("input"));
-      inp.focus();
-    };
-    chip.appendChild(rm);
-    dock.appendChild(chip);
-  }
-
   mentions.slice(0, 8).forEach((tok) => {
     const raw = tok.slice(1);
     const isCtx = raw === "git" || raw === "todos" || raw.startsWith("skill:");
@@ -7918,8 +8022,8 @@ function renderSlashMenu() {
   if (!inp || !menu) return;
   const val = inp.value || "";
 
-  // Priority 1: /slash command at start
-  const slashList = getMatchingCommands(val);
+  // Priority 1: /slash command at start (skipped once already promoted to inline pill)
+  const slashList = activeSlashCmd ? [] : getMatchingCommands(val);
   if (slashList.length) {
     _acMode = "slash";
     _acItems = slashList;
@@ -7954,12 +8058,9 @@ function renderSlashMenu() {
         listBox.querySelectorAll(".slash-item").forEach((n, j) => n.classList.toggle("active", j === slashIdx));
       };
       b.onclick = () => {
-        inp.value = "/" + c.name + " ";
+        inp.value = "";
         hideSlashMenu();
-        updateComposerTokens();
-        const form = $("composer");
-        if (form) { form.classList.remove("token-flash"); void form.offsetWidth; form.classList.add("token-flash"); }
-        inp.focus();
+        setActiveSlashCmd(c.name, { focus: true, flash: true });
       };
       listBox.appendChild(b);
     });
@@ -8077,7 +8178,7 @@ function draftKey() {
 function saveDraft() {
   clearTimeout(draftTimer);
   if (!activeSession) return;
-  const text = $("input").value, key = draftKey();
+  const text = getComposedInputText(), key = draftKey();
   try {
     if (text) localStorage.setItem(key, text);
     else if (![...delivery.pending.values()].some(m => m.draftKey === key)) localStorage.removeItem(key);
@@ -8100,14 +8201,12 @@ function selectConversation(id, workspace, fresh = false) {
   attachments = stagedFiles.get(id) || [];
   stagedFiles.delete(id);
   const input = $("input");
-  input.value = "";
+  let restoredDraft = "";
   if (![...delivery.pending.values()].some(item => item.sessionId === id)) {
-    try { input.value = localStorage.getItem(draftKey()) || ""; } catch (_) {}
+    try { restoredDraft = localStorage.getItem(draftKey()) || ""; } catch (_) {}
   }
-  input.style.height = "auto";
-  if (input.value) input.style.height = Math.min(input.scrollHeight, 220) + "px";
+  loadComposerText(restoredDraft);
   renderAttachments();
-  if (typeof updateComposerTokens === "function") updateComposerTokens();
   renderQueueTray();
   if (typeof clearNextStepSuggestions === "function") clearNextStepSuggestions();
   if (typeof updateTopSessionTitle === "function") updateTopSessionTitle();
@@ -8131,7 +8230,7 @@ function applyQueueBehaviorUI(mode) {
 function updateQueueSendBtn() {
   const btn = $("queue-send");
   if (!btn) return;
-  const hasDraft = Boolean(($("input")?.value || "").trim() || attachments.length);
+  const hasDraft = Boolean(getComposedInputText().trim() || attachments.length);
   const show = Boolean(busy && hasDraft);
   btn.classList.toggle("hidden", !show);
   if (!show) return;
@@ -8192,8 +8291,7 @@ function dispatchPayloadNow(item) {
   if (!isSlash) {
     const b = addMessage("user");
     item.preview = b.msg;
-    b.text = cleanText || "(sent attachments)";
-    b.bubble.textContent = b.text;
+    renderUserBubbleText(b, cleanText || "(sent attachments)");
     if (list.length) {
       const box = el("div", "att");
       list.forEach((a) => {
@@ -8235,7 +8333,7 @@ function submit({ modeOverride = null, fromStopButton = false } = {}) {
     showToast(currentLang === "en" ? "Wait for the session or uploads to finish" : "请等待会话切换或附件上传完成", { level: "warn" });
     return;
   }
-  const text = $("input").value.trim();
+  const text = getComposedInputText().trim();
   if (!text && !attachments.length) {
     if (busy) { delivery.interrupts.delete(activeSession); requestStop(); }
     return;
@@ -8254,11 +8352,11 @@ function submit({ modeOverride = null, fromStopButton = false } = {}) {
   if (/^\/btw(?:\s|$)/i.test(text)) {
     const q = text.replace(/^\/btw\s*/i, "").trim();
     if (text && !text.startsWith("/")) {
-    recordInputHistory(text);
-  }
-  const atts = attachments.slice();
+      recordInputHistory(text);
+    }
+    const atts = attachments.slice();
     $("input").value = ""; $("input").style.height = "auto";
-    if (typeof updateComposerTokens === "function") updateComposerTokens();
+    clearActiveSlashCmd();
     attachments = []; renderAttachments();
     saveDraft();
     updateQueueSendBtn();
@@ -8275,10 +8373,11 @@ function submit({ modeOverride = null, fromStopButton = false } = {}) {
   if (!busy) {
     saveDraft();
     item.draftKey = draftKey();
-    item.draftText = $("input").value;
+    item.draftText = text;
   } else clearTimeout(draftTimer);
-  $("input").value = ""; $("input").style.height = "auto"; attachments = []; renderAttachments();
-  if (typeof updateComposerTokens === "function") updateComposerTokens();
+  $("input").value = ""; $("input").style.height = "auto";
+  clearActiveSlashCmd();
+  attachments = []; renderAttachments();
   if (busy) saveDraft();
   updateQueueSendBtn();
 
@@ -8303,7 +8402,19 @@ $("queue-send")?.addEventListener("click", () => {
 });
 $("input").addEventListener("keydown", (e) => {
   if (e.isComposing || e.keyCode === 229) return;
+  const inpEl = $("input");
+  if (activeSlashCmd && e.key === "Backspace" && inpEl && inpEl.selectionStart === 0 && inpEl.selectionEnd === 0) {
+    e.preventDefault();
+    clearActiveSlashCmd({ restoreText: true });
+    renderSlashMenu();
+    return;
+  }
   const menuOpen = !$("slash-menu").classList.contains("hidden");
+  if (!menuOpen && activeSlashCmd && e.key === "Escape" && inpEl && !inpEl.value) {
+    e.preventDefault();
+    clearActiveSlashCmd({ restoreText: false });
+    return;
+  }
   if (menuOpen) {
     const items = [...$("slash-menu").querySelectorAll(".slash-item")];
     if (e.key === "ArrowDown") { e.preventDefault(); slashIdx = (slashIdx + 1) % items.length; renderSlashMenu(); return; }
@@ -11758,8 +11869,7 @@ function dispatchPlanPrompt(text, { switchMode = null } = {}) {
     send({ type: "set_mode", mode: switchMode });
   }
   const b = addMessage("user");
-  b.text = text;
-  b.bubble.textContent = text;
+  renderUserBubbleText(b, text);
   current = null;
   setBusy(true);
   send({ type: "prompt", text, attachments: [] });

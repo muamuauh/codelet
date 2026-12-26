@@ -857,6 +857,22 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
   color: var(--text);
   text-align: left;
 }
+.u-cmd-chip {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 1px 8px; margin-right: 6px; border-radius: 7px;
+  font-size: 12.5px; font-weight: 600; line-height: 1.48; vertical-align: baseline;
+  background: color-mix(in srgb, var(--accent) 13%, var(--panel));
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+}
+.u-cmd-ic { font-size: 11.5px; line-height: 1; }
+.u-mention-chip {
+  display: inline-flex; align-items: center;
+  padding: 0 6px; border-radius: 6px;
+  font-size: 12.5px; font-weight: 500; line-height: 1.5;
+  background: color-mix(in srgb, var(--info, #3b82f6) 13%, transparent);
+  color: var(--info, #3b82f6);
+}
 .msg.user .att { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
 .msg.user .att img { max-height: 130px; border-radius: 8px; border: 1px solid var(--border); cursor: zoom-in; }
 .msg.user .att .file { font-family: var(--mono); font-size: 12.8px; padding: 4px 9px; border: 1px solid var(--border); border-radius: 8px; color: var(--muted); }
@@ -1390,7 +1406,29 @@ details.note.compact-summary-card > .compaction-body { padding: 8px 16px 12px; m
   box-shadow: var(--shadow); transition: border-color .16s, box-shadow .16s; }
 .composer-inner:focus-within { border-color: var(--accent);
   box-shadow: var(--shadow), 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent); }
-.input-ghost-wrap { position: relative; width: 100%; }
+.input-inline-row {
+  display: flex; align-items: flex-start; gap: 7px; width: 100%; min-width: 0;
+}
+.inline-slash-pill {
+  display: inline-flex; align-items: center; gap: 4px; flex: none;
+  margin-top: 1px; padding: 2px 6px 2px 8px; border-radius: 8px;
+  font-size: 12.6px; font-weight: 600; line-height: 1.45;
+  background: color-mix(in srgb, var(--accent) 13%, var(--panel-2));
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, transparent);
+  animation: pop-in-up 120ms var(--ease-out);
+  white-space: nowrap;
+}
+.inline-slash-pill.hidden { display: none; }
+.inline-slash-pill .isp-ic { font-size: 11.5px; line-height: 1; }
+.inline-slash-pill .isp-rm {
+  border: 0; background: transparent; color: inherit; opacity: .65;
+  cursor: pointer; width: 18px; height: 18px; padding: 0; border-radius: 5px;
+  display: grid; place-items: center; font-size: 13.5px; line-height: 1;
+  transition: background .12s, opacity .12s;
+}
+.inline-slash-pill .isp-rm:hover { opacity: 1; background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.input-ghost-wrap { position: relative; flex: 1 1 auto; min-width: 0; width: 100%; }
 .input-ghost-wrap.has-ghost #input::placeholder { color: transparent; }
 .input-ghost {
   position: absolute; inset: 0; pointer-events: none;

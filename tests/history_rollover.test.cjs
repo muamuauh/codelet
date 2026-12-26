@@ -431,7 +431,22 @@ test('Plan A center-pane typography stack and live trace 260px auto-scroll contr
   assert.match(css, /\.hist-bucket\s*\{\s*border:\s*0;/);
   assert.match(css, /\.turn-trace\.running \.trace-steps\s*\{[^}]*max-height:\s*260px;/);
   assert.ok(html.includes('id="chat-search-btn"'));
+  assert.ok(html.includes('id="inline-slash-pill"'));
   assert.match(html, /<textarea id="input" rows="1"/);
+
+  // User bubble inline slash command & mention chip renderer
+  const uCtx = vm.createContext({});
+  vm.runInContext(
+    app.slice(app.indexOf('function escHtml('), app.indexOf('function renderInline(')) +
+    '\n' +
+    app.slice(app.indexOf('function formatUserBubbleHtml('), app.indexOf('function renderUserBubbleText(')),
+    uCtx
+  );
+  const cmdHtml = uCtx.formatUserBubbleHtml('/compact 保留 @server.py <script>alert(1)</script>');
+  assert.match(cmdHtml, /<span class="u-cmd-chip mono"><span class="u-cmd-ic">⚡<\/span>\/compact<\/span>/);
+  assert.match(cmdHtml, /<span class="u-mention-chip mono">@server\.py<\/span>/);
+  assert.doesNotMatch(cmdHtml, /<script>/);
+  assert.equal(uCtx.formatUserBubbleHtml('普通消息'), '普通消息');
 
   const ctx = vm.createContext({ requestAnimationFrame: (fn) => fn() });
   vm.runInContext(
