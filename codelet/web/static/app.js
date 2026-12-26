@@ -1337,13 +1337,14 @@ function addMessage(role, { ts = null, container = null } = {}) {
   };
   if (typeof msgEntryMap !== "undefined") msgEntryMap.set(msg, entry);
   const acts = el("div", "msg-acts");
+  const copyLbl = currentLang === "en" ? "Copy" : "复制";
   if (role === "assistant") {
     const copyBtn = el("button", "msg-copy");
     copyBtn.type = "button";
-    copyBtn.innerHTML = SVG_COPY + "<span>Copy</span>";
+    copyBtn.innerHTML = SVG_COPY + `<span>${copyLbl}</span>`;
     copyBtn.onclick = () => copyText(entry.text || entry.fallbackNotes.join("\n\n"), copyBtn, true);
     acts.appendChild(copyBtn);
-    const forkBtn = el("button", "msg-act-btn", "Fork");
+    const forkBtn = el("button", "msg-act-btn", currentLang === "en" ? "Fork" : "分叉");
     forkBtn.type = "button";
     forkBtn.title = currentLang === "en" ? "Fork conversation" : "分叉当前会话";
     forkBtn.onclick = () => { if (typeof forkActiveSession === "function") forkActiveSession(); };
@@ -1351,7 +1352,7 @@ function addMessage(role, { ts = null, container = null } = {}) {
   } else {
     const copyBtn = el("button", "msg-copy");
     copyBtn.type = "button";
-    copyBtn.innerHTML = SVG_COPY + "<span>Copy</span>";
+    copyBtn.innerHTML = SVG_COPY + `<span>${copyLbl}</span>`;
     copyBtn.onclick = () => copyText(entry.bubble ? (entry.bubble.textContent || "") : "", copyBtn, true);
     acts.appendChild(copyBtn);
     const editBtn = el("button", "msg-act-btn", currentLang === "en" ? "Edit" : "编辑重发");
@@ -1692,7 +1693,11 @@ function appendTraceEvent(a, text, tsSec = 0) {
 }
 
 function formatThinkingPreview(text) {
-  const flat = String(text || "").replace(/\s+/g, " ").trim();
+  const flat = String(text || "")
+    .replace(/^\s*#{1,6}\s+/gm, "")
+    .replace(/(\*\*|__|~~|`+)/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
   if (!flat) return "";
   return flat.length > 140 ? flat.slice(0, 140) + "…" : flat;
 }

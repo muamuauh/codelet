@@ -658,14 +658,14 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
 .msg .msg-head {
   order: 3;
   display: flex; align-items: center; gap: 8px;
-  margin-top: 7px; margin-bottom: 0; min-height: 22px;
-  opacity: 0.62; transition: opacity .15s ease;
+  margin-top: 6px; margin-bottom: 0; min-height: 20px;
+  opacity: 0.58; transition: opacity .15s ease;
 }
-.msg:hover .msg-head, .msg:focus-within .msg-head, .msg-head:has(.copied) { opacity: 1; }
+.msg:hover .msg-head, .msg .msg-head:focus-within, .msg-head:has(.copied) { opacity: 1; }
 .msg.user .msg-head {
   margin-top: 4px; opacity: 0;
 }
-.msg.user:hover .msg-head, .msg.user:focus-within .msg-head, .msg.user .msg-head:has(.copied) { opacity: 0.9; }
+.msg.user:hover .msg-head, .msg.user .msg-head:focus-within, .msg.user .msg-head:has(.copied) { opacity: 0.9; }
 .msg .who { display: none; }
 .msg-time { font-size: 11.8px; color: var(--faint); font-variant-numeric: tabular-nums; }
 .msg-dur {
@@ -685,7 +685,7 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
 .tool .ttime { font-size: 11.8px; color: var(--faint); flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; margin-right: 2px; }
 .tool.is-running .ttime { color: var(--accent); font-weight: 500; }
 .msg-acts { margin-left: auto; display: inline-flex; align-items: center; gap: 3px; opacity: 0; transition: opacity .14s; }
-.msg:hover .msg-acts, .msg:focus-within .msg-acts, .msg-acts:has(.copied) { opacity: 1; }
+.msg:hover .msg-acts, .msg-acts:focus-within, .msg-acts:has(.copied) { opacity: 1; }
 .msg-copy, .msg-act-btn { border: 0; background: transparent; color: var(--faint); cursor: pointer;
   padding: 2px 7px; border-radius: 6px; display: inline-flex; align-items: center; gap: 5px; font-size: 12px;
   transition: background .12s, color .12s; }
@@ -2979,7 +2979,8 @@ details.st-sec-collapsible[open] > .st-sec-sum .st-sec-chev { transform: rotate(
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .hist-bucket-body {
-  padding: 10px 10px 6px; border-top: 1px solid var(--border); background: var(--bg);
+  display: flex; flex-direction: column; gap: 22px;
+  padding: 16px 16px 14px; border-top: 1px solid var(--border); background: var(--bg);
 }
 .hist-bucket-loading {
   padding: 14px 0; text-align: center; font-size: 12px; color: var(--muted);

@@ -481,6 +481,18 @@ test('Plan 2A right-sidebar switcher and in-chat expandable Tasks contract', () 
   // Inspector adopts calm unified surface and does not auto-wake removed tasks tab
   assert.match(css, /#inspector\s*\{\s*background:\s*var\(--bg\);/);
   assert.ok(!app.includes('autoWakeInspectorTab("tasks")'));
+
+  // Bucketed history body keeps vertical gap between messages, and thinking preview strips raw markdown
+  assert.match(css, /\.hist-bucket-body\s*\{[^}]*display:\s*flex;[^}]*gap:\s*22px;/);
+  const ctx = vm.createContext({});
+  vm.runInContext(
+    app.slice(app.indexOf('function formatThinkingPreview('), app.indexOf('function formatThinkingMeta(')),
+    ctx
+  );
+  assert.equal(
+    ctx.formatThinkingPreview('**Identifying Tool Call** check `quant-ops` guard'),
+    'Identifying Tool Call check quant-ops guard'
+  );
 });
 
 

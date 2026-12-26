@@ -27,7 +27,10 @@ def _stringify_tool_result_content(content: Any) -> str:
     return str(content)
 
 
-_TURN_NOTE_RE = re.compile(r"\s*<turn_note>.*?</turn_note>\s*", re.S)
+_INTERNAL_DIRECTIVE_RE = re.compile(
+    r"\s*<(?:turn_note|turn_policy_reset|mode_change|max_tokens_recovery)\b[^>]*>.*?</(?:turn_note|turn_policy_reset|mode_change|max_tokens_recovery)>\s*",
+    re.S,
+)
 _SUMMARY_TAG_RE = re.compile(r"</?conversation_summary>")
 _PREVIEW_PREFIX_TAG_RE = re.compile(r"^(?:\[[^\]\n]{1,64}\](?!\()\s*)+")
 _PREVIEW_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
@@ -233,8 +236,9 @@ def _group_transcript_buckets(
 
 
 def _strip_internal_notes(text: str) -> str:
-    """Drop loop-internal annotations (router `<turn_note>`) from user text shown in the UI."""
-    return _TURN_NOTE_RE.sub("", text).rstrip()
+    """Drop loop-internal annotations (`<turn_note>`, `<mode_change>`, `<turn_policy_reset>`,
+    `<max_tokens_recovery>`) from user text shown in the UI."""
+    return _INTERNAL_DIRECTIVE_RE.sub("\n", text).strip()
 
 
 def _summary_display_text(content: str) -> str:
@@ -302,19 +306,26 @@ def _transcript(
 
         if role == "user":
             if isinstance(content, str):
-                active_assistant = None
                 if content.lstrip().startswith("<conversation_summary>"):
+                    active_assistant = None
                     # Compaction summary: a context-management artifact, not something the
                     # user typed -- render it as a collapsible marker, not a "You" bubble.
                     out.append({"role": "compaction", "text": _summary_display_text(content),
                                 "tools": [], "steps": [], "ts": msg_ts})
                     continue
                 if content.startswith("<auto_continue>"):
+                    active_assistant = None
                     m_n = re.search(r"Automatic continuation (\d+)/(\d+)", content)
                     out.append({"role": "auto_continue", "text": f"{m_n.group(1)}/{m_n.group(2)}" if m_n else "",
                                 "tools": [], "steps": [], "ts": msg_ts})
                     continue
-                out.append({"role": "user", "text": _strip_internal_notes(content), "tools": [], "steps": [], "ts": msg_ts})
+                cleaned = _strip_internal_notes(content)
+                if not cleaned and content.strip():
+                    # Pure internal directive (e.g. `<mode_change>` or `<max_tokens_recovery>`):
+                    # keep the ongoing assistant turn unbroken and never show as a user bubble.
+                    continue
+                active_assistant = None
+                out.append({"role": "user", "text": cleaned, "tools": [], "steps": [], "ts": msg_ts})
                 continue
             text_parts: list[str] = []
             image_meta: list[dict[str, Any]] = []
@@ -334,11 +345,12 @@ def _transcript(
                         "media_type": str(src.get("media_type") or "image/png"),
                         "size_bytes": (len(b64) * 3) // 4 if b64 else 0,
                     })
-            if text_parts or image_meta:
+            cleaned_text = _strip_internal_notes("".join(text_parts))
+            if cleaned_text or image_meta:
                 active_assistant = None
                 entry: dict[str, Any] = {
                     "role": "user",
-                    "text": _strip_internal_notes("".join(text_parts)),
+                    "text": cleaned_text,
                     "tools": [],
                     "steps": [],
                     "ts": msg_ts,
@@ -346,7 +358,7 @@ def _transcript(
                 if image_meta:
                     entry["images"] = image_meta
                 out.append(entry)
-            elif not has_tool_result:
+            elif not has_tool_result and not text_parts:
                 active_assistant = None
             continue
 

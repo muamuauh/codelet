@@ -493,3 +493,35 @@ def test_resumed_delta_replays_pending_permission_requests():
     out_m = Connection._append_pending_approvals([], managed=_FakeManaged())  # type: ignore[arg-type]
     assert [e["id"] for e in out_m] == ["p1"]
 
+
+def test_transcript_strips_internal_mode_change_and_keeps_turn_unbroken():
+    from codelet.web.history import _transcript
+
+    messages = [
+        {"role": "user", "content": "请实现提案页人工操作"},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "tool_use", "id": "t1", "name": "exit_plan_mode", "input": {"title": "Plan"}},
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "approved"},
+                {
+                    "type": "text",
+                    "text": "<mode_change>\nPermission mode is now **AUTO**.\n</mode_change>",
+                },
+            ],
+        },
+        {"role": "user", "content": "<max_tokens_recovery>Keep reasoning concise.</max_tokens_recovery>"},
+        {"role": "assistant", "content": [{"type": "text", "text": "已完成提案页开发。"}]},
+    ]
+    ui = _transcript(messages, message_timestamps=[100.0, 101.0, 102.0, 103.0, 104.0])
+    assert [m["role"] for m in ui] == ["user", "assistant"]
+    assert ui[0]["text"] == "请实现提案页人工操作"
+    assert ui[1]["text"] == "已完成提案页开发。"
+    assert ui[1]["tools"] == ["exit_plan_mode"]
+
+
