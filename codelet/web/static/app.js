@@ -185,7 +185,7 @@ const I18N = {
     "btw.clear": "清空",
     "btw.empty_title": "/btw 独立侧栏提问",
     "btw.empty_desc": "随时顺嘴问旁枝问题，绝不污染主对话上下文；即使主任务正在运行中也可以并发提问。",
-    "btw.ph": "顺便问一句… (Enter 发送 · Shift+Enter 换行 · 支持粘贴/拖入图片或文件)",
+    "btw.ph": "顺便问一句… (Enter 发送)",
     "tasks.complete_all": "全部完成",
     "tasks.clear": "清空",
     "st.title": "设置",
@@ -330,10 +330,11 @@ const I18N = {
     "st.gen.effort_auto": "Auto（模型默认）",
     "st.gen.cost_sec": "花费与模型路由",
     "st.gen.compact_model": "压缩摘要模型 (compact_model)",
+    "st.gen.compact_model_ph": "留空则沿用主模型",
     "st.gen.sub_model": "子代理模型 (subagent_model)",
     "st.gen.aux_model": "辅助轻量模型 (aux_model)",
     "st.gen.cost_limit": "单轮花费保护上限 USD (0 = 不限)",
-    "st.gen.cost_hint": "为压缩摘要、子代理、标题生成指定便宜快速的模型（如 Haiku / Sonnet / Mini / Flash），可显著降低复杂任务的单次花费。",
+    "st.gen.cost_hint": "为辅助任务（标题、输入预测、网页提炼）或子代理指定便宜快速的模型可显著降低花费；压缩摘要留空时默认沿用主模型以保留完整记忆。",
     "turn.cost_limit_msg": "本轮花费已达到保护上限（${cost} / 上限 ${limit}），已暂停自动执行。",
     "turn.continue_prompt": "继续",
     "turn.open_settings": "调整上限",
@@ -401,7 +402,7 @@ const I18N = {
     "btw.clear": "Clear",
     "btw.empty_title": "/btw Isolated Side Chat",
     "btw.empty_desc": "Ask side questions anytime without polluting the main conversation — even while a task is running.",
-    "btw.ph": "Ask a side question… (Enter send · Shift+Enter newline · Paste/drop images or files)",
+    "btw.ph": "Ask a side question…",
     "tasks.complete_all": "Mark all done",
     "tasks.clear": "Clear",
     "st.title": "Settings",
@@ -546,10 +547,11 @@ const I18N = {
     "st.gen.effort_auto": "Auto (Model default)",
     "st.gen.cost_sec": "Cost & Model Routing",
     "st.gen.compact_model": "Compaction summary model (compact_model)",
+    "st.gen.compact_model_ph": "Leave blank to use main model",
     "st.gen.sub_model": "SubAgent model (subagent_model)",
     "st.gen.aux_model": "Auxiliary lightweight model (aux_model)",
     "st.gen.cost_limit": "Per-turn cost guard USD (0 = unlimited)",
-    "st.gen.cost_hint": "Route compaction, subagents, and title synthesis to a fast, low-cost model (e.g. Haiku / Sonnet / Mini / Flash) to cut per-task spend.",
+    "st.gen.cost_hint": "Route auxiliary tasks (titles, input prediction, web distillation) or subagents to a fast, low-cost model to cut spend; compaction defaults to the main model when left blank to preserve detail.",
     "turn.cost_limit_msg": "Turn spend reached the budget guard (${cost} / limit ${limit}); autonomous execution paused.",
     "turn.continue_prompt": "Continue",
     "turn.open_settings": "Adjust limit",
@@ -4991,12 +4993,26 @@ function sendBtwQuestion(q, atts = []) {
     attachments: atts.map((a) => ({ name: a.name, path: a.path, is_image: Boolean(a.is_image) })),
   });
 }
+function resizeBtwInput() {
+  const el = $("btw-input");
+  if (!el) return;
+  el.style.height = "auto";
+  if (!el.value) {
+    el.style.height = "";
+    el.style.overflowY = "hidden";
+    return;
+  }
+  const h = Math.min(el.scrollHeight, 140);
+  el.style.height = h + "px";
+  el.style.overflowY = el.scrollHeight > 140 ? "auto" : "hidden";
+}
 function submitBtw() {
   const q = $("btw-input").value.trim();
   const atts = btwAttachments.slice();
   if (!q && !atts.length) return;
   if (!connectionId || resumingId || ws?.readyState !== 1) return;
   $("btw-input").value = "";
+  resizeBtwInput();
   btwAttachments = [];
   renderBtwAttachments();
   sendBtwQuestion(q, atts);
@@ -8318,10 +8334,7 @@ $("input").addEventListener("click", () => {
   renderSlashMenu();
   if (!_isCaretAtEnd($("input"))) clearInlineGhost();
 });
-$("btw-input")?.addEventListener("input", (e) => {
-  e.target.style.height = "auto";
-  e.target.style.height = Math.min(e.target.scrollHeight, 140) + "px";
-});
+$("btw-input")?.addEventListener("input", () => resizeBtwInput());
 
 document.querySelectorAll(".starter").forEach((btn) => {
   btn.addEventListener("click", () => { $("input").value = btn.dataset.prompt || ""; $("input").focus(); submit(); });

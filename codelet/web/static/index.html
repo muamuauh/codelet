@@ -605,10 +605,10 @@
           <div id="btw-attachments" class="attachments btw-attachments"></div>
           <div class="btw-compose">
             <input id="btw-file-input" type="file" multiple hidden />
-            <button id="btw-attach" class="btw-add" type="button" title="Attach image or file">
+            <button id="btw-attach" class="btw-add" type="button" title="添加图片或文件（支持粘贴/拖入）">
               <svg class="ic" viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
             </button>
-            <textarea id="btw-input" rows="2" data-i18n-ph="btw.ph" placeholder="顺便问一句… (Enter 发送 · Shift+Enter 换行 · 支持粘贴/拖入图片或文件)"></textarea>
+            <textarea id="btw-input" rows="1" data-i18n-ph="btw.ph" placeholder="顺便问一句… (Enter 发送)" title="Enter 发送 · Shift+Enter 换行 · 支持粘贴或拖入图片/文件"></textarea>
             <button id="btw-send" class="send sm-send" type="submit" title="Send side question">
               <svg class="ic" viewBox="0 0 24 24"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
             </button>
@@ -1428,7 +1428,7 @@
                 <div class="st-grid">
                   <div class="st-field">
                     <label class="st-lbl" for="st-gen-aux-model" data-i18n="st.gen.aux_model">统一辅助轻量模型</label>
-                    <input id="st-gen-aux-model" class="st-input mono" type="text" list="st-model-datalist" placeholder="压缩摘要 / 输入预测 / 审批 / 网页提炼共用" autocomplete="off" />
+                    <input id="st-gen-aux-model" class="st-input mono" type="text" list="st-model-datalist" placeholder="输入预测 / 审批 / 标题 / 网页提炼共用" autocomplete="off" />
                   </div>
                   <div class="st-field">
                     <label class="st-lbl" for="st-gen-cost-limit" data-i18n="st.gen.cost_limit">单轮花费保护上限 USD (0 = 不限)</label>
@@ -1454,7 +1454,7 @@
                     </div>
                     <div class="st-field">
                       <label class="st-lbl" for="st-gen-compact-model" data-i18n="st.gen.compact_model">压缩摘要模型覆写</label>
-                      <input id="st-gen-compact-model" class="st-input mono" type="text" list="st-model-datalist" placeholder="留空则沿用统一辅助模型" autocomplete="off" />
+                      <input id="st-gen-compact-model" class="st-input mono" type="text" list="st-model-datalist" data-i18n-ph="st.gen.compact_model_ph" placeholder="留空则沿用主模型" autocomplete="off" />
                     </div>
                   </div>
                 </details>

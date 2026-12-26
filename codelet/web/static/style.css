@@ -1694,20 +1694,38 @@ details.note.compact-summary-card > .compaction-body { padding: 8px 16px 12px; m
 .btw-att img { max-height: 110px; max-width: 180px; object-fit: cover; border-radius: 8px; border: 1px solid var(--border); }
 .btw-att .file { font-family: var(--mono); font-size: 12px; padding: 4px 8px; border: 1px solid var(--border);
   border-radius: 8px; background: var(--panel); color: var(--muted); }
-.btw-form { display: flex; flex-direction: column; gap: 6px; padding: 9px 11px; border-top: 1px solid var(--border); background: var(--panel); }
+.btw-form { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-top: 1px solid var(--border); background: var(--panel); }
 .btw-attachments:not(:empty) { margin-bottom: 2px; }
 .btw-attachments .att-chip { padding: 3px 7px; font-size: 12px; gap: 6px; border-radius: 8px; }
 .btw-attachments .att-chip img { width: 28px; height: 28px; }
-.btw-compose { display: flex; align-items: flex-end; gap: 7px; }
-.btw-add { width: 32px; height: 32px; flex: none; border: 1px solid var(--border); border-radius: 9px;
-  background: var(--panel-2); color: var(--muted); cursor: pointer; display: grid; place-items: center;
-  margin-bottom: 2px; transition: background .14s, color .14s, border-color .14s; }
-.btw-add:hover { background: var(--border); color: var(--text); border-color: var(--border-strong); }
+.btw-compose {
+  display: flex; align-items: flex-end; gap: 6px;
+  padding: 6px 6px 6px 7px;
+  border: 1px solid var(--border); border-radius: 12px;
+  background: var(--bg-soft);
+  transition: border-color .14s, background .14s, box-shadow .14s;
+}
+.btw-compose:focus-within {
+  border-color: var(--accent);
+  background: var(--panel);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.btw-add {
+  width: 30px; height: 30px; flex: none; border: 0; border-radius: 8px;
+  background: transparent; color: var(--muted); cursor: pointer; display: grid; place-items: center;
+  transition: background .14s, color .14s;
+}
+.btw-add:hover { background: var(--bg-hover); color: var(--text); }
 .btw-add .ic { width: 15px; height: 15px; }
-#btw-input { flex: 1; resize: none; border: 1px solid var(--border); background: var(--panel-2); border-radius: 10px;
-  padding: 9px 11px; outline: none; font-size: 14.5px; line-height: 1.5; max-height: 140px; }
-#btw-input:focus { border-color: var(--accent); }
-.sm-send { width: 36px; height: 36px; border-radius: 10px; }
+#btw-input {
+  flex: 1; min-width: 0; resize: none; border: 0; background: transparent;
+  padding: 5px 2px; outline: none; font-size: 13.5px; line-height: 1.48;
+  min-height: 30px; max-height: 140px; overflow-y: hidden; color: var(--text);
+}
+#btw-input::placeholder { color: var(--faint); }
+#btw-input:focus, #btw-input:focus-visible { outline: none; }
+.sm-send { width: 30px; height: 30px; border-radius: 8px; flex: none; }
+.sm-send .ic { width: 15px; height: 15px; }
 
 /* In-chat task rows (borderless flat style) */
 .task-row {
