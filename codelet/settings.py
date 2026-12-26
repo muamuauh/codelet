@@ -23,7 +23,7 @@ Schema (all fields optional):
           "model": "deepseek-chat",
           "api_key_env": "DEEPSEEK_API_KEY",
           "context_window": 128000,        // optional; overrides the top-level value
-          "compact_model": "deepseek-chat" // optional; default for openai = the model itself
+          "compact_model": "deepseek-chat" // optional; empty = follow the active main model
         }
         // ...
       },
@@ -35,7 +35,7 @@ Schema (all fields optional):
       "compact_clear_ratio": 0.5,
       "compact_threshold_ratio": 0.75,
       "compact_keep_recent": 4,
-      "compact_model": "claude-haiku-4-5",
+      "compact_model": "",               // optional; empty = follow the active main model
       "max_skills_in_index": 30,
       "hooks": {
         "PreToolUse":       [{"matcher": "bash", "command": "..."}],

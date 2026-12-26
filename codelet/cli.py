@@ -197,13 +197,12 @@ def _build_config(args: argparse.Namespace, settings: dict[str, Any]) -> Config:
     if profile.get("context_window"):
         cfg.context_window = profile["context_window"]
     if profile.get("compact_model"):
-        cfg.compact_model = profile["compact_model"]
-    elif not settings.get("compact_model") and cfg.provider != LLMProvider.ANTHROPIC:
-        # The default summarizer is an Anthropic model id, which an OpenAI-
-        # compatible endpoint (DeepSeek, Moonshot, ...) may not serve -- every
-        # compaction would then fail and be skipped. Prefer aux_model if set,
-        # otherwise fall back to the active model.
-        cfg.compact_model = cfg.aux_model or cfg.model
+        cfg.compact_model = str(profile["compact_model"]).strip()
+    elif not settings.get("compact_model"):
+        # Leave empty so compaction dynamically follows the active main model
+        # (including after runtime model/profile switches) to preserve full
+        # conversation detail unless the user explicitly overrides compact_model.
+        cfg.compact_model = ""
 
     # ---- merge cached model catalog metadata (disk-only, zero startup latency) ----
     cached = ModelCatalog(ttl_seconds=resolve_ttl_seconds(settings)).get_cached(

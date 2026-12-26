@@ -92,6 +92,21 @@ async def test_compaction_uses_compact_model_not_main_model():
 
 
 @pytest.mark.asyncio
+async def test_compaction_empty_compact_model_follows_main_model_not_aux_model():
+    cfg = Config(
+        context_window=500, compact_threshold_ratio=0.5, compact_keep_recent=2,
+        model="claude-opus-4-6", compact_model="", aux_model="claude-haiku-4-5",
+    )
+    ctx = ConversationContext(config=cfg)
+    client = StubSummarizer()
+    _populate(ctx, 8)
+
+    await ctx.compact_if_needed(client)
+    assert client.calls
+    assert client.calls[0]["model"] == "claude-opus-4-6"
+
+
+@pytest.mark.asyncio
 async def test_compaction_makes_monotonic_progress():
     """Repeated compaction must never grow the context size -- it either
     shrinks it further (when still over threshold) or no-ops."""

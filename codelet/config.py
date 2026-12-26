@@ -371,7 +371,7 @@ class Config:
     # L2: gentle sliding tail token budget (for real >=32K windows) so L2 drops
     # context smoothly to ~15-25% instead of cliff-dropping to 1-2%. 0 = count-only.
     compact_keep_recent_tokens: int = 60_000
-    compact_model: str = "claude-haiku-4-5"     # cheap summarizer
+    compact_model: str = ""                     # empty -> follow main model (cfg.model)
     compact_summary_target_tokens: int = 2_000  # seven structured sections
 
     # Hooks (P4): keyed by event name -> list of {"matcher": "...", "command": "..."}

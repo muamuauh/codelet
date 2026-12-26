@@ -1005,8 +1005,9 @@ async def _summarize(client: "LLMClient", middle: list[dict[str, Any]], config: 
                      on_usage: "Callable[[str, dict[str, Any]], Any] | None" = None) -> str:
     """L2: structured, rolling summary of the middle slice.
 
-    Uses `config.compact_model` (a cheap model by default; per profile, see
-    cli._build_config) so summarization stays inexpensive. Reserves generous
+    Uses `config.compact_model` when explicitly configured, otherwise falls back
+    directly to the active main `config.model` (not `aux_model`) so summarization
+    preserves full conversation detail and memory. Reserves generous
     output token headroom (8192..16384, aligned with Claude Code / OpenCode)
     so reasoning models never exhaust `max_tokens` on thinking before emitting
     the summary, retries once on empty text, and falls back deterministically
@@ -1033,7 +1034,6 @@ async def _summarize(client: "LLMClient", middle: list[dict[str, Any]], config: 
         + f"<events>\n{events}\n</events>"
     summary_model = (
         (getattr(config, "compact_model", "") or "").strip()
-        or (getattr(config, "aux_model", "") or "").strip()
         or config.model
     )
     target_tok = max(256, int(config.compact_summary_target_tokens or 1200))

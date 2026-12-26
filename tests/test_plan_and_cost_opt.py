@@ -180,7 +180,7 @@ def test_cache_aware_l1_defers_while_hot_and_clears_when_cold():
     assert ctx.cleared_results > 0
 
 
-def test_l2_summarize_uses_aux_model_and_disables_thinking():
+def test_l2_summarize_follows_main_model_not_aux_model_and_disables_thinking():
     cfg = Config(
         model="expensive-opus",
         compact_model="",
@@ -199,7 +199,7 @@ def test_l2_summarize_uses_aux_model_and_disables_thinking():
     did = asyncio.run(ctx.compact_if_needed(client))
     assert did is True
     assert len(client.calls) == 1
-    assert client.calls[0]["model"] == "cheap-haiku"
+    assert client.calls[0]["model"] == "expensive-opus"
     assert client.calls[0]["reasoning_effort"] == "off"
     assert 8192 <= client.calls[0]["max_tokens"] <= 16384
 

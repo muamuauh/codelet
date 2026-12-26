@@ -314,15 +314,19 @@ def _cfg(settings: dict, profile: str | None = None):
 
 
 def test_openai_profile_summarizes_with_its_own_model(clean_env):
-    """The default summarizer is an Anthropic id; a DeepSeek endpoint does not
-    serve it, so every compaction would fail and be skipped."""
-    cfg = _cfg({"profiles": {"ds": {"provider": "openai", "model": "deepseek-chat",
+    """When compact_model is unset, leave it empty so compaction dynamically
+    follows the active main model (ignoring aux_model)."""
+    cfg = _cfg({"aux_model": "cheap-aux",
+                "profiles": {"ds": {"provider": "openai", "model": "deepseek-chat",
                                     "base_url": "https://api.deepseek.com/v1"}}}, "ds")
-    assert cfg.compact_model == "deepseek-chat"
+    assert cfg.compact_model == ""
+    assert (cfg.compact_model or cfg.model) == "deepseek-chat"
 
 
-def test_anthropic_profile_keeps_the_cheap_default(clean_env):
-    assert _cfg({}, "anthropic").compact_model == "claude-haiku-4-5"
+def test_anthropic_profile_follows_main_model_by_default(clean_env):
+    cfg = _cfg({"aux_model": "claude-haiku-4-5"}, "anthropic")
+    assert cfg.compact_model == ""
+    assert (cfg.compact_model or cfg.model) == cfg.model
 
 
 def test_profile_context_window_and_compact_model_win(clean_env):

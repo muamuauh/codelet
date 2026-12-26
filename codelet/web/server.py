@@ -3054,6 +3054,7 @@ class Connection:
             cfg.provider = LLMProvider(prof["provider"])
         if prof.get("model"):
             cfg.model = prof["model"]
+        cfg.compact_model = str(prof.get("compact_model") or self.settings.get("compact_model") or "").strip()
         cfg.base_url = prof.get("base_url") or None
         cfg.api_key = prof.get("api_key") or cfg.api_key
         cfg.cost_source = prof.get("cost_source") or "auto"
@@ -3476,17 +3477,18 @@ class Connection:
         if new_settings.get("subagent_timeout_seconds") is not None:
             with contextlib.suppress(TypeError, ValueError):
                 cfg.subagent_timeout_seconds = max(0.0, min(1800.0, float(new_settings["subagent_timeout_seconds"])))
-        if "compact_model" in new_settings:
-            cm = str(new_settings.get("compact_model") or "").strip()
-            cfg.compact_model = cm or (str(new_settings.get("aux_model") or "").strip() or cfg.model)
-        if "subagent_model" in new_settings:
-            cfg.subagent_model = str(new_settings.get("subagent_model") or "").strip()
+        prof_cm = ""
+        if cfg.profile_name and isinstance(new_settings.get("profiles"), dict):
+            prof_obj = new_settings["profiles"].get(cfg.profile_name)
+            if isinstance(prof_obj, dict):
+                prof_cm = str(prof_obj.get("compact_model") or "").strip()
+        cfg.compact_model = prof_cm or str(new_settings.get("compact_model") or "").strip()
+        cfg.subagent_model = str(new_settings.get("subagent_model") or "").strip()
         if "subagent_reasoning_effort" in new_settings:
             se = str(new_settings.get("subagent_reasoning_effort") or "").strip().lower()
             if se in ("auto", "off", "low", "medium", "high"):
                 cfg.subagent_reasoning_effort = se
-        if "aux_model" in new_settings:
-            cfg.aux_model = str(new_settings.get("aux_model") or "").strip()
+        cfg.aux_model = str(new_settings.get("aux_model") or "").strip()
         if new_settings.get("turn_cost_limit_usd") is not None:
             with contextlib.suppress(TypeError, ValueError):
                 cfg.turn_cost_limit_usd = max(0.0, min(1000.0, float(new_settings["turn_cost_limit_usd"])))
@@ -5342,13 +5344,14 @@ def create_app(
                 if settings.get("turn_cost_limit_usd") is not None:
                     with contextlib.suppress(TypeError, ValueError):
                         cfg.turn_cost_limit_usd = max(0.0, min(1000.0, float(settings["turn_cost_limit_usd"])))
-                if "compact_model" in settings:
-                    cm = str(settings.get("compact_model") or "").strip()
-                    cfg.compact_model = cm or (str(settings.get("aux_model") or "").strip() or cfg.model)
-                if "aux_model" in settings:
-                    cfg.aux_model = str(settings.get("aux_model") or "").strip()
-                if "subagent_model" in settings:
-                    cfg.subagent_model = str(settings.get("subagent_model") or "").strip()
+                prof_cm = ""
+                if cfg.profile_name and isinstance(settings.get("profiles"), dict):
+                    prof_obj = settings["profiles"].get(cfg.profile_name)
+                    if isinstance(prof_obj, dict):
+                        prof_cm = str(prof_obj.get("compact_model") or "").strip()
+                cfg.compact_model = prof_cm or str(settings.get("compact_model") or "").strip()
+                cfg.aux_model = str(settings.get("aux_model") or "").strip()
+                cfg.subagent_model = str(settings.get("subagent_model") or "").strip()
 
         return {"ok": True, **_settings_view()}
 
