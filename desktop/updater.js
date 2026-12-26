@@ -1,15 +1,27 @@
 "use strict";
 
-const { dialog, shell } = require("electron");
+let shell = null;
+try {
+  ({ shell } = require("electron"));
+} catch (_) {
+  shell = null;
+}
 
 const RELEASES_URL = "https://github.com/muamuauh/codelet/releases";
+const INITIAL_CHECK_DELAY_MS = 8000;
+const PERIODIC_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000; // 4 hours
 
 let updater = null;
 let initialized = false;
+let autoUpdateEnabled = true;
 let manualCheckPending = false;
 let isDownloading = false;
 let downloadedVersion = "";
 let targetVersion = "";
+let lastStatus = { state: "idle", version: "", percent: 0 };
+let initialTimer = null;
+let periodicTimer = null;
+let boundApp = null;
 let getParentWindow = () => null;
 let getAppTray = () => null;
 let emitStatus = () => {};
@@ -38,6 +50,63 @@ function _setProgress(fraction, tooltipText) {
   }
 }
 
+function _publishStatus(status) {
+  lastStatus = { ...status };
+  try {
+    emitStatus(lastStatus);
+  } catch (_) {}
+}
+
+function getUpdateStatus() {
+  return { ...lastStatus, autoUpdate: autoUpdateEnabled };
+}
+
+function _clearTimers() {
+  if (initialTimer) {
+    clearTimeout(initialTimer);
+    initialTimer = null;
+  }
+  if (periodicTimer) {
+    clearInterval(periodicTimer);
+    periodicTimer = null;
+  }
+}
+
+function _scheduleBackgroundChecks(au) {
+  _clearTimers();
+  if (!autoUpdateEnabled || !au) return;
+  initialTimer = setTimeout(() => {
+    initialTimer = null;
+    if (!autoUpdateEnabled || isDownloading || downloadedVersion) return;
+    au.checkForUpdates().catch(() => {});
+  }, INITIAL_CHECK_DELAY_MS);
+  if (typeof initialTimer.unref === "function") initialTimer.unref();
+
+  periodicTimer = setInterval(() => {
+    if (!autoUpdateEnabled || isDownloading || downloadedVersion) return;
+    au.checkForUpdates().catch(() => {});
+  }, PERIODIC_CHECK_INTERVAL_MS);
+  if (typeof periodicTimer.unref === "function") periodicTimer.unref();
+}
+
+function setAutoUpdateEnabled(enabled) {
+  autoUpdateEnabled = Boolean(enabled);
+  const au = _loadUpdater();
+  if (au && initialized) {
+    au.autoDownload = autoUpdateEnabled;
+    if (autoUpdateEnabled) {
+      _scheduleBackgroundChecks(au);
+      // If nothing has been checked/downloaded yet, trigger a gentle silent check.
+      if (!isDownloading && !downloadedVersion && lastStatus.state === "idle") {
+        au.checkForUpdates().catch(() => {});
+      }
+    } else {
+      _clearTimers();
+    }
+  }
+  return autoUpdateEnabled;
+}
+
 async function installDownloadedUpdate() {
   const au = _loadUpdater();
   if (!au || !downloadedVersion) return { ok: false, reason: "not-downloaded" };
@@ -45,192 +114,193 @@ async function installDownloadedUpdate() {
   if (typeof requestAppQuitForInstall === "function") {
     await requestAppQuitForInstall();
   }
-  au.quitAndInstall(false, true);
+  // Silent NSIS install + auto-relaunch after update (AGY Desktop / VS Code UX).
+  au.quitAndInstall(true, true);
   return { ok: true };
 }
 
-function setupAutoUpdater({ app, getMainWindow, getTray, onStatus, beforeQuitAndInstall }) {
+function setupAutoUpdater({
+  app,
+  getMainWindow,
+  getTray,
+  onStatus,
+  beforeQuitAndInstall,
+  autoUpdate = true,
+  updaterOverride = null,
+}) {
+  boundApp = app;
   getParentWindow = getMainWindow;
   getAppTray = typeof getTray === "function" ? getTray : () => null;
   emitStatus = typeof onStatus === "function" ? onStatus : () => {};
   requestAppQuitForInstall = beforeQuitAndInstall;
+  autoUpdateEnabled = autoUpdate !== false;
 
-  if (!app.isPackaged) return;
+  if (updaterOverride !== null) {
+    updater = updaterOverride;
+    initialized = false;
+    isDownloading = false;
+    manualCheckPending = false;
+    downloadedVersion = "";
+    targetVersion = "";
+    lastStatus = { state: "idle", version: "", percent: 0 };
+  }
+
+  if (!app || !app.isPackaged) return;
   const au = _loadUpdater();
   if (!au || initialized) return;
   initialized = true;
 
-  au.autoDownload = false;
+  au.autoDownload = autoUpdateEnabled;
   au.autoInstallOnAppQuit = true;
   au.allowPrerelease = false;
 
-  au.on("update-available", async (info) => {
+  au.on("update-available", (info) => {
+    const wasManual = manualCheckPending;
     manualCheckPending = false;
     const ver = info && info.version ? `v${info.version}` : "新版本";
     targetVersion = ver;
-    const win = getParentWindow();
-    if (isDownloading) {
-      if (win && !win.isDestroyed()) win.show();
+    if (downloadedVersion === ver) {
+      _publishStatus({ state: "downloaded", version: ver, percent: 100, manual: wasManual });
       return;
     }
-    const res = await dialog.showMessageBox(win || undefined, {
-      type: "info",
-      title: "发现 codelet 新版本",
-      message: `发现新版本 ${ver}（当前 v${app.getVersion()}）`,
-      detail: "是否立即下载更新包？下载进度将在应用右下角和任务栏实时显示。",
-      buttons: ["立即下载", "打开发布页", "稍后"],
-      defaultId: 0,
-      cancelId: 2,
+    if (isDownloading) return;
+
+    // Silent background download (both when autoUpdate is enabled and on manual check).
+    isDownloading = true;
+    downloadedVersion = "";
+    _publishStatus({
+      state: "downloading",
+      version: ver,
+      percent: 0,
+      transferred: 0,
+      total: 0,
+      bytesPerSecond: 0,
+      manual: wasManual,
     });
-    if (res.response === 0) {
-      isDownloading = true;
-      downloadedVersion = "";
-      _setProgress(2, `codelet — 正在下载更新 ${ver}…`);
-      emitStatus({
-        state: "downloading",
-        version: ver,
-        percent: 0,
-        transferred: 0,
-        total: 0,
-        bytesPerSecond: 0,
-      });
-      au.downloadUpdate().catch(async (err) => {
+    if (!au.autoDownload && typeof au.downloadUpdate === "function") {
+      au.downloadUpdate().catch((err) => {
         isDownloading = false;
         const msg = err && err.message ? err.message : String(err);
         _setProgress(-1);
-        emitStatus({ state: "error", version: ver, message: msg });
-        const r2 = await dialog.showMessageBox(win || undefined, {
-          type: "warning",
-          title: "自动下载失败",
-          message: `更新包下载失败：${msg}`,
-          detail: "你可以直接前往 GitHub Releases 页面手动下载最新安装包。",
-          buttons: ["打开发布页", "关闭"],
-          defaultId: 0,
-          cancelId: 1,
-        });
-        if (r2.response === 0) shell.openExternal(RELEASES_URL);
+        _publishStatus({ state: "error", version: ver, message: msg, manual: wasManual });
       });
-    } else if (res.response === 1) {
-      shell.openExternal(RELEASES_URL);
     }
   });
 
   au.on("download-progress", (p) => {
     const pct = Math.max(0, Math.min(100, Number(p && p.percent ? p.percent : 0)));
     const ver = targetVersion || "新版本";
-    _setProgress(pct / 100, `codelet — 正在下载更新 ${ver} (${Math.round(pct)}%)`);
-    emitStatus({
+    // Keep taskbar calm during silent background downloads; only update tray tooltip.
+    const tr = getAppTray();
+    if (tr && !tr.isDestroyed() && typeof tr.setToolTip === "function") {
+      try { tr.setToolTip(`codelet — 正在后台下载更新 ${ver} (${Math.round(pct)}%)`); } catch (_) {}
+    }
+    _publishStatus({
       state: "downloading",
       version: ver,
       percent: pct,
       transferred: Number((p && p.transferred) || 0),
       total: Number((p && p.total) || 0),
       bytesPerSecond: Number((p && p.bytesPerSecond) || 0),
+      manual: Boolean(lastStatus.manual),
     });
   });
 
-  au.on("update-not-available", async () => {
-    if (!manualCheckPending) return;
+  au.on("update-not-available", () => {
+    const wasManual = manualCheckPending;
     manualCheckPending = false;
-    const win = getParentWindow();
-    await dialog.showMessageBox(win || undefined, {
-      type: "info",
-      title: "检查更新",
-      message: `当前已是最新版本 (v${app.getVersion()})`,
-      buttons: ["确定"],
-    });
+    const curVer = boundApp && typeof boundApp.getVersion === "function" ? `v${boundApp.getVersion()}` : "";
+    if (wasManual) {
+      _publishStatus({ state: "up-to-date", version: curVer, percent: 0, manual: true });
+    }
   });
 
-  au.on("update-downloaded", async (info) => {
+  au.on("update-downloaded", (info) => {
     isDownloading = false;
     const ver = info && info.version ? `v${info.version}` : (targetVersion || "新版本");
     downloadedVersion = ver;
-    _setProgress(-1, `codelet — ${ver} 已下载完成，等待重启安装`);
-    emitStatus({ state: "downloaded", version: ver, percent: 100 });
-    const win = getParentWindow();
-    const res = await dialog.showMessageBox(win || undefined, {
-      type: "info",
-      title: "更新已就绪",
-      message: `codelet ${ver} 已下载完成`,
-      detail: "是否立即退出并安装更新？你也可以稍后点击右下角提示或在退出应用时自动完成安装。",
-      buttons: ["立即重启安装", "稍后"],
-      defaultId: 0,
-      cancelId: 1,
-    });
-    if (res.response === 0) {
-      await installDownloadedUpdate();
-    }
+    _setProgress(-1, `codelet — ${ver} 已就绪，重启以自动更新`);
+    // No intrusive OS modal popup — renderer displays top-right "重启以更新" pill.
+    _publishStatus({ state: "downloaded", version: ver, percent: 100 });
   });
 
-  au.on("error", async (err) => {
-    const wasDownloading = isDownloading;
+  au.on("error", (err) => {
+    const wasManual = manualCheckPending || Boolean(lastStatus.manual);
+    manualCheckPending = false;
     isDownloading = false;
     _setProgress(-1);
     const msg = err && err.message ? err.message : String(err);
-    if (wasDownloading) {
-      emitStatus({ state: "error", version: targetVersion, message: msg });
+    if (wasManual) {
+      _publishStatus({ state: "error", version: targetVersion, message: msg, manual: true });
     }
-    if (!manualCheckPending) return;
-    manualCheckPending = false;
-    const win = getParentWindow();
-    const res = await dialog.showMessageBox(win || undefined, {
-      type: "warning",
-      title: "检查更新失败",
-      message: "暂时无法连接到 GitHub Releases 检查更新。",
-      detail: msg,
-      buttons: ["打开 GitHub Releases", "关闭"],
-      defaultId: 0,
-      cancelId: 1,
-    });
-    if (res.response === 0) shell.openExternal(RELEASES_URL);
   });
 
-  // Silent background check shortly after launch so cold startup stays fast.
-  setTimeout(() => {
-    au.checkForUpdates().catch(() => {});
-  }, 8000);
+  if (autoUpdateEnabled) {
+    _scheduleBackgroundChecks(au);
+  }
 }
 
 async function checkForUpdates(app, { manual = true } = {}) {
   const win = getParentWindow();
-  if (!app.isPackaged) {
+  if (!app || !app.isPackaged) {
     if (manual) {
-      const res = await dialog.showMessageBox(win || undefined, {
-        type: "info",
-        title: "检查更新",
+      _publishStatus({
+        state: "dev",
+        version: app && typeof app.getVersion === "function" ? `v${app.getVersion()}` : "",
         message: "当前处于开发模式，自动更新仅在打包安装版生效。",
-        buttons: ["打开 GitHub Releases", "关闭"],
-        defaultId: 1,
-        cancelId: 1,
+        manual: true,
       });
-      if (res.response === 0) shell.openExternal(RELEASES_URL);
     }
     return { ok: false, reason: "dev" };
   }
   const au = _loadUpdater();
   if (!au) {
-    if (manual) shell.openExternal(RELEASES_URL);
+    if (manual && shell) shell.openExternal(RELEASES_URL);
     return { ok: false, reason: "unavailable" };
   }
+  if (downloadedVersion) {
+    _publishStatus({ state: "downloaded", version: downloadedVersion, percent: 100, manual: Boolean(manual) });
+    return { ok: true, state: "downloaded", version: downloadedVersion };
+  }
+  if (isDownloading) {
+    _publishStatus({ ...lastStatus, manual: Boolean(manual) });
+    return { ok: true, state: "downloading", version: targetVersion };
+  }
   manualCheckPending = Boolean(manual);
+  if (manual) {
+    _publishStatus({ state: "checking", version: "", percent: 0, manual: true });
+  }
   try {
     await au.checkForUpdates();
     return { ok: true };
   } catch (err) {
+    const msg = err && err.message ? err.message : String(err);
     if (manualCheckPending) {
       manualCheckPending = false;
-      const res = await dialog.showMessageBox(win || undefined, {
-        type: "warning",
-        title: "检查更新失败",
-        message: err && err.message ? err.message : String(err),
-        buttons: ["打开 GitHub Releases", "关闭"],
-        defaultId: 0,
-        cancelId: 1,
-      });
-      if (res.response === 0) shell.openExternal(RELEASES_URL);
+      _publishStatus({ state: "error", version: targetVersion, message: msg, manual: true });
     }
-    return { ok: false, error: err && err.message ? err.message : String(err) };
+    return { ok: false, error: msg };
   }
 }
 
-module.exports = { setupAutoUpdater, checkForUpdates, installDownloadedUpdate };
+function _resetUpdaterForTests() {
+  _clearTimers();
+  updater = null;
+  initialized = false;
+  autoUpdateEnabled = true;
+  manualCheckPending = false;
+  isDownloading = false;
+  downloadedVersion = "";
+  targetVersion = "";
+  lastStatus = { state: "idle", version: "", percent: 0 };
+  boundApp = null;
+}
+
+module.exports = {
+  setupAutoUpdater,
+  checkForUpdates,
+  installDownloadedUpdate,
+  setAutoUpdateEnabled,
+  getUpdateStatus,
+  _resetUpdaterForTests,
+};

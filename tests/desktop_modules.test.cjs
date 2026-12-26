@@ -6,8 +6,10 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
+const { EventEmitter } = require("node:events");
 const { SecretVault } = require("../desktop/secrets.js");
 const { BackendManager, findFreePort } = require("../desktop/backend.js");
+const updaterMod = require("../desktop/updater.js");
 
 function makeMockStorage({ available = true } = {}) {
   return {
@@ -102,4 +104,76 @@ test("BackendManager ring-buffers logs, resolves dev command, and uses isPackage
   // findFreePort binds an ephemeral port cleanly when preferredPort=0
   const port = await findFreePort(0);
   assert.ok(Number.isInteger(port) && port > 0);
+});
+
+test("Silent background auto-updater downloads without modals, exposes status, and installs silently", async () => {
+  updaterMod._resetUpdaterForTests();
+  try {
+    const fakeAu = new EventEmitter();
+    fakeAu.autoDownload = false;
+    fakeAu.autoInstallOnAppQuit = false;
+    fakeAu.checkCalls = 0;
+    fakeAu.downloadCalls = 0;
+    fakeAu.quitArgs = null;
+    fakeAu.checkForUpdates = async () => { fakeAu.checkCalls += 1; };
+    fakeAu.downloadUpdate = async () => { fakeAu.downloadCalls += 1; };
+    fakeAu.quitAndInstall = (isSilent, forceRunAfter) => { fakeAu.quitArgs = [isSilent, forceRunAfter]; };
+
+    const statuses = [];
+    let quitHookRan = false;
+    const fakeApp = { isPackaged: true, getVersion: () => "0.1.35" };
+
+    updaterMod.setupAutoUpdater({
+      app: fakeApp,
+      getMainWindow: () => null,
+      getTray: () => null,
+      autoUpdate: true,
+      updaterOverride: fakeAu,
+      onStatus: (st) => statuses.push(st),
+      beforeQuitAndInstall: async () => { quitHookRan = true; },
+    });
+
+    assert.equal(fakeAu.autoDownload, true);
+    assert.equal(fakeAu.autoInstallOnAppQuit, true);
+    assert.equal(updaterMod.getUpdateStatus().autoUpdate, true);
+
+    // Simulate silent background update discovery -> progress -> ready
+    fakeAu.emit("update-available", { version: "0.1.36" });
+    fakeAu.emit("download-progress", { percent: 55, transferred: 5500, total: 10000, bytesPerSecond: 1000 });
+    fakeAu.emit("update-downloaded", { version: "0.1.36" });
+
+    assert.equal(statuses.at(-1).state, "downloaded");
+    assert.equal(statuses.at(-1).version, "v0.1.36");
+    assert.equal(updaterMod.getUpdateStatus().state, "downloaded");
+    assert.equal(updaterMod.getUpdateStatus().version, "v0.1.36");
+
+    // Clicking "Restart to update" invokes cleanup hook + silent NSIS quitAndInstall(true, true)
+    const inst = await updaterMod.installDownloadedUpdate();
+    assert.equal(inst.ok, true);
+    assert.equal(quitHookRan, true);
+    assert.deepEqual(fakeAu.quitArgs, [true, true]);
+
+    // Toggling autoUpdate off updates autoDownload flag immediately
+    assert.equal(updaterMod.setAutoUpdateEnabled(false), false);
+    assert.equal(fakeAu.autoDownload, false);
+    assert.equal(updaterMod.getUpdateStatus().autoUpdate, false);
+  } finally {
+    updaterMod._resetUpdaterForTests();
+  }
+});
+
+test("Renderer and Electron IPC wire top-right update pill and autoUpdate setting", () => {
+  const repoRoot = path.resolve(__dirname, "..");
+  const html = fs.readFileSync(path.join(repoRoot, "codelet", "web", "static", "index.html"), "utf8");
+  const js = fs.readFileSync(path.join(repoRoot, "codelet", "web", "static", "app.js"), "utf8");
+  const preload = fs.readFileSync(path.join(repoRoot, "desktop", "preload.js"), "utf8");
+  const mainJs = fs.readFileSync(path.join(repoRoot, "desktop", "main.js"), "utf8");
+
+  assert.ok(html.includes('id="update-pill"'));
+  assert.ok(html.includes('id="st-about-auto-update"'));
+  assert.ok(js.includes("triggerRestartToUpdate"));
+  assert.ok(js.includes("getUpdateStatus"));
+  assert.ok(preload.includes("desktop:update-status"));
+  assert.ok(mainJs.includes("desktop:update-status"));
+  assert.ok(mainJs.includes("getAutoUpdate"));
 });

@@ -7,7 +7,13 @@ const { app, BrowserWindow, dialog, ipcMain, nativeTheme, screen, shell } = requ
 const { BackendManager } = require("./backend");
 const { SecretVault } = require("./secrets");
 const { createAppTray } = require("./tray");
-const { setupAutoUpdater, checkForUpdates, installDownloadedUpdate } = require("./updater");
+const {
+  setupAutoUpdater,
+  checkForUpdates,
+  installDownloadedUpdate,
+  setAutoUpdateEnabled,
+  getUpdateStatus,
+} = require("./updater");
 
 const STATE_FILE = () => path.join(app.getPath("userData"), "desktop-state.json");
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -166,6 +172,18 @@ async function quitApp() {
 
 function userSettingsPath() {
   return path.join(os.homedir(), ".codelet", "settings.json");
+}
+
+function getAutoUpdate() {
+  const st = loadState();
+  return typeof st.autoUpdate === "boolean" ? st.autoUpdate : true;
+}
+
+function setAutoUpdate(enabled) {
+  const on = Boolean(enabled);
+  saveState({ autoUpdate: on });
+  setAutoUpdateEnabled(on);
+  return on;
 }
 
 function getCloseBehavior() {
@@ -330,10 +348,12 @@ function registerIpc() {
   ipcMain.handle("desktop:version", () => app.getVersion());
   ipcMain.handle("desktop:check-updates", () => checkForUpdates(app, { manual: true }));
   ipcMain.handle("desktop:install-update", () => installDownloadedUpdate());
+  ipcMain.handle("desktop:update-status", () => getUpdateStatus());
 
   ipcMain.handle("desktop:get-prefs", () => ({
     closeBehavior: getCloseBehavior(),
     openAtLogin: getOpenAtLogin(),
+    autoUpdate: getAutoUpdate(),
   }));
 
   ipcMain.handle("desktop:set-prefs", (_event, patch) => {
@@ -346,10 +366,14 @@ function registerIpc() {
     if (patch && typeof patch.openAtLogin === "boolean") {
       setOpenAtLogin(patch.openAtLogin);
     }
+    if (patch && typeof patch.autoUpdate === "boolean") {
+      setAutoUpdate(patch.autoUpdate);
+    }
     return {
       ok: true,
       closeBehavior: getCloseBehavior(),
       openAtLogin: getOpenAtLogin(),
+      autoUpdate: getAutoUpdate(),
     };
   });
 
@@ -603,6 +627,7 @@ if (!gotLock) {
       app,
       getMainWindow: () => mainWindow,
       getTray: () => tray,
+      autoUpdate: getAutoUpdate(),
       onStatus: (status) => {
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send("desktop:action", { type: "update-status", ...status });

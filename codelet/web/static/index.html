@@ -90,6 +90,10 @@
         </div>
 
         <div class="top-right">
+          <button id="update-pill" class="top-pill update-pill hidden" type="button" title="新版本已下载完成，点击重启以自动更新" aria-label="Restart to update">
+            <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+            <span id="update-pill-lbl">重启以更新</span>
+          </button>
           <button id="cmd-palette-btn" class="kbd-btn" type="button" title="Open command palette (Ctrl+K)" aria-label="Open command palette">
             <svg class="ic" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
             <kbd>Ctrl K</kbd>
@@ -1725,6 +1729,7 @@
                 </div>
                 <p class="st-about-sub" data-i18n="st.about.sub">本地 AI 编程工作台 · 支持 CLI / Web / Windows 桌面端</p>
                 <div class="st-about-acts">
+                  <button id="st-about-install-update" class="btn primary sm hidden" type="button">立即重启以更新</button>
                   <button id="st-about-check-update" class="btn primary sm" type="button" data-i18n="st.about.check_update">检查更新</button>
                   <button id="st-about-releases" class="btn ghost sm" type="button" data-i18n="st.about.releases">更新日志</button>
                   <button id="st-about-repo" class="btn ghost sm" type="button" data-i18n="st.about.repo">GitHub 仓库</button>
@@ -1733,6 +1738,20 @@
             </div>
 
             <div id="st-about-feedback" class="st-feedback hidden"></div>
+
+            <div id="st-about-autoupdate-sec" class="st-sec hidden">
+              <div class="st-sec-title" data-i18n="st.about.update_sec">更新设置</div>
+              <div class="st-opt-row">
+                <div class="st-opt-info">
+                  <b data-i18n="st.about.auto_update">后台自动更新</b>
+                  <small data-i18n="st.about.auto_update_desc">开启后将在后台静默检查并下载新版本，就绪后在右上角提示「重启以更新」；关闭后仅手动检查</small>
+                </div>
+                <label class="toggle-switch" title="后台自动更新">
+                  <input id="st-about-auto-update" type="checkbox" checked aria-label="后台自动更新" />
+                  <span class="toggle-track"></span>
+                </label>
+              </div>
+            </div>
 
             <div class="st-sec">
               <div class="st-sec-title" data-i18n="st.about.info_sec">应用信息</div>

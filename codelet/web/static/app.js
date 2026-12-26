@@ -265,6 +265,9 @@ const I18N = {
     "st.pl.save": "保存插件设置",
     "st.about.sub": "本地 AI 编程工作台 · 支持 CLI / Web / Windows 桌面端",
     "st.about.check_update": "检查更新",
+    "st.about.update_sec": "更新设置",
+    "st.about.auto_update": "后台自动更新",
+    "st.about.auto_update_desc": "开启后将在后台静默检查并下载新版本，就绪后在右上角提示「重启以更新」；关闭后仅手动检查",
     "st.about.releases": "更新日志",
     "st.about.repo": "GitHub 仓库",
     "st.about.info_sec": "应用信息",
@@ -478,6 +481,9 @@ const I18N = {
     "st.pl.save": "Save Plugin Settings",
     "st.about.sub": "Local AI Coding Workbench · CLI / Web / Windows Desktop",
     "st.about.check_update": "Check for Updates",
+    "st.about.update_sec": "Updates",
+    "st.about.auto_update": "Automatic background updates",
+    "st.about.auto_update_desc": "Silently check and download new versions in the background, then show a Restart to Update button in the top-right bar",
     "st.about.releases": "Release Notes",
     "st.about.repo": "GitHub Repository",
     "st.about.info_sec": "Application Info",
@@ -8965,56 +8971,113 @@ function fmtBytes(n) {
   if (b >= 1024) return (b / 1024).toFixed(0) + " KB";
   return Math.round(b) + " B";
 }
-function onUpdateStatus(ev) {
-  const box = $("update-toast");
-  if (!box) return;
-  const ver = ev.version || "新版本";
-  const titleEl = $("ut-title");
-  const pctEl = $("ut-pct");
-  const fillEl = $("ut-fill");
-  const detEl = $("ut-detail");
-  const instBtn = $("ut-install");
-  const relBtn = $("ut-releases");
+let desktopUpdateState = { state: "idle", version: "", percent: 0 };
 
-  box.classList.remove("hidden", "done", "err", "indeterminate");
-  instBtn.classList.add("hidden");
-  relBtn.classList.add("hidden");
-
-  if (ev.state === "downloading") {
-    const pct = Math.max(0, Math.min(100, Number(ev.percent || 0)));
-    const total = Number(ev.total || 0);
-    const transferred = Number(ev.transferred || 0);
-    const bps = Number(ev.bytesPerSecond || 0);
-    titleEl.textContent = `正在下载更新 ${ver}`;
-    if (total > 0) {
-      pctEl.textContent = `${Math.round(pct)}%`;
-      fillEl.style.width = `${pct.toFixed(1)}%`;
-      detEl.textContent = `${fmtBytes(transferred)} / ${fmtBytes(total)}${bps > 0 ? " · " + fmtBytes(bps) + "/s" : ""}`;
-    } else {
-      box.classList.add("indeterminate");
-      pctEl.textContent = "…";
-      detEl.textContent = "正在连接 GitHub Releases 获取更新包…";
-    }
-  } else if (ev.state === "downloaded") {
-    box.classList.add("done");
-    titleEl.textContent = `更新 ${ver} 已下载完成`;
-    pctEl.textContent = "100%";
-    fillEl.style.width = "100%";
-    detEl.textContent = "点击右侧按钮立即重启并安装";
-    instBtn.classList.remove("hidden");
-  } else if (ev.state === "error") {
-    box.classList.add("err");
-    titleEl.textContent = `更新 ${ver} 下载失败`;
-    pctEl.textContent = "失败";
-    detEl.textContent = ev.message || "网络异常，可手动前往发布页下载";
-    relBtn.classList.remove("hidden");
+async function triggerRestartToUpdate() {
+  const api = desktopApi();
+  if (!api || typeof api.installUpdate !== "function") return;
+  if (busy) {
+    const ok = await askConfirm({
+      title: currentLang === "en" ? "Restart to install update?" : "确认重启以安装更新？",
+      message: currentLang === "en"
+        ? "A conversation turn is currently running. Restarting now will interrupt it and install the downloaded update."
+        : "当前有对话任务正在运行，立即重启将中断当前回复并自动安装新版本。",
+      okText: currentLang === "en" ? "Restart & Update" : "立即重启更新",
+      danger: false,
+    });
+    if (!ok) return;
+  }
+  const pill = $("update-pill");
+  const lbl = $("update-pill-lbl");
+  if (pill) pill.disabled = true;
+  if (lbl) lbl.textContent = currentLang === "en" ? "Restarting…" : "正在重启更新…";
+  try {
+    await api.installUpdate();
+  } catch (err) {
+    if (pill) pill.disabled = false;
+    if (lbl) lbl.textContent = currentLang === "en" ? "Restart to update" : "重启以更新";
+    setAboutFeedback((currentLang === "en" ? "Update failed: " : "重启安装失败: ") + err.message, "err");
   }
 }
+
+function onUpdateStatus(ev) {
+  if (!ev || typeof ev !== "object") return;
+  desktopUpdateState = { ...desktopUpdateState, ...ev };
+  const ver = ev.version || (currentLang === "en" ? "new version" : "新版本");
+  const pill = $("update-pill");
+  const lbl = $("update-pill-lbl");
+  const aboutInstBtn = $("st-about-install-update");
+  const aboutCheckBtn = $("st-about-check-update");
+
+  // Keep bottom-right legacy toast hidden; AGY-style top-right pill handles ready updates cleanly.
+  $("update-toast")?.classList.add("hidden");
+
+  if (ev.state === "downloaded") {
+    if (pill) {
+      pill.classList.remove("hidden");
+      pill.disabled = false;
+      pill.title = currentLang === "en"
+        ? `codelet ${ver} is ready — click to restart and install automatically`
+        : `codelet ${ver} 已在后台下载完成，点击立即重启并自动安装更新`;
+    }
+    if (lbl) lbl.textContent = currentLang === "en" ? "Restart to update" : "重启以更新";
+    if (aboutInstBtn) {
+      aboutInstBtn.classList.remove("hidden");
+      aboutInstBtn.textContent = currentLang === "en" ? `Restart to update (${ver})` : `立即重启以更新 (${ver})`;
+    }
+    if (aboutCheckBtn) aboutCheckBtn.classList.add("hidden");
+    setAboutFeedback(
+      currentLang === "en"
+        ? `✓ ${ver} downloaded in background — click Restart to Update.`
+        : `✓ ${ver} 已在后台下载完成，点击「立即重启以更新」或右上角按钮即可自动安装。`,
+      "ok"
+    );
+  } else if (ev.state === "downloading") {
+    if (pill) pill.classList.add("hidden");
+    if (aboutInstBtn) aboutInstBtn.classList.add("hidden");
+    if (aboutCheckBtn) aboutCheckBtn.classList.remove("hidden");
+    if (ev.manual || (!$("settings-modal")?.classList.contains("hidden") && activeSettingsTab === "about")) {
+      const pct = Math.max(0, Math.min(100, Math.round(Number(ev.percent || 0))));
+      const total = Number(ev.total || 0);
+      const prog = total > 0 ? ` (${pct}% · ${fmtBytes(ev.transferred)} / ${fmtBytes(total)})` : "…";
+      setAboutFeedback(
+        currentLang === "en" ? `Downloading ${ver}${prog}` : `正在后台下载 ${ver}${prog}`
+      );
+    }
+  } else if (ev.state === "checking") {
+    if (ev.manual) {
+      setAboutFeedback(currentLang === "en" ? "Checking GitHub Releases for updates…" : "正在向 GitHub Releases 检查更新…");
+    }
+  } else if (ev.state === "up-to-date") {
+    if (ev.manual) {
+      setAboutFeedback(
+        currentLang === "en" ? `✓ Already up to date (${ver})` : `✓ 当前已是最新版本 (${ver})`,
+        "ok"
+      );
+    }
+  } else if (ev.state === "dev") {
+    if (ev.manual) {
+      setAboutFeedback(ev.message || (currentLang === "en" ? "Auto-update only runs in packaged desktop builds." : "当前处于开发模式，自动更新仅在打包安装版生效。"));
+    }
+  } else if (ev.state === "error") {
+    if (ev.manual) {
+      setAboutFeedback(
+        (currentLang === "en" ? "✕ Update check failed: " : "✕ 检查或下载更新失败: ") + (ev.message || "网络异常"),
+        "err"
+      );
+    }
+  }
+}
+$("update-pill")?.addEventListener("click", triggerRestartToUpdate);
+$("st-about-install-update")?.addEventListener("click", triggerRestartToUpdate);
 $("ut-close")?.addEventListener("click", () => $("update-toast")?.classList.add("hidden"));
-$("ut-install")?.addEventListener("click", () => {
-  const api = desktopApi();
-  if (api && typeof api.installUpdate === "function") api.installUpdate();
-});
+$("ut-install")?.addEventListener("click", triggerRestartToUpdate);
+// Hydrate top-right update pill on reload if an update was already downloaded in the background.
+if (desktopApi() && typeof desktopApi().getUpdateStatus === "function") {
+  desktopApi().getUpdateStatus().then((st) => {
+    if (st && st.state && st.state !== "idle") onUpdateStatus(st);
+  }).catch(() => {});
+}
 $("ut-releases")?.addEventListener("click", () => {
   const api = desktopApi();
   const url = "https://github.com/muamuauh/codelet/releases";
@@ -9957,7 +10020,14 @@ function populateAboutSection() {
       ? (currentLang === "en" ? "Desktop (Electron)" : "桌面端 (Electron)")
       : (currentLang === "en" ? "Web Browser" : "浏览器模式 (Web)");
   }
-  setAboutFeedback("");
+  if ($("st-about-autoupdate-sec")) {
+    $("st-about-autoupdate-sec").classList.toggle("hidden", !api);
+  }
+  if (desktopUpdateState && desktopUpdateState.state && desktopUpdateState.state !== "idle") {
+    onUpdateStatus(desktopUpdateState);
+  } else {
+    setAboutFeedback("");
+  }
 }
 
 function updateSettingsPaneTitle() {
@@ -10388,16 +10458,19 @@ async function openSettingsModal(initialTab = null, pluginName = null) {
     }
   }
 
-  // Desktop closeBehavior, openAtLogin & version sync
+  // Desktop closeBehavior, openAtLogin, autoUpdate & version sync
   let desktopClosePref = null;
   let desktopOpenAtLogin = null;
+  let desktopAutoUpdate = null;
   if ($("st-gen-autologin-row")) $("st-gen-autologin-row").classList.toggle("hidden", !api);
+  if ($("st-about-autoupdate-sec")) $("st-about-autoupdate-sec").classList.toggle("hidden", !api);
   if (api) {
     if (typeof api.getDesktopPrefs === "function") {
       try {
         const prefs = await api.getDesktopPrefs();
         if (prefs && prefs.closeBehavior) desktopClosePref = prefs.closeBehavior;
         if (prefs && typeof prefs.openAtLogin === "boolean") desktopOpenAtLogin = prefs.openAtLogin;
+        if (prefs && typeof prefs.autoUpdate === "boolean") desktopAutoUpdate = prefs.autoUpdate;
       } catch (_) {}
     }
     if (typeof api.getVersion === "function") {
@@ -10419,6 +10492,9 @@ async function openSettingsModal(initialTab = null, pluginName = null) {
     }
     if (desktopOpenAtLogin !== null && $("st-gen-open-at-login")) {
       $("st-gen-open-at-login").checked = desktopOpenAtLogin;
+    }
+    if (desktopAutoUpdate !== null && $("st-about-auto-update")) {
+      $("st-about-auto-update").checked = desktopAutoUpdate;
     }
     $("settings-dot")?.classList.toggle("hidden", !!data.api_key_configured);
     $("st-nav-key-dot")?.classList.toggle("hidden", !!data.api_key_configured);
@@ -10763,6 +10839,23 @@ function openExternalUrl(url) {
   if (api && typeof api.openExternal === "function") api.openExternal(url);
   else window.open(url, "_blank", "noopener");
 }
+
+$("st-about-auto-update")?.addEventListener("change", async () => {
+  const on = Boolean($("st-about-auto-update").checked);
+  const api = desktopApi();
+  if (!api || typeof api.setDesktopPrefs !== "function") return;
+  try {
+    await api.setDesktopPrefs({ autoUpdate: on });
+    setAboutFeedback(
+      on
+        ? (currentLang === "en" ? "✓ Background auto-updates enabled" : "✓ 已开启后台自动更新（就绪后将在右上角提示重启更新）")
+        : (currentLang === "en" ? "Background auto-updates paused (manual check still works)" : "已关闭后台自动更新（仍可随时手动检查更新）"),
+      on ? "ok" : ""
+    );
+  } catch (err) {
+    setAboutFeedback((currentLang === "en" ? "Update failed: " : "保存失败: ") + err.message, "err");
+  }
+});
 
 $("st-about-check-update")?.addEventListener("click", async () => {
   const api = desktopApi();
