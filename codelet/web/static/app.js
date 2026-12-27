@@ -1405,9 +1405,12 @@ function addMessage(role, { ts = null, container = null } = {}) {
   entry.bubble = bubble;
   body.appendChild(bubble);
   msg.appendChild(body);
-  if (container) container.appendChild(msg);
-  else appendLiveHistory(msg, ts, "msg_count", role);
-  toggleEmpty(); scroll();
+  if (container) {
+    container.appendChild(msg);
+  } else {
+    appendLiveHistory(msg, ts, "msg_count", role);
+    toggleEmpty(); scroll();
+  }
   return entry;
 }
 function ensureAssistant() { return current || (current = addMessage("assistant")); }
@@ -6559,7 +6562,10 @@ async function setHistoryViewMode(mode) {
     historyHasOlder = Boolean(data.has_older && historyLoadedStart > 0);
     historyLoadingOlder = false;
     historySessionMeta.totalMessages = Number(data.total_messages || (data.messages || []).length);
-    (data.messages || []).forEach((m) => appendHistoryItem(m));
+    const flatFrag = document.createDocumentFragment?.();
+    const useFrag = Boolean(flatFrag && typeof flatFrag.appendChild === "function");
+    (data.messages || []).forEach((m) => appendHistoryItem(m, useFrag ? { container: flatFrag } : {}));
+    if (useFrag) transcript.appendChild(flatFrag);
     renderLoadOlderBar();
     renderHistoryModeBar();
     toggleEmpty();
@@ -6587,16 +6593,24 @@ async function _runBucketFetch(fn) {
   }
 }
 
-async function loadBucketedHistory(sid, gran, { tailMessages = null, tailStart = 0, isLiveBusy = false, liveEvents = null } = {}) {
+async function loadBucketedHistory(sid, gran, { tailMessages = null, tailStart = 0, isLiveBusy = false, liveEvents = null, preloadedBuckets = null } = {}) {
   const gen = ++historyBucketsGen;
   const buf = isLiveBusy ? { sid, gen, events: [] } : null;
   if (buf) globalThis._bucketBuffer = buf;
   let data = null;
-  try {
-    data = await safe(`/api/sessions/${encodeURIComponent(sid)}/buckets?granularity=${encodeURIComponent(gran)}`);
-  } finally {
-    if (globalThis._bucketBuffer === buf && (!data || activeSession !== sid || gen !== historyBucketsGen)) {
-      globalThis._bucketBuffer = null;
+  if (Array.isArray(preloadedBuckets)) {
+    data = {
+      buckets: preloadedBuckets,
+      total_messages: historySessionMeta.totalMessages || 0,
+      is_managed: historySessionMeta.isManaged,
+    };
+  } else {
+    try {
+      data = await safe(`/api/sessions/${encodeURIComponent(sid)}/buckets?granularity=${encodeURIComponent(gran)}`);
+    } finally {
+      if (globalThis._bucketBuffer === buf && (!data || activeSession !== sid || gen !== historyBucketsGen)) {
+        globalThis._bucketBuffer = null;
+      }
     }
   }
   if (!data || activeSession !== sid || gen !== historyBucketsGen) return;
@@ -6618,6 +6632,9 @@ async function loadBucketedHistory(sid, gran, { tailMessages = null, tailStart =
   const today = localHistoryDay();
   if (rollover) historyOpenDay = today;
 
+  const _bf = document.createDocumentFragment?.();
+  const bucketFrag = (_bf && typeof _bf.appendChild === "function") ? _bf : null;
+  const bucketTarget = bucketFrag || transcript;
   buckets.forEach((b, idx) => {
     const isLatest = idx === buckets.length - 1;
     const open = isLatest;
@@ -6628,7 +6645,7 @@ async function loadBucketedHistory(sid, gran, { tailMessages = null, tailStart =
     const boundary = document.createComment("end of persisted history");
     body.appendChild(boundary);
     if (rollover) historyDays.set(b.key, bucket);
-    transcript.appendChild(det);
+    bucketTarget.appendChild(det);
     let loadingNode = null;
 
     let cursor = b.end_idx;
@@ -6700,6 +6717,7 @@ async function loadBucketedHistory(sid, gran, { tailMessages = null, tailStart =
     });
     if (open) hydrateTasks.push(hydrate());
   });
+  if (bucketFrag) transcript.appendChild(bucketFrag);
 
   if (rollover) syncHistoryDay();
   renderHistoryModeBar({ bucketCount: buckets.length });
@@ -6774,14 +6792,19 @@ function renderLoadOlderBar() {
   else transcript.prepend(bar);
 }
 
+function _revealTranscriptSmooth() {
+  if (!transcript?.classList) return;
+  transcript.classList.remove("is-switching");
+  transcript.classList.add("is-revealing");
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      transcript?.classList?.remove("is-revealing");
+    });
+  });
+}
+
 function onResumed(ev) {
   setCompactingState(false);
-  transcript?.classList?.remove("is-switching");
-  if (transcript?.classList) {
-    transcript.classList.remove("anim-in");
-    void transcript.offsetWidth;
-    transcript.classList.add("anim-in");
-  }
   _lastEventSeq = typeof ev.latest_seq === "number" ? ev.latest_seq : 0;
   resetHistoryDays();
   transcript.innerHTML = ""; current = null;
@@ -6821,27 +6844,34 @@ function onResumed(ev) {
 
   if (historyViewMode !== "flat" && activeSession && totalMsgs > 0) {
     const sidNow = activeSession;
+    const preloadedBuckets = (historyViewMode === "day" && Array.isArray(ev.day_buckets)) ? ev.day_buckets : null;
     loadBucketedHistory(sidNow, historyViewMode, {
       tailMessages: ev.messages || [],
       tailStart: historyLoadedStart,
       isLiveBusy,
       liveEvents: ev.live_events || [],
+      preloadedBuckets,
     }).then(() => {
-      if (activeSession === sidNow && ev.last_compaction) {
+      if (activeSession !== sidNow) return;
+      if (ev.last_compaction) {
         renderCompactionBanner(ev.last_compaction);
         toggleEmpty();
         scroll(true);
       }
       restoreView(sidNow);
+      _revealTranscriptSmooth();
     });
     return;
   }
 
   let lastPlanCandidate = null;
+  const _if = document.createDocumentFragment?.();
+  const initFrag = (_if && typeof _if.appendChild === "function") ? _if : null;
   (ev.messages || []).forEach((m) => {
-    const cand = appendHistoryItem(m);
+    const cand = appendHistoryItem(m, initFrag ? { container: initFrag } : {});
     if (cand) lastPlanCandidate = cand;
   });
+  if (initFrag) transcript.appendChild(initFrag);
   renderLoadOlderBar();
   renderHistoryModeBar();
   if (ev.last_compaction) renderCompactionBanner(ev.last_compaction);
@@ -6859,6 +6889,7 @@ function onResumed(ev) {
   }
   toggleEmpty(); scroll(true);
   restoreView(ev.id);
+  _revealTranscriptSmooth();
 }
 
 // ---------- confirm & diff modals ----------

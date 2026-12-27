@@ -2107,13 +2107,16 @@ class Connection:
         else:
             all_ui = self._history_transcript(notes=all_notes)
         page = _paginate_messages(all_ui)
+        multi_day = _transcript_is_multi_day(all_ui.headers)
+        has_past_day = _transcript_has_past_day(all_ui.headers)
         self.send({
             "type": "resumed",
             "workspace": self.workspace,
             "id": ms.id,
             **page,
-            "multi_day": _transcript_is_multi_day(all_ui.headers),
-            "has_past_day": _transcript_has_past_day(all_ui.headers),
+            "multi_day": multi_day,
+            "has_past_day": has_past_day,
+            "day_buckets": _group_transcript_buckets(all_ui.headers, "day"),
             "is_managed": True,
             "busy": ms.busy,
             "live_events": ms.live_events(),
@@ -3220,13 +3223,16 @@ class Connection:
                 base_msgs = self._history_transcript()
                 live_events = []
             page = _paginate_messages(base_msgs)
+            multi_day = _transcript_is_multi_day(base_msgs.headers)
+            has_past_day = _transcript_has_past_day(base_msgs.headers)
             self.send({
                 "type": "resumed",
                 "workspace": self.workspace,
                 "id": session_id,
                 **page,
-                "multi_day": _transcript_is_multi_day(base_msgs.headers),
-                "has_past_day": _transcript_has_past_day(base_msgs.headers),
+                "multi_day": multi_day,
+                "has_past_day": has_past_day,
+                "day_buckets": _group_transcript_buckets(base_msgs.headers, "day") if (multi_day or has_past_day) else None,
                 "is_managed": False,
                 "busy": self.busy,
                 "live_events": live_events,
@@ -3302,13 +3308,16 @@ class Connection:
             live_events.extend({**f, "background": False} for f in bg.sink.pending_meta.values())
 
             page = _paginate_messages(base_msgs)
+            multi_day = _transcript_is_multi_day(base_msgs.headers)
+            has_past_day = _transcript_has_past_day(base_msgs.headers)
             self.send({
                 "type": "resumed",
                 "workspace": self.workspace,
                 "id": session_id,
                 **page,
-                "multi_day": _transcript_is_multi_day(base_msgs.headers),
-                "has_past_day": _transcript_has_past_day(base_msgs.headers),
+                "multi_day": multi_day,
+                "has_past_day": has_past_day,
+                "day_buckets": _group_transcript_buckets(base_msgs.headers, "day") if (multi_day or has_past_day) else None,
                 "is_managed": False,
                 "busy": self.busy,
                 "live_events": live_events,
@@ -3357,7 +3366,7 @@ class Connection:
                     self.workspace = str(wp.resolve())
                     ws_changed = True
         if ws_changed or detached:
-            self._build()
+            await asyncio.to_thread(self._build)
         restore_into(self.agent, snapshot)
         self.store = SessionStore(
             session_id=session_id,
@@ -3365,6 +3374,33 @@ class Connection:
             title=snapshot.get("summary") or None,
             created_at=snapshot.get("created_at") or None,
         )
+
+        self._title_finalized = True
+        _save_last_session_id(session_id)
+        all_ui = self._history_transcript(notes=snapshot.get("plugin_notes"))
+        page = _paginate_messages(all_ui)
+        multi_day = _transcript_is_multi_day(all_ui.headers)
+        has_past_day = _transcript_has_past_day(all_ui.headers)
+        is_managed = bool(snapshot.get("owner"))
+        # Send `resumed` FIRST (with embedded day_buckets) so the browser renders
+        # the conversation immediately without waiting for secondary metadata frames
+        # or a second /buckets HTTP round-trip.
+        self.send({
+            "type": "resumed",
+            "workspace": self.workspace,
+            "id": session_id,
+            **page,
+            "multi_day": multi_day,
+            "has_past_day": has_past_day,
+            "day_buckets": _group_transcript_buckets(all_ui.headers, "day") if (multi_day or has_past_day or is_managed) else None,
+            "is_managed": is_managed,
+            "busy": False,
+            "live_events": [],
+            "latest_seq": getattr(self.sink, "latest_seq", 0),
+            "running_sessions": self._running_session_ids(),
+            "plan": getattr(self.agent, "plan_state", None),
+            "last_compaction": self._recent_compaction_banner(),
+        })
         if ws_changed:
             self.send({"type": "workspace", **self._workspace_data()})
             self.send({"type": "profile", **self._profile_data()})
@@ -3373,26 +3409,6 @@ class Connection:
             self.send(self._plugins_frame(self.agent))
             self.send({"type": "commands", "commands": self._commands_data()})
             self.send({"type": "sessions_changed", "running_sessions": self._running_session_ids()})
-
-        self._title_finalized = True
-        _save_last_session_id(session_id)
-        all_ui = self._history_transcript(notes=snapshot.get("plugin_notes"))
-        page = _paginate_messages(all_ui)
-        self.send({
-            "type": "resumed",
-            "workspace": self.workspace,
-            "id": session_id,
-            **page,
-            "multi_day": _transcript_is_multi_day(all_ui.headers),
-            "has_past_day": _transcript_has_past_day(all_ui.headers),
-            "is_managed": bool(snapshot.get("owner")),
-            "busy": False,
-            "live_events": [],
-            "latest_seq": getattr(self.sink, "latest_seq", 0),
-            "running_sessions": self._running_session_ids(),
-            "plan": getattr(self.agent, "plan_state", None),
-            "last_compaction": self._recent_compaction_banner(),
-        })
         self.send(self._todos_frame())
         self.send({"type": "telemetry", **self.agent.telemetry.snapshot()})
         self.send({"type": "cockpit", **self._cockpit_snapshot()})

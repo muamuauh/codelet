@@ -683,9 +683,11 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
 #transcript {
   width: 100%; max-width: var(--measure-w, 780px); margin: 0 auto;
   padding: 22px var(--stage-pad, 24px) 22px; display: flex; flex-direction: column; gap: 24px;
-  transition: opacity .12s ease;
+  opacity: 1;
+  transition: opacity 130ms ease-out;
 }
-#transcript.is-switching { opacity: .45; pointer-events: none; }
+#transcript.is-switching { opacity: .35; transition-duration: 70ms; pointer-events: none; }
+#transcript.is-revealing { opacity: 0; transition: none; }
 #transcript.is-bucketed { padding-top: 12px; gap: 14px; }
 
 #dock { position: relative; container-type: inline-size; container-name: dock; }
@@ -4043,8 +4045,7 @@ html.page-hidden *, html.page-hidden *::before, html.page-hidden *::after { anim
 .img-lightbox:not(.hidden) .img-lb-img {
   animation: modal-card-in 175ms var(--ease-out);
 }
-.insp-pane.active,
-#transcript.anim-in {
+.insp-pane.active {
   animation: pane-fade-in 150ms var(--ease-out);
 }
 .tb-sheet:not(.hidden) {
