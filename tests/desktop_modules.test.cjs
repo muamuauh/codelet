@@ -176,4 +176,6 @@ test("Renderer and Electron IPC wire top-right update pill and autoUpdate settin
   assert.ok(preload.includes("desktop:update-status"));
   assert.ok(mainJs.includes("desktop:update-status"));
   assert.ok(mainJs.includes("getAutoUpdate"));
+  assert.ok(mainJs.includes("mainWindow.hide()"));
+  assert.ok(mainJs.includes("app.exit(0)"));
 });

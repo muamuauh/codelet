@@ -229,7 +229,7 @@ class BackendManager {
           reqPath: "/api/shutdown",
           method: "POST",
           headers: { "X-Codelet-Token": this.token },
-          timeoutMs: 2000,
+          timeoutMs: 800,
         });
       } catch (_) {
         // Ignore; fall through to wait + force kill.
@@ -238,7 +238,7 @@ class BackendManager {
 
     const exited = await Promise.race([
       exitPromise.then(() => true),
-      new Promise((r) => setTimeout(() => r(false), 3000)),
+      new Promise((r) => setTimeout(() => r(false), 700)),
     ]);
 
     if (!exited && pid) {
@@ -247,7 +247,7 @@ class BackendManager {
           execFile(
             "taskkill",
             ["/PID", String(pid), "/T", "/F"],
-            { windowsHide: true },
+            { windowsHide: true, timeout: 1000 },
             () => resolve()
           );
         });

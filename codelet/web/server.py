@@ -5948,33 +5948,42 @@ def create_app(
 
     @app.post("/api/shutdown")
     def api_shutdown() -> dict[str, str]:
-        """Stop the server (the GUI's Quit button). Cleans up active plugins first."""
-        for conn in list(connections):
-            if conn.managed is not None:
-                continue                               # disposed by managed.shutdown()
-            with contextlib.suppress(Exception):
-                conn.agent._applied_plugins.dispose_all(conn.agent.registry)
-        for bg in list(shared_bg_registry.values()):
-            if bg.task is not None and not bg.task.done():
-                bg.task.cancel()
-            with contextlib.suppress(Exception):
-                bg.agent._applied_plugins.dispose_all(bg.agent.registry)
-        shared_bg_registry.clear()
-        with contextlib.suppress(Exception):
-            managed.shutdown()
-        with contextlib.suppress(Exception):
-            from ..sandbox.windows_native import _cleanup_granted_acls
-            _cleanup_granted_acls()
-        with contextlib.suppress(Exception):
-            from ..sandbox.docker_backend import _cleanup_warm_containers
-            _cleanup_warm_containers()
+        """Stop the server promptly. Runs cleanup in a bounded background thread
+        so slow Docker/MCP teardown can never stall desktop window quit."""
+        def _cleanup_and_exit() -> None:
+            done = threading.Event()
 
-        def _bye() -> None:
-            import time
-            time.sleep(0.2)
+            def _do_cleanup() -> None:
+                try:
+                    for conn in list(connections):
+                        if conn.managed is not None:
+                            continue                               # disposed by managed.shutdown()
+                        with contextlib.suppress(Exception):
+                            conn.agent._applied_plugins.dispose_all(conn.agent.registry)
+                    for bg in list(shared_bg_registry.values()):
+                        if bg.task is not None and not bg.task.done():
+                            bg.task.cancel()
+                        with contextlib.suppress(Exception):
+                            bg.agent._applied_plugins.dispose_all(bg.agent.registry)
+                    shared_bg_registry.clear()
+                    with contextlib.suppress(Exception):
+                        managed.shutdown()
+                    with contextlib.suppress(Exception):
+                        from ..sandbox.windows_native import _cleanup_granted_acls
+                        _cleanup_granted_acls()
+                    with contextlib.suppress(Exception):
+                        from ..sandbox.docker_backend import _cleanup_warm_containers
+                        _cleanup_warm_containers()
+                finally:
+                    done.set()
+
+            threading.Thread(target=_do_cleanup, daemon=True).start()
+            # Give fast cleanup up to 0.55s, then force-exit cleanly so desktop quits fast.
+            done.wait(timeout=0.55)
+            time.sleep(0.05)
             os._exit(0)
-        import threading
-        threading.Thread(target=_bye, daemon=True).start()
+
+        threading.Thread(target=_cleanup_and_exit, daemon=True).start()
         return {"status": "shutting down"}
 
     @app.get("/api/sessions")

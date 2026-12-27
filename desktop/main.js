@@ -152,9 +152,15 @@ async function quitApp() {
   if (isQuitting) return;
   isQuitting = true;
   if (mainWindow && !mainWindow.isDestroyed()) {
-    const maximized = mainWindow.isMaximized();
-    const bounds = maximized ? mainWindow.getNormalBounds() : mainWindow.getBounds();
-    saveState({ bounds: { ...bounds, maximized }, lastWorkspace: currentWorkspace });
+    try {
+      const maximized = mainWindow.isMaximized();
+      const bounds = maximized ? mainWindow.getNormalBounds() : mainWindow.getBounds();
+      saveState({ bounds: { ...bounds, maximized }, lastWorkspace: currentWorkspace });
+    } catch (_) {}
+    // Hide window immediately so clicking × feels instant rather than frozen.
+    try {
+      mainWindow.hide();
+    } catch (_) {}
   }
   if (tray) {
     try {
@@ -164,10 +170,18 @@ async function quitApp() {
   }
   if (backend) {
     try {
-      await backend.stop();
+      await Promise.race([
+        backend.stop(),
+        new Promise((r) => setTimeout(r, 1800)),
+      ]);
     } catch (_) {}
   }
-  app.quit();
+  try {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) win.destroy();
+    }
+  } catch (_) {}
+  app.exit(0);
 }
 
 function userSettingsPath() {
