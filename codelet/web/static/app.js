@@ -10450,26 +10450,53 @@ function renderSettingsModels() {
   let dragIdx = -1;
   settingsModelsDraft.forEach((item, idx) => {
     const row = el("div", "st-mrow");
-    row.draggable = true;
-    row.addEventListener("dragstart", () => { dragIdx = idx; row.classList.add("dragging"); });
-    row.addEventListener("dragend", () => { row.classList.remove("dragging"); box.querySelectorAll(".drag-over").forEach((x) => x.classList.remove("drag-over")); });
-    row.addEventListener("dragover", (e) => { e.preventDefault(); row.classList.add("drag-over"); });
+    row.draggable = false;
+    row.addEventListener("dragstart", (e) => {
+      if (!row.draggable) { e.preventDefault(); return; }
+      dragIdx = idx;
+      row.classList.add("dragging");
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = "move";
+        try { e.dataTransfer.setData("text/plain", String(idx)); } catch (_) {}
+      }
+    });
+    row.addEventListener("dragend", () => {
+      row.draggable = false;
+      dragIdx = -1;
+      row.classList.remove("dragging");
+      box.querySelectorAll(".drag-over").forEach((x) => x.classList.remove("drag-over"));
+    });
+    row.addEventListener("dragover", (e) => {
+      if (dragIdx < 0) return;
+      e.preventDefault();
+      row.classList.add("drag-over");
+    });
     row.addEventListener("dragleave", () => row.classList.remove("drag-over"));
     row.addEventListener("drop", (e) => {
+      if (dragIdx < 0) return;
       e.preventDefault();
       row.classList.remove("drag-over");
-      if (dragIdx < 0 || dragIdx === idx) return;
-      const [moved] = settingsModelsDraft.splice(dragIdx, 1);
+      const fromIdx = dragIdx;
+      dragIdx = -1;
+      if (fromIdx === idx) return;
+      const [moved] = settingsModelsDraft.splice(fromIdx, 1);
       settingsModelsDraft.splice(idx, 0, moved);
       renderSettingsModels();
     });
 
     const handle = el("span", "st-mhandle", "≡");
     handle.title = "拖动调整顺序";
+    handle.addEventListener("pointerdown", () => {
+      row.draggable = true;
+      const reset = () => { row.draggable = false; };
+      window.addEventListener("pointerup", reset, { once: true });
+      window.addEventListener("pointercancel", reset, { once: true });
+    });
 
     const idInp = document.createElement("input");
     idInp.type = "text";
     idInp.className = "st-mid";
+    idInp.spellcheck = false;
     idInp.placeholder = "实际模型 ID，如 deepseek-flash";
     idInp.value = item.id || "";
     idInp.addEventListener("input", () => { item.id = idInp.value; });
@@ -10477,6 +10504,7 @@ function renderSettingsModels() {
     const nameInp = document.createElement("input");
     nameInp.type = "text";
     nameInp.className = "st-mname";
+    nameInp.spellcheck = false;
     nameInp.placeholder = "显示名称，如 DeepSeek-V4.1-Flash";
     nameInp.value = item.display_name || "";
     nameInp.addEventListener("input", () => { item.display_name = nameInp.value; });
