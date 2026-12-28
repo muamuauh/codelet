@@ -707,7 +707,7 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
 
 /* messages & thinking — Plan A Editorial Stream (avatar-free, low-noise chrome) */
 .msg { display: flex; gap: 0; }
-.msg:not(:last-child) { content-visibility: auto; contain-intrinsic-size: auto 96px; }
+.msg:not(:last-child):not(:has(.turn-trace[open])) { content-visibility: auto; contain-intrinsic-size: auto 96px; }
 .msg .avatar { display: none; }
 .msg .body { min-width: 0; flex: 1; display: flex; flex-direction: column; }
 .msg .turn-trace { order: 1; }
@@ -803,6 +803,8 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
   overflow-y: auto;
   overscroll-behavior: contain;
 }
+/* Prevent flex-shrink from squashing overflow:hidden children (.tool / .trace-think) inside 260px scroller */
+.turn-trace .trace-steps > * { flex-shrink: 0; }
 .turn-trace .trace-steps .tool { margin-top: 0; border-radius: 7px; }
 .turn-trace .trace-steps .tool .head { padding: 4px 7px; }
 
@@ -920,7 +922,7 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
 .md li.md-task { list-style: none; margin-left: -18px; display: flex; align-items: flex-start; gap: 7px; }
 .md li.md-task input[type="checkbox"] { margin-top: 5px; accent-color: var(--accent); pointer-events: none; flex: none; }
 
-.code-block { position: relative; margin: 14px 0; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: var(--code-bg); content-visibility: auto; contain-intrinsic-size: auto 120px; }
+.code-block { position: relative; margin: 14px 0; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: var(--code-bg); }
 .code-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 12px;
   background: var(--code-head); border-bottom: 1px solid color-mix(in srgb, var(--border) 80%, transparent); font-size: 12px; color: var(--muted); }
 .code-lang { font-family: var(--mono); text-transform: lowercase; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -3005,8 +3007,10 @@ sup.plan-hl-tag.submitted {
   padding: 0; border-radius: 0; background: transparent; border: 0;
 }
 .msg-cost::before { content: "·"; margin-right: 7px; color: var(--border-strong); }
-.msg { content-visibility: auto; contain-intrinsic-size: auto 120px; }
-.plugin-note, .tool { content-visibility: auto; contain-intrinsic-size: auto 44px; }
+/* Never apply content-visibility: auto to active/open traces or nested .tool rows inside
+   overflow-y: auto .trace-steps (triggers Chromium blank-paint clipping on scrolled inner rows). */
+.plugin-note:not(:last-child) { content-visibility: auto; contain-intrinsic-size: auto 44px; }
+.turn-trace .tool { content-visibility: visible; }
 .load-older-bar { display: flex; justify-content: center; padding: 6px 0 12px; }
 .load-older-btn {
   padding: 5px 14px; border-radius: 999px; border: 1px solid var(--border);

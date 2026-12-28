@@ -430,6 +430,11 @@ test('Plan A center-pane typography stack and live trace 260px auto-scroll contr
   assert.match(css, /\.msg\.user \.body\s*\{\s*align-items:\s*flex-end;/);
   assert.match(css, /\.hist-bucket\s*\{\s*border:\s*0;/);
   assert.match(css, /\.turn-trace\.running \.trace-steps\s*\{[^}]*max-height:\s*260px;/);
+  assert.match(css, /\.turn-trace \.trace-steps > \*\s*\{\s*flex-shrink:\s*0;/);
+  // Regression guard: never nest content-visibility: auto on .tool rows or active/open trace messages
+  assert.doesNotMatch(css, /^\.msg\s*\{\s*content-visibility:\s*auto/m);
+  assert.doesNotMatch(css, /\.tool\s*\{[^}]*content-visibility:\s*auto/);
+  assert.match(css, /\.turn-trace \.tool\s*\{\s*content-visibility:\s*visible;/);
   assert.ok(html.includes('id="chat-search-btn"'));
   assert.ok(html.includes('id="inline-slash-pill"'));
   assert.match(html, /<textarea id="input" rows="1"/);
