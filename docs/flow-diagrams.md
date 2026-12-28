@@ -370,3 +370,132 @@ flowchart TB
 ```
 
 **默认 aexecute** 把 sync `execute` 丢到 `asyncio.to_thread` 去跑（用线程池避免阻塞 event loop）。**原生 async 工具** 直接 override `aexecute`，不浪费线程。
+
+---
+
+## 10. Electron 桌面端并行冷启动、秒退与静默自动更新
+
+桌面端通过「并行拉起后端 + 延迟代理 LLM SDK + 延后装配更新器」把冷启动压缩到 ~1.4s，并在关闭窗口时立刻隐窗清托盘、限时清理后端后直接 `app.exit(0)`：
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant OS as Windows / User
+    participant MAIN as desktop/main.js
+    participant BKD as desktop/backend.js
+    participant PY as codelet-backend (FastAPI)
+    participant UPD as desktop/updater.js
+
+    OS->>MAIN: 启动 codelet.exe
+    par 并行冷启动
+        MAIN->>BKD: startBackendEarly() 立即拉起子进程
+        BKD->>PY: 启动 uvicorn (延迟代理 LLM SDK)
+        MAIN->>MAIN: createWindow(splash.html) + createAppTray()
+    end
+    PY-->>BKD: 输出 READY + origin + entryUrl
+    BKD-->>MAIN: entryUrl 就绪
+    MAIN->>MAIN: mainWindow.loadURL(entryUrl) 并清空 splash 历史
+    PY->>PY: 后台异步 restore AppPluginHost / warm sandbox & SDK
+    Note over MAIN,UPD: 首帧渲染 1.5s 后才延迟挂载更新器
+    MAIN->>UPD: setupAutoUpdater(autoUpdate)
+    UPD-->>MAIN: 后台静默下载新版本 -> 推送 update-status(downloaded)
+    MAIN-->>OS: 右上角显示「重启以更新」胶囊
+
+    Note over OS,PY: 关闭窗口 (close_behavior = quit)
+    OS->>MAIN: 点击窗口右上角 ×
+    MAIN->>MAIN: 保存窗口位置 -> mainWindow.hide() -> tray.destroy()
+    MAIN->>BKD: Promise.race(backend.stop(), 1800ms)
+    BKD->>PY: POST /api/shutdown (800ms 超时)
+    PY-->>BKD: 立刻返回 HTTP 200 (后台守护线程限时 0.55s 清理并 os._exit)
+    MAIN->>MAIN: 销毁全部 BrowserWindow -> app.exit(0)
+```
+
+---
+
+## 11. Windows 精准一次性唤醒与 `--wake-check` 前置拦截
+
+`CodeletAutoWake` 不再每 5 分钟盲目拉起托盘，而是合并用户与插件定时任务，精准预约下一次到期前 60 秒的一次性唤醒，并由 Electron 启动前置守卫拦截过期或无效触发：
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant SRV as server.py & scheduler.py
+    participant PLUG as AppPluginHost (如 quant-ops)
+    participant DISK as ~/.codelet/wake_state.json
+    participant WIN as Windows Task Scheduler
+    participant EL as codelet.exe --hidden --wake-check
+
+    SRV->>PLUG: collect_schedule_views()
+    PLUG-->>SRV: plugin_jobs (含 next_run_at)
+    SRV->>SRV: 合并用户 schedules.json 与 plugin_jobs 取最早目标
+    SRV->>DISK: 原子写入 targets & next_wake_at
+
+    alt 无任何启用的未来任务
+        SRV->>WIN: schtasks /Delete /TN CodeletAutoWake /F
+    else 存在最早到期目标 (earliest - 60s)
+        SRV->>WIN: schtasks /Create /XML (一次性 TimeTrigger, ISO-8601)
+    end
+
+    Note over WIN,EL: 到点（或宽限期内开机 StartWhenAvailable）
+    WIN->>EL: 拉起 codelet.exe --hidden --wake-check
+    EL->>DISK: wake_check.js 毫秒级校验 settings / wake_state / schedules
+    alt 无到期或宽限期内任务
+        EL->>EL: 直接 app.exit(0)（零窗口、零托盘、零后端）
+    else 命中到期/宽限期任务
+        EL->>EL: 静默驻留托盘并启动后端执行到期任务
+        EL->>WIN: 执行后自动刷新下一次 CodeletAutoWake
+    end
+```
+
+---
+
+## 12. 会话秒切与 WebSocket 增量重连
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UI as Web 前端 (app.js)
+    participant WS as server.py (WebSocket)
+    participant IDX as ArchiveIndex v3 (history.py)
+    participant MGD as ManagedSession
+
+    Note over UI,IDX: 场景 A：切换历史会话
+    UI->>WS: {type: "resume", session_id}
+    WS->>IDX: 加载会话最近页 + 预计算 day_buckets
+    WS-->>UI: resumed 帧（直接内嵌 day_buckets，零额外 HTTP 往返）
+    UI->>UI: DocumentFragment 批量构建 DOM + 纯合成层 opacity 显隐
+
+    Note over UI,MGD: 场景 B：断线重连（含挂起审批恢复）
+    UI->>WS: {type: "resume_delta", session_id, last_seq}
+    WS->>MGD: 读取 last_seq 之后的增量事件 + pending_permissions
+    WS-->>UI: resumed_delta 帧（补发遗漏事件并重放未决审批弹窗）
+```
+
+---
+
+## 13. 延迟工具加载（`tool_search`）与 SubAgent 预设隔离
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant LP as 主 AgentLoop
+    participant REG as ToolRegistry
+    participant TS as tool_search
+    participant SUB as SubAgentSession (explore / worker)
+
+    LP->>REG: 默认仅向 LLM 暴露核心工具 Schema + tool_search
+    LP->>TS: tool_search(query="mcp / schedule / ...")
+    TS->>REG: 按关键词/名称匹配延迟工具并激活进当前会话可见集
+    TS-->>LP: 返回已激活工具的完整参数 Schema
+
+    Note over LP,SUB: 派发并发子代理
+    LP->>SUB: task(preset="explore", prompt=...)
+    SUB->>SUB: 强制只读白名单 + 隔离空 Context + 独立 Telemetry 账本
+    loop 流式执行（支持父级 Stop 级联中止）
+        SUB-->>LP: 实时回报当前步骤进度
+    end
+    opt 达到最大步数上限
+        SUB->>SUB: 触发一次无工具汇总调用（防止空返回）
+    end
+    SUB-->>LP: 返回紧凑摘要文本给父级
+```

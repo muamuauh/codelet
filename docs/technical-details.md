@@ -20,6 +20,12 @@
 10. [Session 原子写](#10-session-原子写)
 11. [Sync ↔ Async 工具桥接](#11-sync-async-工具桥接)
 12. [Diff 预览的注入点选择](#12-diff-预览的注入点选择)
+13. [TurnState 抽离与 `/btw` 隔离旁路执行器](#13-turnstate-抽离与-btw-隔离旁路执行器)
+14. [延迟工具加载与 `tool_search`](#14-延迟工具加载与-tool_search)
+15. [`UnifiedKnowledgeIndex` 统一知识预算](#15-unifiedknowledgeindex-统一知识预算)
+16. [SubAgent 预设、远程/权限隔离与中止流式](#16-subagent-预设远程权限隔离与中止流式)
+17. [精准一次性 Windows 唤醒与 `--wake-check` 前置守卫](#17-精准一次性-windows-唤醒与---wake-check-前置守卫)
+18. [Electron 并行冷启动、秒退与静默自动更新](#18-electron-并行冷启动秒退与静默自动更新)
 
 ---
 
@@ -497,3 +503,67 @@ if (
 **Subagent 永远跳过确认**：`_is_subagent=True` 时 `_confirm_callback=None`。理由：subagent 跑在后台，用户看不到 prompt，弹确认会**永远卡住**。
 
 **测试技巧** ([test_diff_preview.py](../tests/test_diff_preview.py))：传入一个 `confirm_callback=lambda *_: False` 的 lambda 模拟用户拒绝，断言文件没被改。
+
+---
+
+## 13. TurnState 抽离与 `/btw` 隔离旁路执行器
+
+**问题**：早期 `AgentLoop` 同时管理单回合可变状态（取消标志、工具计数、串行探针状态、回合遥测）以及 `/btw` 旁路问答逻辑，类体膨胀且主回合运行中并发 `/btw` 容易误改共享状态。
+
+**实现**：
+- [turn_state.py](../codelet/turn_state.py)：将每个用户回合的瞬态状态封装进独立 `TurnState` 数据结构，回合结束即销毁，消除跨回合残留。
+- [btw.py](../codelet/btw.py)：独立的旁路提问执行器，仅以只读方式拷贝主对话摘要/快照，直接调用 LLM（支持粘贴图片与文本文件），**绝不修改**主 `ConversationContext` 与主回合遥测；即使主回合正处于流式输出或工具阻塞中，也能并发响应。
+- **上下文压缩模型默认策略**：在 [context.py](../codelet/context.py) 中，当 `compact_model` 留空时默认沿用**当前主模型**而非 `aux_model`，避免弱辅助模型在长对话压缩时丢失关键文件路径、约束与上下文记忆。
+
+---
+
+## 14. 延迟工具加载与 `tool_search`
+
+**问题**：随着内置插件、自进化工具与外部 MCP 服务器增多，把几十上百个工具 Schema 一次性塞进每轮 `tools` 字段，既严重拉高每轮输入 Token（Harness Tax），也会稀释模型选工具的准确率。
+
+**实现**（[tools/tool_search.py](../codelet/tools/tool_search.py) · [tools/base.py](../codelet/tools/base.py)）：
+- 精简高频核心工具的描述与参数 Schema，保持主对话前缀紧凑。
+- 将低频、扩展或外部 MCP 工具标记为延迟加载（`deferred`），初始仅向模型暴露轻量的 `tool_search` 工具与简短可用目录提示。
+- 模型需要时调用 `tool_search(query=...)` 命中目标工具，将其 Schema 动态激活到当前会话工具集，下一轮立即可直接调用。
+
+---
+
+## 15. `UnifiedKnowledgeIndex` 统一知识预算
+
+**问题**：codelet 同时存在跨会话 `memory`、自进化结构化 `experience`（`inv`/`dom`）以及项目 `CLAUDE.md` / `AGENTS.md` / `rag`。若各模块各自往 System Prompt 追加文本，总长度难以受控且会破坏前缀缓存。
+
+**实现**（[knowledge.py](../codelet/knowledge.py) · [system_prompt.py](../codelet/system_prompt.py)）：
+- `UnifiedKnowledgeIndex` 作为只读门面，统一收口 Memory 索引与 Experience 索引的读取、去重与字符预算上限控制（`always_on_max_chars`）。
+- 仓库级指令同时识别 `CLAUDE.md` 与 `AGENTS.md`，并在系统提示词中置于高优先级位置；详细记忆/经验正文仅在模型按需调用 `view` 时才进入对话。
+
+---
+
+## 16. SubAgent 预设、远程/权限隔离与中止流式
+
+**问题**：早期 SubAgent 缺乏角色约束，只读调研容易误用写工具；父级点 Stop 时子代理仍可能继续跑完当前 LLM 请求；来自远程客户端的请求也可能通过 SubAgent 绕过本地安全限制。
+
+**实现**（[subagent/runner.py](../codelet/subagent/runner.py)）：
+- **角色预设**：内置 `explore`（严格只读工具集，低思考强度，专用于代码检索与调研）与 `worker`（可执行变更，受父级权限边界约束）。
+- **权限与远程源透传隔离**：子代理继承父级权限模式与调用来源（如 `remote_mobile`），绝不允许通过 `task` 提权；子代理的 Token 与花费记入独立分账，不与主模型直出混淆。
+- **实时流式进度与级联中止**：子代理通过事件回调实时向主 UI 推送当前探索步骤与耗时，父级取消令牌（`cancellation.py`）触发时立即中止子代理流式请求。
+- **步数耗尽汇总兜底**：达到 `subagent_max_turns` 仍未结束时，剥离所有工具发起一次收尾汇总调用，确保返回结构化结论而非空结果。
+
+---
+
+## 17. 精准一次性 Windows 唤醒与 `--wake-check` 前置守卫
+
+**问题**：旧版 `CodeletAutoWake` 使用 `schtasks /SC MINUTE /MO 5` 每 5 分钟无条件启动 `codelet.exe --hidden`，导致即使关闭了「开机自动静默启动」或手动退出应用，也会在 5 分钟内被自动复活到托盘。
+
+**实现**（[scheduler.py](../codelet/scheduler.py) · [web/server.py](../codelet/web/server.py) · [desktop/wake_check.js](../desktop/wake_check.js)）：
+- **合并用户与插件调度**：`collect_upcoming_wake_targets()` 同时采集 `UserScheduler` 与 `AppPluginHost.collect_schedule_views()`（如 `quant-ops`）的已启用未来任务，计算最早一次 `next_run_at - 60s`。
+- **跨区域 XML 一次性任务**：用 UTF-16 Task Scheduler XML（ISO-8601 `<StartBoundary>`，规避 `schtasks /SD` 在不同 Windows 区域日期格式下报错）注册一次性 `<TimeTrigger>`；若当前无任何已启用未来任务，直接删除 `CodeletAutoWake`。
+- **内存签名去重**：`server.py` 仅在启用状态或目标集合/最早时间实际变化时才调用 `schtasks`，15 秒调度循环常态零子进程开销。
+- **Electron 毫秒级拦截**：计划任务携带 `--hidden --wake-check` 拉起桌面端，[wake_check.js](../desktop/wake_check.js) 在创建窗口、托盘和 Python 后端前同步校验 `settings.json` / `wake_state.json` / `schedules.json`，无到期或宽限期内任务则直接 `app.exit(0)` 秒退。
+
+---
+
+## 18. Electron 并行冷启动、秒退与静默自动更新
+
+- **并行冷启动与延迟代理（[desktop/main.js](../desktop/main.js) · [llm/factory.py](../codelet/llm/factory.py)）**：`app.whenReady()` 第一时间并行拉起 Python 后端与 Electron 窗口/托盘；Python 侧用延迟代理推迟重量级 LLM SDK 导入，后端启动后异步恢复 App 插件与预热沙盒探测。
+- **瞬时退出（[desktop/main.js](../desktop/main.js) · [desktop/backend.js](../desktop/backend.js) · [web/server.py](../codelet/web/server.py)）**：关闭窗口选 `quit` 时，`quitApp()` 立即保存窗口位置、隐藏主窗并销毁托盘；`/api/shutdown` 立刻返回 HTTP 200 并在守护线程中限时 `0.55s` 完成 MCP/ACL/Docker 清理后退出；主进程设 `1800ms` 硬超时兜底并调用 `app.exit(0)`，杜绝 5 秒卡顿与僵尸进程残留。
+- **静默后台更新（[desktop/updater.js](../desktop/updater.js)）**：首帧渲染 1.5s 后挂载 `electron-updater`，默认静默后台检查并下载更新包（可在「设置 → 关于」关闭），下载完毕后仅在顶栏右上角显示「重启以更新」胶囊，点击后执行清理并无弹窗静默安装重启。

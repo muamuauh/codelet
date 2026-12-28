@@ -35,7 +35,7 @@
 ```
 
 - **cockpit** —— 实时可观测插件（默认启用）：提供只读工具 `cockpit_status`、配套技能 `session-diagnostics`、服务 `cockpit` 与 `/cockpit` 命令；驱动 Web 右侧 Cockpit 面板展示上下文 5 段环形占用、缓存命中率、TTFT/P95/tok/s 24 轮趋势与跨会话消费统计；卸载时自动通过 `on_dispose` 清理遥测回调。
-- **mcp** —— 外部 MCP Server 桥接插件（零额外依赖）：原生支持 `stdio`（本地子进程）与 `http`（Streamable HTTP / SSE）JSON-RPC 2.0 协议，自动握手并将外部工具桥接为 `mcp__<server>__<tool>`（遵循 `readOnlyHint`），附带 `/mcp` 命令、配套技能 `mcp-usage` 以及动态注册到 Web 右侧 Inspector 的 **`MCP` 状态面板**；关闭插件或断开连接时自动终止所有子进程。
+- **mcp** —— 外部 MCP Server 桥接插件（零额外依赖）：原生支持 `stdio`（单读线程防并发竞态的本地子进程）与 `http`（Streamable HTTP / SSE，后台并发非阻塞握手）JSON-RPC 2.0 协议，自动握手并将外部工具桥接为 `mcp__<server>__<tool>`（遵循 `readOnlyHint` 并支持经 `tool_search` 延迟按需加载），附带 `/mcp` 命令、配套技能 `mcp-usage` 以及动态注册到 Web 右侧栏的 **`MCP` 状态面板**；关闭插件或断开连接时自动终止所有子进程并清理 HTTP 会话。
 - **sandbox** —— 新增一个**独立的** `sandbox` 工具，每条命令都在一次性 Docker 容器里执行，
   工作区挂载到 `/workspace`，默认无网络。核心的 `bash`（宿主机）原样保留，由模型按命令自行
   选择用哪个。
@@ -333,11 +333,11 @@ v2 在 `PluginContext` 上补齐了"插件能主动做事"和"插件能改外观
 - **会话隔离**：会话切到后台后，其插件的 `submit_prompt` / `refresh_panel` 自动失效，不会劫持当前前台视图。
 - **`create_plugin_pack(plugin_source=...)`**：除按 `tools` 规格生成外，也可直接提交完整 `plugin.py`，以使用上述全部能力。
 
-### 在 Schedules 中显示插件任务（只读）
+### 在 Schedules 中显示插件任务并接入系统唤醒
 
 在 `setup_app(app)` 中检查 `app.has("app_schedule_view")`，再调用
 `app.register_schedule_view(fn)`。`fn` 是无参同步函数，每次读取 `GET /api/schedules`
-时调用；应快速返回现有状态，不应启动任务或修改状态。可注册多个读取函数。
+以及刷新系统级唤醒计划时调用；应快速返回现有状态，不应启动任务或修改状态。可注册多个读取函数。
 
 函数返回字典列表：`id`（插件内唯一）、`name`、`expr`（仅供显示）为非空字符串，
 `enabled` 为布尔值，`next_run_at` / `last_run_at` 为 Unix epoch 秒数或 `None`，
@@ -346,7 +346,27 @@ v2 在 `PluginContext` 上补齐了"插件能主动做事"和"插件能改外观
 `id` 为 `plugin:<encoded-owner>:<encoded-local-id>`，重复 ID 保留第一行。
 
 API 将这些行放在单独的 `plugin_jobs` 数组，原有 `jobs` 仍仅包含用户任务。插件停止后
-不再显示其行。注册机制不持久化、不调度、不运行任务；插件行没有运行、暂停或删除控件。
+不再显示其行。注册机制本身不直接调度插件内部逻辑，但当用户在 Windows 开启「系统级唤醒」时，
+宿主会自动汇总用户任务与所有已启用插件行中的 `next_run_at`，提前 60 秒注册精准一次性
+`CodeletAutoWake` 任务并写入 `~/.codelet/wake_state.json`，确保彻底退出 `codelet` 后
+也能在插件计划到期前静默拉起到托盘恢复插件运行。
+
+## 插件 API v5：远程网关能力与安全边界（`gateway`）
+
+API v5（`PLUGIN_API_VERSION = 5`，`app.has("gateway")`）为程序级插件开放了**进程内虚拟客户端桥接能力**（如 `codelet-remote` 主动出站 WSS 隧道插件），让本机无需暴露任何公网端口即可支持移动端远程控制与离线待办同步：
+
+| 能力 | API | 说明 |
+| :--- | :--- | :--- |
+| 后端事件循环 | `app.loop` | 返回 FastAPI 后端的 `asyncio.AbstractEventLoop`，供出站隧道协程复用 |
+| 虚拟 WS 通道 | `app.open_ws_channel(transport, origin="remote_mobile", device_id="")` | 将实现 `WebSocketTransport` 协议（`send_text` / `receive_json` / `close`）的复用通道直接接入后端 WebSocket 会话引擎；插件禁用或重载时宿主自动取消任务（物理级 Kill Switch） |
+| 受控 HTTP 代理 | `await app.proxy_http(method, path, query=, headers=, body=, origin=)` | 进程内代理转发 HTTP 请求至 FastAPI，**强制经过内核级路由白名单** [remote_guard.py](../codelet/web/remote_guard.py)（拦截敏感设置、文件系统浏览、关机等本地专属端点） |
+| 通知事件订阅 | `app.subscribe_events(callback)` | 订阅后端 `NotificationBus` 事件（`critical_hitl` 待审批、`alert`、`turn_done`），用于推送移动端提醒 |
+| 手动触发离线待办 | `app.start_session_prompt(workspace, prompt, title=, mode=, origin=)` | 由用户显式点击触发，在指定工作区创建并运行托管会话（遵循权限模式，绝不静默越权执行） |
+
+安全不变量：
+- **所有远端入口强制标记 `origin`**（如 `remote_mobile`），并向子代理（SubAgent）透传，确保无法借助 `task` 绕过远程限制。
+- **凭据隔离**：设备 `refresh_token` 等长效凭据一律走 `app.set_secret()` 存入 Windows DPAPI / OS Keychain，不落 `settings.json`。
+- **物理熔断**：在设置中心关闭或卸载对应网关插件时，`AppPluginHost.stop()` 立即取消所有由其打开的 `open_ws_channel` 任务并释放连接。
 
 ## 暂不做的事
 
