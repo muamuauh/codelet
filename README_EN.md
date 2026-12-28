@@ -12,7 +12,7 @@
 
 <p>
   <img src="https://img.shields.io/static/v1?label=Version&message=v0.1.35&color=10b981&style=flat-square" alt="Version" />
-  <img src="https://img.shields.io/static/v1?label=Tests&message=762+passed&color=22c55e&style=flat-square" alt="Tests" />
+  <img src="https://img.shields.io/static/v1?label=Tests&message=811+Python+%2B+50+Node&color=22c55e&style=flat-square" alt="Tests" />
   <img src="https://img.shields.io/static/v1?label=License&message=MIT&color=2563eb&style=flat-square" alt="License" />
   <img src="https://img.shields.io/static/v1?label=Python&message=3.10%2B&color=0f172a&style=flat-square" alt="Python" />
   <img src="https://img.shields.io/static/v1?label=UI&message=CLI+%7C+Web+%7C+Desktop&color=0284c7&style=flat-square" alt="UI" />
@@ -58,10 +58,10 @@
 | **[Activity](docs/optimization-roadmap.md)** | Open Activity in the sidebar for turn timelines, cache details, model comparisons, budgets, background jobs and conversation branches. Set session limits locally. Enable Cockpit for daily limits and cross-session metrics. |
 | **Native Cockpit Plugin** | Default-enabled `cockpit` plugin featuring project/session selector & 3s live refresh, SVG context ring + 5-segment hover breakdown + one-click `/compact`, accurate cache-write & relay-billed cost accounting (`auto` / `estimate` / `provider` per profile, auxiliary calls tracked separately), TTFT/Avg/P95 latency & `tok/s` 24-turn trend charts, and cross-session today / 7-day spend charts. |
 | **CLI Terminal Mode (Rich REPL & One-Shot)** | Full-featured terminal workflow (`codelet` or `python -m codelet`) with zero browser overhead: supports interactive REPL and one-shot commands (`codelet "prompt"`), sharing the exact same `AgentLoop`, streaming output, diff approvals, `--mode` / `--effort` / `--profile` / `--resume` / `--trace`, and `/slash` commands — ideal for SSH sessions, headless servers, and shell scripting. Shares `~/.codelet/` config and sessions seamlessly with Web & Desktop. |
-| **Windows Desktop & 3-Pane Workbench** | Standalone **Windows Desktop App** (Electron + bundled PyInstaller FastAPI sidecar — zero Python setup) with 4 selectable color/typography palettes (**Warm Obsidian** default, Graphite Indigo, Nordic Mist, Sage Studio synced to titlebar & splash) and 4 font-size tiers, automatic past-day history folding & full-text search (`Ctrl+Shift+F`), message copy/edit-resend/fork, >25-line code folding & Wrap toggle, image lightbox, close-to-tray prompt, silent start-at-login (`--hidden`), optional Windows Task Scheduler wake (`CodeletAutoWake`), Explorer right-click **"Open with codelet"**, `electron-updater` live download progress toast; built-in user-level **Scheduled Tasks** (`Schedules` panel) and bottom-left 4-section **Settings Center** (**General / Models & API / Plugins / About**) with bilingual UI, cost & lightweight model routing (`compact_model` / `subagent_model` / `aux_model`), and DPAPI encrypted API keys & plugin secrets. |
-| **Isolated `/btw` Side Q&A** | Dedicated side-panel Q&A (`Side /btw` tab & CLI `/btw`) supporting pasted, attached, or dropped images and text files with optional read-only main-context snapshot — **never mutates main conversation messages** and runs concurrently even while a main turn is busy. |
-| **Dynamic Model Catalog** | Periodically fetches models from OpenAI-compatible endpoints (`GET /v1/models`) with local TTL disk cache, searchable picker, vendor tabs, context length / pricing / vision / reasoning badges, and automatic pricing + context-window sync. |
-| **4-Layer Compaction & SubAgents** | L0 large-output spill → L1 hysteresis-free zero-LLM old tool output clearing → L2 7-section structured rolling summary (archiving full UI history so prior messages stay readable, preserving todos & latest request) → L3 pair-safe hard ceiling (default 400 msgs); parallel isolated `task` subagents with configurable turn/depth/summary caps and tool-less synthesis fallback if step cap is hit. |
+| **Windows Desktop & 3-Pane Workbench** | Standalone **Windows Desktop App** (Electron + bundled PyInstaller FastAPI sidecar with parallel boot & lazy-proxy LLM SDKs): features **AGY Desktop left sidebar**, **Plan A adaptive editorial center pane + T1 unified topbar + inline slash command pills**, **Plan 2A single-dropdown right sidebar & expandable in-chat Tasks**, and compositor micro-transitions; 4 WCAG AA palettes & 4 font-size tiers, fast session switching (`day_buckets` embedded in `resumed` + `DocumentFragment` batching), full-text search (`Ctrl+Shift+F`), instant window quit, silent start-at-login (`--hidden`), **precise one-shot Windows Task Scheduler wake** (merging user + plugin schedules with `--wake-check` preflight guard), **silent background auto-updates with top-right restart pill**, and a 6-section **Settings Center** (**General / Models & API / Security & Web / Autonomy / Plugins / About**) with DPAPI encrypted secrets. |
+| **Isolated `/btw` Side Q&A** | Extracted side-panel Q&A runner (`btw.py`, `Side /btw` & CLI `/btw`) supporting pasted, attached, or dropped images and text files with optional read-only main-context snapshot — **never mutates main conversation messages** and runs concurrently even while a main turn is busy. |
+| **Dynamic Model Catalog** | Periodically fetches models from OpenAI-compatible endpoints (`GET /v1/models`) with local TTL disk cache, searchable picker, vendor tabs, context length / pricing / vision / reasoning badges, handle-only drag reordering, and automatic pricing + context-window sync. |
+| **4-Layer Compaction, Deferred Tools & SubAgents** | L0 large-output spill → L1 zero-LLM old tool output clearing → L2 7-section rolling summary (defaulting empty `compact_model` to the active main model to preserve fidelity) → L3 pair-safe hard ceiling; slim core schemas + **`tool_search` deferred on-demand discovery** + `UnifiedKnowledgeIndex` prompt budget caps + `CLAUDE.md` / `AGENTS.md` loading; parallel `task` subagents with **`explore` (read-only) / `worker`** presets, live progress streaming, abortable cancellation, permission/remote isolation, and tool-less synthesis fallback. |
 | **GitHub Skill Hot-Install & Creator** | Supports both flat `*.md` and `<name>/SKILL.md` bundles (`scripts/`, `references/`); paste any GitHub URL or run `/install <url>` for frontmatter normalization, script security audit, and instant hot-reload; ships with built-in **`skill-creator`**, **`plugin-creator`**, read-only **`plugin_info`** introspection, and `create_plugin_pack`. |
 
 ---
@@ -87,7 +87,7 @@
 
 ## Two-Layer Capabilities
 
-- **Upper Layer · Plugins (`Plugins · Packs` · Plugin API v4)**: Hot-pluggable feature packs bundling `Tools + Skills + Commands + Dynamic UI Panels + Middleware + TurnPolicy`. Features **reversible `PluginHandle.dispose()` / `ctx.effect()`** in-place hot-plugging, optional **`requires` topological ordering + cascade unmount**, directory bundles (`.codelet/plugins/<name>/`), **API v2** managed background jobs / notifications / agent wake-up / reversible UI branding & theme overrides, **API v3** encrypted `type: "secret"` settings (Windows DPAPI / OS Keychain + automatic `[REDACTED]` output scrubbing), **API v4** app-scope `setup_app(app)` daemons & plugin-owned background sessions (`app.session(...)` pinned to their own workspace), and read-only `plugin_info` introspection.
+- **Upper Layer · Plugins (`Plugins · Packs` · Plugin API v2–v5)**: Hot-pluggable feature packs bundling `Tools + Skills + Commands + Dynamic UI Panels + Middleware + TurnPolicy`. Features **reversible `PluginHandle.dispose()` / `ctx.effect()`** in-place hot-plugging, optional **`requires` topological ordering + cascade unmount**, directory bundles (`.codelet/plugins/<name>/`), **API v2** managed background jobs / notifications / agent wake-up / reversible UI branding & theme overrides, **API v3** encrypted `type: "secret"` settings (Windows DPAPI / OS Keychain + automatic `[REDACTED]` output scrubbing), **API v4** app-scope `setup_app(app)` daemons, plugin-owned background sessions (`app.session(...)`), and `register_schedule_view` (integrated into precise Windows wake), **API v5** `gateway` virtual WS/HTTP remote bridge protected by kernel-enforced `remote_guard.py`, and read-only `plugin_info` introspection.
   - Built-in plugins: **`cockpit`** *(default on)*, **`mcp`** *(stdio & HTTP/SSE MCP bridge)*, **`rag`**, **`memory`**, **`evolve`** *(with `create_plugin_pack`, `inv`/`dom` structured `experience` library + `SurfaceSpec` guards, and zero-cost `/evolve audit|reflect`)*, **`sandbox`**, **`router`**.
 - **Base Layer · Capabilities (`Tools` & `Skills`)**: Fine-grained toggles grouped by origin (`Core / From plugins / Self-evolved` for tools; `Built-in / From plugins / Standalone · Project / Standalone · Global` for skills). Ships with built-in **`skill-creator`** and **`plugin-creator`** skills.
 
@@ -139,24 +139,24 @@ python -m codelet.web
 flowchart LR
     subgraph UI["UI Layer (via AgentSink)"]
         CLI["Rich CLI REPL"]
-        Web["3-Pane Web Workbench<br/>FastAPI + WebSocket + Vanilla JS"]
+        Web["3-Pane Web &amp; Electron Desktop<br/>Plan A / 2A · Silent Updates · --wake-check"]
     end
 
     subgraph Core["Core Engine (codelet/)"]
-        Loop["AgentLoop<br/>Parallel Dispatch · Hot-Reload · /btw"]
-        Gate["PermissionGate + Hooks"]
-        Ctx["ConversationContext<br/>L0-L3 Compaction · 5-Segment Breakdown"]
-        Tel["Telemetry<br/>Cache · TTFT · P95 · tok/s · Cost"]
+        Loop["AgentLoop + TurnState + btw.py<br/>Parallel Scheduler · Serial-Probe Detector"]
+        Gate["PermissionGate + Hooks + Sandbox"]
+        Ctx["ConversationContext + UnifiedKnowledgeIndex<br/>L0-L3 Compaction · CLAUDE.md / AGENTS.md"]
+        Tel["Telemetry + Scheduler<br/>Cache · TTFT · Precise One-Shot Wake"]
     end
 
     subgraph Caps["2-Layer Capabilities"]
-        Plugins["Plugins · Packs (Reversible)<br/>cockpit / mcp / rag / memory / evolve / sandbox / router"]
-        Atoms["Base Capabilities<br/>Core Tools + Skills (builtin / standalone / GitHub)"]
+        Plugins["Plugins · Packs (API v2-v5 · Reversible)<br/>cockpit / mcp / rag / memory / evolve / sandbox / router"]
+        Atoms["Base Capabilities + SubAgent<br/>Core Tools + tool_search + explore/worker"]
     end
 
-    subgraph LLM["LLM Abstraction"]
+    subgraph LLM["LLM Abstraction (Lazy SDK Proxies)"]
         Catalog["ModelCatalog<br/>TTL Disk Cache + Pricing Sync"]
-        Clients["AnthropicClient / OpenAICompatClient<br/>Streaming · Reasoning · Effort"]
+        Clients["AnthropicClient / OpenAICompatClient<br/>Streaming · Reasoning · JEV Decision"]
     end
 
     CLI <--> Loop
@@ -176,8 +176,8 @@ flowchart LR
 ## Evaluations & Tests
 
 ```bash
-pytest -q                                        # 762 passed
-node --test tests/*.test.cjs                     # 41 passed
+pytest -q                                        # 811 passed
+node --test tests/*.test.cjs                     # 50 passed
 python scripts/bump-version.py --check           # verify version sync across all 6 files
 python -m evals.session_audit --recent 10        # zero-cost real-session process audit
 python -m evals.harness_opt --dry-run            # offline contrastive harness optimizer smoke test

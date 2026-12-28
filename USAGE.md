@@ -119,9 +119,10 @@ python -m codelet --base-url https://api.deepseek.com/v1 --api-key sk-xxx --mode
 | **自定义命令** | `.codelet/commands/<name>.md` | 用 `/<name> 参数` 调用，支持 `{args}` `{1}` `{2}` 占位（已带 `/audit` 示例）|
 | **Skill 技能** | `.codelet/skills/`（支持 `*.md` 与 `<name>/SKILL.md`） | 模型按需加载的专项知识；内置 `skill-creator` 可按描述生成新技能，或用 `/install <github-url>` 直接安装热重载 |
 | **Plugin 插件** | `.codelet/plugins/`（`*.py` 或目录技能包） | 上层热插拔功能包，可捆绑 Tools + Skills + Commands + Panels，并支持声明 `settings_schema` 在 **设置 → 插件** 自动生成专属配置表单；内置 `cockpit` 默认启用 |
-| **设置中心** | Web / 桌面端左下角齿轮图标 | 集中管理 **通用**（主题、中英双语、窗口关闭行为、Agent/上下文参数）、**模型与接口**（DPAPI 加密密钥与提供商管理）、**插件**（滑动开关与专属设置）及 **关于**（版本与自动更新检查） |
+| **设置中心** | Web / 桌面端左下角齿轮图标 | 六分区集中管理：**通用**（主题、中英双语、窗口秒退/托盘、精准系统唤醒与输入预测）、**模型与接口**（DPAPI 加密密钥、模型目录排序与路由）、**安全与联网**（沙盒与 DeepSeek/Bocha/Exa 联网搜索）、**自主能力**（Goals/Watchers）、**插件**（热开关与专属设置）及 **关于**（版本与后台静默自动更新） |
 | **Hooks** | `settings.json` 的 `hooks` | 工具执行前后/收到输入时跑自定义 shell 命令，可拦截/改写 |
-| **SubAgent** | 模型自动调用 `task` 工具 | 把子任务派给隔离上下文的子代理，可并行 |
+| **SubAgent** | 模型自动调用 `task` 工具 | 支持 `explore`（只读）/ `worker` 预设的隔离上下文并发子代理，可流式中止 |
+| **项目约定** | `CLAUDE.md` / `AGENTS.md` | 仓库级工程规范，自动注入系统提示词 |
 
 ## 7. 流式输出 & 反馈
 
@@ -139,11 +140,12 @@ python -m codelet --no-stream "..."      # 等整段生成完再一次性输出
 ## 8. 常用运维
 
 ```powershell
-pytest -q                                       # 跑测试
+pytest -q                                       # 跑全部 Python 测试（811 passed）
+node --test tests/*.test.cjs                    # 跑全部前端与桌面端 Node 契约测试（50 passed）
 python -m evals.session_audit --recent 10       # 零 LLM 成本审计近期真实会话过程指标
 python -m evals.harness_opt --dry-run           # 离线 Harness 优化器冒烟测试（不改主仓）
-python -m codelet --no-telemetry "..."   # 关掉成本面板
-python -m codelet --no-persist "..."     # 不自动存会话
+python -m codelet --no-telemetry "..."          # 关掉成本面板
+python -m codelet --no-persist "..."            # 不自动存会话
 ```
 
 ---

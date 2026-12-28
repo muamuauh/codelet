@@ -75,6 +75,7 @@
 
 ### 分阶段实施待办
 
+- [x] **基础底座（已完成）**：`codelet` 内核已落地 **Plugin API v5 (`gateway`)** 与内核级远程路由白名单 [remote_guard.py](../codelet/web/remote_guard.py)，并已通过独立配套仓库（`codelet-relay` + `codelet-remote` 主动出站 WSS 隧道插件）打通零端口暴露的 VPS 远程控制、双向 Memory 同步与离线待办队列。
 - [ ] **Phase 1：插件化单向通知抽象（`notify` 插件）**
   - [ ] 定义统一 `ChannelAdapter.send(title, text, level, actions?)`，凭据全部走 DPAPI `secret_store`。
   - [ ] 首批支持：通用 Webhook（兼容飞书/钉钉/企微群机器人）+ 自建 Bark / `ntfy` + Telegram Bot + 按严重级别分流（日报 vs 强告警）。
