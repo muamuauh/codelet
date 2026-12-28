@@ -267,6 +267,7 @@ def _transcript(
     message_costs: list[float] | None = None,
     message_durations: list[float] | None = None,
     tool_timestamps: dict[str, dict[str, float]] | None = None,
+    initial_user_ts: float = 0.0,
 ) -> list[dict[str, Any]]:
     """Group stored context messages into UI turns with chronological `steps`
     (thinking, intermediate notes, tool calls + outputs) and final `text`."""
@@ -290,7 +291,7 @@ def _transcript(
 
     out: list[dict[str, Any]] = []
     active_assistant: dict[str, Any] | None = None
-    last_user_ts: float = 0.0
+    last_user_ts: float = float(initial_user_ts or 0.0)
     asst_bounds: dict[int, tuple[float, float]] = {}  # id(entry) -> (start_ts, last_ts)
 
     for idx, m in enumerate(messages):
@@ -304,6 +305,7 @@ def _transcript(
             if isinstance(content, str):
                 if content.lstrip().startswith("<conversation_summary>"):
                     active_assistant = None
+                    last_user_ts = 0.0
                     # Compaction summary: a context-management artifact, not something the
                     # user typed -- render it as a collapsible marker, not a "You" bubble.
                     out.append({"role": "compaction", "text": _summary_display_text(content),
@@ -311,6 +313,7 @@ def _transcript(
                     continue
                 if content.startswith("<auto_continue>"):
                     active_assistant = None
+                    last_user_ts = 0.0
                     m_n = re.search(r"Automatic continuation (\d+)/(\d+)", content)
                     out.append({"role": "auto_continue", "text": f"{m_n.group(1)}/{m_n.group(2)}" if m_n else "",
                                 "tools": [], "steps": [], "ts": msg_ts})
@@ -358,6 +361,7 @@ def _transcript(
                 out.append(entry)
             elif not has_tool_result and not text_parts:
                 active_assistant = None
+                last_user_ts = 0.0
             continue
 
         if role == "assistant":
@@ -442,6 +446,7 @@ def _transcript(
 
         # Any other role: preserve text safely
         active_assistant = None
+        last_user_ts = 0.0
         if isinstance(content, str):
             out.append({"role": role or "assistant", "text": content, "tools": [], "steps": [], "ts": msg_ts})
 
@@ -509,7 +514,9 @@ class HistoryView:
             self.durations = live_durs[:1] + aligned("archived_durations", len(pending)) + live_durs[1:]
 
         rows: list[dict] = []
+        prompt_ts_by_start: dict[int, float] = {}
         assistant = False
+        last_user_ts = 0.0
         for i in range(len(self.messages) + self.count):
             if self._archive_first:
                 if i < self.count:
@@ -529,6 +536,7 @@ class HistoryView:
                 continue
             if role == "reset":
                 assistant = False
+                last_user_ts = 0.0
                 continue
             if assistant and role == "assistant":
                 rows[-1]["text"] = preview
@@ -540,9 +548,17 @@ class HistoryView:
                 rows[-1]["end"] = i + int(role == "user_result")
             if role == "user_result":
                 role = "user"
+            if role == "user":
+                last_user_ts = float(ts or 0.0)
+            elif role == "assistant":
+                if last_user_ts > 0:
+                    prompt_ts_by_start[i] = last_user_ts
+            else:
+                last_user_ts = 0.0
             rows.append({"role": role, "text": preview, "ts": ts, "start": i})
         if rows:
             rows[-1]["end"] = len(self.messages) + self.count
+        self._prompt_ts = prompt_ts_by_start
         self.headers = merge(rows, notes)
 
     def __len__(self) -> int:
@@ -589,6 +605,12 @@ class HistoryView:
         }
         if self.render is _transcript:
             render_kwargs["message_durations"] = take(self.durations, disk[3])
+            # Preserve page-boundary invariance for legacy duration fallback: if this slice
+            # begins on an assistant turn, carry over its prompting user turn's timestamp.
+            if turns[0].get("role") == "assistant":
+                pts = self._prompt_ts.get(turns[0]["start"], 0.0)
+                if pts > 0:
+                    render_kwargs["initial_user_ts"] = pts
         rendered = iter(self.render(take(self.messages, disk[0]), **render_kwargs))
         out: list[dict] = []
         for row in selected:

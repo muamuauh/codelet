@@ -102,10 +102,6 @@ class ArchiveIndex:
         return cls(path, size, mtime, entries)
 
     def read(self, start: int, end: int) -> tuple[list, list, list]:
-        messages, times, costs, _ = self.read_with_durations(start, end)
-        return messages, times, costs
-
-    def read_with_durations(self, start: int, end: int) -> tuple[list, list, list, list]:
         messages, times, costs, durations = [], [], [], []
         if start < end:
             with self.path.open("rb") as source:
@@ -117,4 +113,14 @@ class ArchiveIndex:
                     times.append(ts)
                     costs.append(float(row.get("cost") or 0))
                     durations.append(float(row.get("duration_ms") or 0))
+        self._last_read_durations = (start, end, durations)
+        return messages, times, costs
+
+    def read_with_durations(self, start: int, end: int) -> tuple[list, list, list, list]:
+        messages, times, costs = self.read(start, end)
+        last = getattr(self, "_last_read_durations", None)
+        if last is not None and last[0] == start and last[1] == end and len(last[2]) == len(messages):
+            durations = last[2]
+        else:
+            durations = [0.0] * len(messages)
         return messages, times, costs, durations
