@@ -265,12 +265,14 @@ def _transcript(
     *,
     message_timestamps: list[float] | None = None,
     message_costs: list[float] | None = None,
+    message_durations: list[float] | None = None,
     tool_timestamps: dict[str, dict[str, float]] | None = None,
 ) -> list[dict[str, Any]]:
     """Group stored context messages into UI turns with chronological `steps`
     (thinking, intermediate notes, tool calls + outputs) and final `text`."""
     mts = message_timestamps or []
     mcs = message_costs or []
+    mds = message_durations or []
     tts = tool_timestamps or {}
     tool_results: dict[str, dict[str, Any]] = {}
     for m in messages:
@@ -288,12 +290,15 @@ def _transcript(
 
     out: list[dict[str, Any]] = []
     active_assistant: dict[str, Any] | None = None
+    last_user_ts: float = 0.0
+    asst_bounds: dict[int, tuple[float, float]] = {}  # id(entry) -> (start_ts, last_ts)
 
     for idx, m in enumerate(messages):
         role = m.get("role")
         content = m.get("content")
         msg_ts = float(mts[idx]) if idx < len(mts) and mts[idx] else 0.0
         msg_cost = float(mcs[idx]) if idx < len(mcs) and mcs[idx] else 0.0
+        msg_dur = float(mds[idx]) if idx < len(mds) and mds[idx] else 0.0
 
         if role == "user":
             if isinstance(content, str):
@@ -316,6 +321,7 @@ def _transcript(
                     # keep the ongoing assistant turn unbroken and never show as a user bubble.
                     continue
                 active_assistant = None
+                last_user_ts = msg_ts
                 out.append({"role": "user", "text": cleaned, "tools": [], "steps": [], "ts": msg_ts})
                 continue
             text_parts: list[str] = []
@@ -339,6 +345,7 @@ def _transcript(
             cleaned_text = _strip_internal_notes("".join(text_parts))
             if cleaned_text or image_meta:
                 active_assistant = None
+                last_user_ts = msg_ts
                 entry: dict[str, Any] = {
                     "role": "user",
                     "text": cleaned_text,
@@ -364,6 +371,11 @@ def _transcript(
                     active_assistant["text"] = content
                 if msg_cost > 0:
                     active_assistant["cost_usd"] = round(float(active_assistant.get("cost_usd") or 0.0) + msg_cost, 6)
+                if msg_dur > 0:
+                    active_assistant["duration_ms"] = round(max(float(active_assistant.get("duration_ms") or 0.0), msg_dur), 1)
+                if msg_ts > 0:
+                    prev_s, prev_e = asst_bounds.get(id(active_assistant), (last_user_ts or msg_ts, msg_ts))
+                    asst_bounds[id(active_assistant)] = (prev_s or msg_ts, max(prev_e, msg_ts))
                 continue
 
             think_parts: list[str] = []
@@ -421,12 +433,30 @@ def _transcript(
                 active_assistant["text"] = joined_text
             if msg_cost > 0:
                 active_assistant["cost_usd"] = round(float(active_assistant.get("cost_usd") or 0.0) + msg_cost, 6)
+            if msg_dur > 0:
+                active_assistant["duration_ms"] = round(max(float(active_assistant.get("duration_ms") or 0.0), msg_dur), 1)
+            if msg_ts > 0:
+                prev_s, prev_e = asst_bounds.get(id(active_assistant), (last_user_ts or msg_ts, msg_ts))
+                asst_bounds[id(active_assistant)] = (prev_s or msg_ts, max(prev_e, msg_ts))
             continue
 
         # Any other role: preserve text safely
         active_assistant = None
         if isinstance(content, str):
             out.append({"role": role or "assistant", "text": content, "tools": [], "steps": [], "ts": msg_ts})
+
+    # Fallback duration for legacy turns persisted before `message_durations`:
+    # infer elapsed wall time from prompting user ts (or first assistant step ts) to final assistant ts.
+    for entry in out:
+        if entry.get("role") != "assistant" or float(entry.get("duration_ms") or 0.0) > 0:
+            continue
+        bounds = asst_bounds.get(id(entry))
+        if bounds:
+            s_ts, e_ts = bounds
+            if s_ts > 0 and e_ts > s_ts:
+                span = e_ts - s_ts
+                if 0.1 <= span <= 7200.0:
+                    entry["duration_ms"] = round(span * 1000.0, 1)
 
     return out
 
@@ -469,11 +499,14 @@ class HistoryView:
             self.messages = list(pending) + list(live)
             self.times = pending_times + live_times
             self.costs = aligned("archived_costs", len(pending)) + aligned("message_costs", len(live))
+            self.durations = aligned("archived_durations", len(pending)) + aligned("message_durations", len(live))
         else:
             self.messages = live[:1] + list(pending) + live[1:]
             self.times = live_times[:1] + pending_times + live_times[1:]
             live_costs = aligned("message_costs", len(live))
             self.costs = live_costs[:1] + aligned("archived_costs", len(pending)) + live_costs[1:]
+            live_durs = aligned("message_durations", len(live))
+            self.durations = live_durs[:1] + aligned("archived_durations", len(pending)) + live_durs[1:]
 
         rows: list[dict] = []
         assistant = False
@@ -526,24 +559,37 @@ class HistoryView:
         if not turns:
             return selected
         lo, hi = turns[0]["start"], turns[-1]["end"]
+        def read_disk(s: int, e: int) -> tuple[list, list, list, list]:
+            if not self.disk:
+                return [], [], [], []
+            if hasattr(self.disk, "read_with_durations"):
+                return self.disk.read_with_durations(s, e)
+            m, t, c = self.disk.read(s, e)
+            return m, t, c, [0.0] * len(m)
+
         if self._archive_first:
-            disk = self.disk.read(max(0, lo), min(hi, self.count)) if self.disk else ([], [], [])
+            disk = read_disk(max(0, lo), min(hi, self.count))
 
             def take(values: list, middle: list) -> list:
                 if not self.disk:
                     return values[lo:hi]
                 return middle + values[max(0, lo - self.count):max(0, hi - self.count)]
         else:
-            disk = self.disk.read(max(0, lo - 1), min(hi - 1, self.count)) if self.disk else ([], [], [])
+            disk = read_disk(max(0, lo - 1), min(hi - 1, self.count))
 
             def take(values: list, middle: list) -> list:
                 if not self.disk:
                     return values[lo:hi]
                 return values[lo:1] + middle + values[max(1, lo - self.count):max(1, hi - self.count)]
 
-        rendered = iter(self.render(take(self.messages, disk[0]),
-                                    message_timestamps=take(self.times, disk[1]),
-                                    message_costs=take(self.costs, disk[2]), tool_timestamps=self.tools))
+        render_kwargs: dict[str, Any] = {
+            "message_timestamps": take(self.times, disk[1]),
+            "message_costs": take(self.costs, disk[2]),
+            "tool_timestamps": self.tools,
+        }
+        if self.render is _transcript:
+            render_kwargs["message_durations"] = take(self.durations, disk[3])
+        rendered = iter(self.render(take(self.messages, disk[0]), **render_kwargs))
         out: list[dict] = []
         for row in selected:
             if "start" in row:

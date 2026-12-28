@@ -88,3 +88,29 @@ async def test_agent_loop_marks_per_turn_boundary():
     await agent.run_async("second")
     # Second call begins a new turn boundary at the start of its first chat.
     assert agent.telemetry.last_turn_start_index == 1
+
+
+def test_deepseek_pricing_and_vendor_prefix_lookup():
+    t = Telemetry()
+    # Exact match with DeepSeek explicit cache_read rate ($0.006/1M instead of 0.1x)
+    row = t.record_chat(
+        "deepseek-flash",
+        {"input_tokens": 1_000_000, "cache_read_tokens": 900_000, "output_tokens": 100_000},
+    )
+    assert row.cost_source == "estimate"
+    # uncached 100k * 0.30 + cache_read 900k * 0.006 + out 100k * 1.20 = 0.03 + 0.0054 + 0.12 = 0.1554
+    assert row.cost_usd == pytest.approx(0.1554, rel=1e-4)
+
+    # Vendor-prefixed and snapshot-suffixed IDs normalize cleanly
+    row_pref = t.record_chat(
+        "deepseek/deepseek-v4-pro-0813",
+        {"input_tokens": 1_000_000, "cache_read_tokens": 0, "output_tokens": 0},
+    )
+    assert row_pref.cost_source == "estimate"
+    assert row_pref.cost_usd == pytest.approx(1.32, rel=1e-4)
+
+    # Truly unknown custom model still stays unpriced (None)
+    row_unk = t.record_chat("private-internal-llm", {"input_tokens": 1000, "output_tokens": 500})
+    assert row_unk.cost_usd is None
+    assert row_unk.cost_source == "none"
+

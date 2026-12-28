@@ -29,6 +29,7 @@ class TurnState:
     last_turn_tool_calls: int = 0
     last_turn_final_text: str = ""
     last_turn_cost_usd: float = 0.0
+    last_turn_duration_ms: float = 0.0
     last_cost_limit_hit: bool = False
     last_max_turns_hit: bool = False
     last_stop_reason: str = "done"
@@ -52,6 +53,7 @@ class TurnState:
         self.last_turn_tool_calls = 0
         self.last_turn_final_text = ""
         self.last_turn_cost_usd = 0.0
+        self.last_turn_duration_ms = 0.0
         self.last_cost_limit_hit = False
         self.last_max_turns_hit = False
         self.last_stop_reason = "done"

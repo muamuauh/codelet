@@ -90,3 +90,17 @@ test("queue tray dispatches actions for the displayed item and labels controls",
   button.onclick();
   assert.equal(removed, item);
 });
+
+test("turnOutcome exposes turnDurationMs from turn_done frames", () => {
+  const res = turnOutcome({
+    type: "turn_done",
+    cancelled: false,
+    failed: false,
+    mode: "normal",
+    turn_cost_usd: 0.015,
+    turn_duration_ms: 28400,
+    stop_reason: "done",
+  });
+  assert.equal(res.turnCost, 0.015);
+  assert.equal(res.turnDurationMs, 28400);
+});

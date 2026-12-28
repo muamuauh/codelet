@@ -190,21 +190,22 @@ def load_notes(
     return [dict(n) for n in (legacy_inline or []) if isinstance(n, dict)]
 
 
-def _load_archive_sidecar(path: Path) -> tuple[list[dict[str, Any]], list[float], list[float]]:
+def _load_archive_sidecar_full(path: Path) -> tuple[list[dict[str, Any]], list[float], list[float], list[float]]:
     if not path.is_file():
-        return [], [], []
+        return [], [], [], []
     key = str(path)
     try:
         st = path.stat()
         cached = _lru_get(_ARCHIVE_CACHE, key)
         if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-            c_msgs, c_ts, c_costs = cached[2]
-            return list(c_msgs), list(c_ts), list(c_costs)
+            c_msgs, c_ts, c_costs, c_durs = cached[2]
+            return list(c_msgs), list(c_ts), list(c_costs), list(c_durs)
     except OSError:
         st = None
     msgs: list[dict[str, Any]] = []
     ts: list[float] = []
     costs: list[float] = []
+    durs: list[float] = []
     try:
         with path.open("r", encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -220,11 +221,17 @@ def _load_archive_sidecar(path: Path) -> tuple[list[dict[str, Any]], list[float]
                 msgs.append(row["msg"])
                 ts.append(float(row.get("ts") or 0.0))
                 costs.append(float(row.get("cost") or 0.0))
+                durs.append(float(row.get("duration_ms") or 0.0))
         if st is not None and st.st_size <= 512 * 1024:
-            _lru_set(_ARCHIVE_CACHE, key, (st.st_mtime_ns, st.st_size, (msgs, ts, costs)), _ARCHIVE_CACHE_MAX)
+            _lru_set(_ARCHIVE_CACHE, key, (st.st_mtime_ns, st.st_size, (msgs, ts, costs, durs)), _ARCHIVE_CACHE_MAX)
     except OSError:
         pass
-    return list(msgs), list(ts), list(costs)
+    return list(msgs), list(ts), list(costs), list(durs)
+
+
+def _load_archive_sidecar(path: Path) -> tuple[list[dict[str, Any]], list[float], list[float]]:
+    msgs, ts, costs, _ = _load_archive_sidecar_full(path)
+    return msgs, ts, costs
 
 
 def _count_archive_lines(path: Path) -> int:
@@ -304,6 +311,7 @@ class SessionStore:
             return 0
         arch_ts = list(getattr(agent.context, "archived_timestamps", []) or [])
         arch_costs = list(getattr(agent.context, "archived_costs", []) or [])
+        arch_durs = list(getattr(agent.context, "archived_durations", []) or [])
 
         if n > self._flushed_archive_count:
             self.archive_file.parent.mkdir(parents=True, exist_ok=True)
@@ -315,12 +323,17 @@ class SessionStore:
                         "ts": float(arch_ts[i]) if i < len(arch_ts) else 0.0,
                         "cost": float(arch_costs[i]) if i < len(arch_costs) else 0.0,
                     }
+                    dur_val = float(arch_durs[i]) if i < len(arch_durs) else 0.0
+                    if dur_val > 0:
+                        row["duration_ms"] = dur_val
                     fh.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
             if disk or getattr(ctx, "_page_archive", False):
                 ctx._disk_archive = ArchiveIndex.open(self.archive_file, disk)
                 ctx.archived_messages.clear()
                 ctx.archived_timestamps.clear()
                 ctx.archived_costs.clear()
+                if hasattr(ctx, "archived_durations"):
+                    ctx.archived_durations.clear()
             self._flushed_archive_count = n
         elif n < self._flushed_archive_count:
             # Rare reset/truncation: rewrite sidecar atomically.
@@ -342,6 +355,9 @@ class SessionStore:
                                 "ts": float(arch_ts[i]) if i < len(arch_ts) else 0.0,
                                 "cost": float(arch_costs[i]) if i < len(arch_costs) else 0.0,
                             }
+                            dur_val = float(arch_durs[i]) if i < len(arch_durs) else 0.0
+                            if dur_val > 0:
+                                row["duration_ms"] = dur_val
                             fh.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
                     _replace_with_retry(tmp_name, self.archive_file)
                 except Exception:
@@ -413,14 +429,15 @@ def load_session(session_id: str, base_dir: Path | None = None, *, lazy_archive:
         hydrate_usage(path, data["telemetry"])
     arch_file = archive_path(session_id, base_dir)
     if lazy_archive and arch_file.is_file():
-        for key in ("archived_messages", "archived_timestamps", "archived_costs"):
+        for key in ("archived_messages", "archived_timestamps", "archived_costs", "archived_durations"):
             data.pop(key, None)
         data["_disk_archive"] = ArchiveIndex.open(arch_file)
     elif arch_file.is_file():
-        msgs, ts, costs = _load_archive_sidecar(arch_file)
+        msgs, ts, costs, durs = _load_archive_sidecar_full(arch_file)
         data["archived_messages"] = msgs
         data["archived_timestamps"] = ts
         data["archived_costs"] = costs
+        data["archived_durations"] = durs
     n_file = notes_path(session_id, base_dir)
     if n_file.is_file():
         data["plugin_notes"] = load_notes(session_id, base_dir)
@@ -746,6 +763,7 @@ def _serialize(
         "tool_call_counts": tool_counts,
         "message_timestamps": list(getattr(agent.context, "message_timestamps", []) or []),
         "message_costs": list(getattr(agent.context, "message_costs", []) or []),
+        "message_durations": list(getattr(agent.context, "message_durations", []) or []),
         "tool_timestamps": dict(getattr(agent.context, "tool_timestamps", {}) or {}),
         "reports": list(getattr(agent, "reports", [])),
         "branch": getattr(agent, "branch", None),
@@ -757,6 +775,7 @@ def _serialize(
         snap["archived_messages"] = arch_msgs
         snap["archived_timestamps"] = list(getattr(agent.context, "archived_timestamps", []) or [])
         snap["archived_costs"] = list(getattr(agent.context, "archived_costs", []) or [])
+        snap["archived_durations"] = list(getattr(agent.context, "archived_durations", []) or [])
     return snap
 
 
@@ -871,6 +890,9 @@ def restore_into(agent: "AgentLoop", snapshot: dict[str, Any]) -> None:
         if hasattr(agent.context, "message_costs"):
             raw_mcs = snapshot.get("message_costs")
             agent.context.message_costs = [float(x or 0.0) for x in raw_mcs] if isinstance(raw_mcs, list) else []
+        if hasattr(agent.context, "message_durations"):
+            raw_mds = snapshot.get("message_durations")
+            agent.context.message_durations = [float(x or 0.0) for x in raw_mds] if isinstance(raw_mds, list) else []
         agent.context._sync_msg_ts_len()
     if hasattr(agent.context, "tool_timestamps"):
         raw_tts = snapshot.get("tool_timestamps")
@@ -887,6 +909,11 @@ def restore_into(agent: "AgentLoop", snapshot: dict[str, Any]) -> None:
             raw_acs = snapshot.get("archived_costs")
             agent.context.archived_costs = (
                 [float(x or 0.0) for x in raw_acs] if isinstance(raw_acs, list) else []
+            )
+        if hasattr(agent.context, "archived_durations"):
+            raw_ads = snapshot.get("archived_durations")
+            agent.context.archived_durations = (
+                [float(x or 0.0) for x in raw_ads] if isinstance(raw_ads, list) else []
             )
 
     # Clean any dangling/orphaned tool blocks from interrupted snapshots.

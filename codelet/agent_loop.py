@@ -255,6 +255,7 @@ class AgentLoop:
     last_turn_tool_calls = _turn_prop("last_turn_tool_calls")
     last_turn_final_text = _turn_prop("last_turn_final_text")
     last_turn_cost_usd = _turn_prop("last_turn_cost_usd")
+    last_turn_duration_ms = _turn_prop("last_turn_duration_ms")
     last_cost_limit_hit = _turn_prop("last_cost_limit_hit")
     last_max_turns_hit = _turn_prop("last_max_turns_hit")
     last_stop_reason = _turn_prop("last_stop_reason")
@@ -551,11 +552,17 @@ class AgentLoop:
         finally:
             _ws.reset(token)
             report.finish(self, status)
+            dur_ms = round(max(0.0, float(report.data.get("duration") or 0.0) * 1000.0), 1)
+            self.last_turn_duration_ms = dur_ms
+            if dur_ms > 0 and hasattr(self.context, "record_last_assistant_duration"):
+                self.context.record_last_assistant_duration(dur_ms)
             if status in ("cancelled", "error"):
                 # Keep `last_turn_cost_usd` / transient fields consistent with TurnReport
                 # when a multi-step turn aborts mid-loop.
                 if report.data.get("cost_usd") is not None:
                     self.last_turn_cost_usd = round(max(0.0, float(report.data["cost_usd"])), 6)
+                    if self.last_turn_cost_usd > 0 and hasattr(self.context, "record_last_assistant_cost"):
+                        self.context.record_last_assistant_cost(self.last_turn_cost_usd)
                 self._turn_transient_note = ""
                 self._turn_todo_reminder = None
                 self._turn_user_idx = None

@@ -12,6 +12,7 @@ if TYPE_CHECKING:
 
 class _TurnExtras(TypedDict, total=False):
     report: dict[str, Any]
+    turn_duration_ms: float
 
 
 class TurnDone(_TurnExtras):
@@ -46,6 +47,9 @@ def turn_done(agent: AgentLoop, *, cancelled: bool, failed: bool) -> TurnDone:
         "cost_limit_hit": bool(getattr(agent, "last_cost_limit_hit", False)),
         "cost_limit_usd": float(getattr(agent.config, "turn_cost_limit_usd", 0.0) or 0.0),
     }
+    dur_ms = float(getattr(agent, "last_turn_duration_ms", 0.0) or 0.0)
+    if dur_ms > 0:
+        frame["turn_duration_ms"] = dur_ms
     if getattr(agent, "reports", None):
         frame["report"] = agent.reports[-1]
     return frame

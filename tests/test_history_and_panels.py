@@ -467,6 +467,46 @@ def test_manual_compact_persists_session_and_emits_lifecycle_frames(tmp_path: Pa
     assert legacy_agent.context.estimate_tokens() < 50_000
 
 
+def test_turn_duration_persisted_and_legacy_fallback(tmp_path: Path) -> None:
+    import pytest
+    from codelet.context import ConversationContext
+    from codelet.persistence.session import SessionStore, load_session, restore_into
+    from codelet.web.history import HistoryView
+
+    cfg = Config(model="deepseek-flash", permission_mode=PermissionMode.AUTO)
+    agent = AgentLoop(config=cfg, client=_DummyClient(), workspace=tmp_path)
+    agent.context.add_user_message("hello")
+    agent.context.add_assistant_message([{"type": "text", "text": "world"}])
+    agent.context.record_last_assistant_cost(0.0123)
+    agent.context.record_last_assistant_duration(31400.0)
+
+    store = SessionStore(session_id="dur-test", base_dir=tmp_path)
+    store.record(agent)
+
+    loaded = load_session("dur-test", base_dir=tmp_path)
+    restored = AgentLoop(config=cfg, client=_DummyClient(), workspace=tmp_path)
+    restore_into(restored, loaded)
+
+    hv = HistoryView(restored.context)
+    items = hv[0:10]
+    asst = [m for m in items if m["role"] == "assistant"][0]
+    assert asst["duration_ms"] == pytest.approx(31400.0, rel=1e-3)
+    assert asst["cost_usd"] == pytest.approx(0.0123, rel=1e-3)
+
+    # Legacy session without message_durations infers duration from user -> assistant timestamps
+    legacy_ctx = ConversationContext(config=cfg)
+    legacy_ctx.messages = [
+        {"role": "user", "content": "check tun"},
+        {"role": "assistant", "content": [{"type": "text", "text": "done"}]},
+    ]
+    legacy_ctx.message_timestamps = [1000.0, 1026.5]
+    legacy_ctx.message_costs = [0.0, 0.0]
+    legacy_items = HistoryView(legacy_ctx)[0:10]
+    legacy_asst = [m for m in legacy_items if m["role"] == "assistant"][0]
+    assert legacy_asst["duration_ms"] == pytest.approx(26500.0, rel=1e-3)
+
+
+
 
 
 

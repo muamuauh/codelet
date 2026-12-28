@@ -22,11 +22,27 @@ from rich.panel import Panel
 from rich.table import Table
 
 DEFAULT_PRICING: dict[str, dict[str, float]] = {
+    # Anthropic Claude
     "claude-sonnet-4-5": {"input": 3.00, "output": 15.00},
+    "claude-sonnet-4-6": {"input": 3.00, "output": 15.00},
     "claude-haiku-4-5":  {"input": 1.00, "output":  5.00},
+    "claude-opus-4-6":   {"input": 5.00, "output": 25.00},
     "claude-opus-4-7":   {"input": 15.0, "output": 75.00},
-    # Older snapshots:
     "claude-sonnet-4-20250514": {"input": 3.00, "output": 15.00},
+    # DeepSeek (standard/peak USD list rates; off-peak is 50% lower)
+    "deepseek-flash":     {"input": 0.30, "output": 1.20, "cache_read": 0.006},
+    "deepseek-v4-flash":  {"input": 0.30, "output": 1.20, "cache_read": 0.006},
+    "deepseek-v4.1-flash": {"input": 0.30, "output": 1.20, "cache_read": 0.006},
+    "deepseek-v4-pro":    {"input": 1.32, "output": 3.96, "cache_read": 0.044},
+    "deepseek-chat":      {"input": 0.28, "output": 0.42, "cache_read": 0.028},
+    "deepseek-reasoner":  {"input": 0.55, "output": 2.19, "cache_read": 0.140},
+    # OpenAI
+    "gpt-4o":             {"input": 2.50, "output": 10.00, "cache_read": 1.25},
+    "gpt-4o-mini":        {"input": 0.15, "output":  0.60, "cache_read": 0.075},
+    "o3-mini":            {"input": 1.10, "output":  4.40, "cache_read": 0.55},
+    # Google Gemini
+    "gemini-2.5-pro":     {"input": 1.25, "output": 10.00, "cache_read": 0.3125},
+    "gemini-2.5-flash":   {"input": 0.30, "output":  2.50, "cache_read": 0.075},
 }
 
 
@@ -222,6 +238,37 @@ class Telemetry:
             except Exception:
                 pass
 
+    def _lookup_pricing(self, model: str) -> dict[str, float] | None:
+        """Look up per-1M USD pricing with exact match first, then vendor-prefix /
+        snapshot-suffix normalization (e.g. `deepseek/deepseek-flash-1214` -> `deepseek-flash`)."""
+        if not model:
+            return None
+        exact = self.pricing.get(model)
+        if exact is not None:
+            return exact
+
+        def _norm(m: str) -> str:
+            s = m.strip().lower()
+            if "/" in s:
+                s = s.rsplit("/", 1)[-1]
+            if ":" in s:
+                s = s.split(":", 1)[0]
+            return s
+
+        target = _norm(model)
+        if not target:
+            return None
+        # Case-insensitive or vendor-stripped exact match
+        best_prefix: tuple[int, dict[str, float]] | None = None
+        for k, v in self.pricing.items():
+            kn = _norm(k)
+            if kn == target:
+                return v
+            if target.startswith(kn) and len(target) > len(kn) and target[len(kn)] in ("-", ".", "_", "@"):
+                if best_prefix is None or len(kn) > best_prefix[0]:
+                    best_prefix = (len(kn), v)
+        return best_prefix[1] if best_prefix is not None else None
+
     def _build_row(self, model: str, usage: dict[str, Any], *, context_tokens: int = 0) -> TurnUsage:
         total_in, uncached_in, cache_read, cache_write = resolve_input_tokens(usage)
         out = int(usage.get("output_tokens", 0) or 0)
@@ -229,7 +276,7 @@ class Telemetry:
         ttft_raw = usage.get("ttft_ms")
         ttft_ms = float(ttft_raw) if ttft_raw is not None else None
         cost: float | None
-        prices = self.pricing.get(model)
+        prices = self._lookup_pricing(model)
         if prices:
             in_price = prices["input"]
             out_price = prices["output"]

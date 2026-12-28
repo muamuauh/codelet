@@ -36,6 +36,7 @@ function turnOutcome(frame) {
     cancelled,
     mode: frame.mode || "",
     turnCost: done ? Number(frame.turn_cost_usd || 0) : 0,
+    turnDurationMs: done ? Number(frame.turn_duration_ms || 0) : 0,
     banner: cost ? "cost" : limit ? "limit" : paused ? "pause" : "",
     advance: done && !cancelled && !frame.failed && !cost && !limit && frame.stop_reason !== "verify_failed",
   };

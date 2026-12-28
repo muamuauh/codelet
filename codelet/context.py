@@ -154,6 +154,7 @@ class ConversationContext:
     # `tool_timestamps[tool_use_id]` stores `{"started_at": float, "duration_ms": float}`.
     message_timestamps: list[float] = field(default_factory=list)
     message_costs: list[float] = field(default_factory=list)
+    message_durations: list[float] = field(default_factory=list)
     tool_timestamps: dict[str, dict[str, float]] = field(default_factory=dict)
     # Display-only history: messages that compaction / the hard ceiling removed
     # from the model's context, in chronological order (they sit between
@@ -162,6 +163,7 @@ class ConversationContext:
     archived_messages: list[dict[str, Any]] = field(default_factory=list)
     archived_timestamps: list[float] = field(default_factory=list)
     archived_costs: list[float] = field(default_factory=list)
+    archived_durations: list[float] = field(default_factory=list)
     _disk_archive: Any = field(default=None, repr=False)  # indexed prefix, Web sessions only
     _page_archive: bool = False
     _has_explicit_cache: bool = False
@@ -177,6 +179,7 @@ class ConversationContext:
         self.archived_messages.extend(copy.deepcopy(self.messages[start:end]))
         self.archived_timestamps.extend(self.message_timestamps[start:end])
         self.archived_costs.extend(self.message_costs[start:end])
+        self.archived_durations.extend(self.message_durations[start:end])
 
     def display_history(self, limit: int | None = None) -> tuple[list[dict[str, Any]], list[float]]:
         """Full chronological conversation for the UI: first message, everything
@@ -208,14 +211,39 @@ class ConversationContext:
         costs.extend((self.archived_costs + [0.0] * n)[:n])
         return live_c[:1] + costs + live_c[1:]
 
+    def display_durations(self, limit: int | None = None) -> list[float]:
+        """Per-message turn duration (ms) aligned 1:1 with display_history(limit)."""
+        self._sync_msg_ts_len()
+        live_d = self.message_durations[:limit]
+        if not live_d:
+            return []
+        disk = self._disk_archive
+        if disk is not None and hasattr(disk, "read_with_durations"):
+            _, _, _, durs = disk.read_with_durations(0, len(disk.entries))
+        else:
+            durs = [0.0] * (len(disk.entries) if disk is not None else 0)
+        n = len(self.archived_messages)
+        durs.extend((self.archived_durations + [0.0] * n)[:n])
+        return live_d[:1] + durs + live_d[1:]
+
     def record_last_assistant_cost(self, cost_usd: float) -> None:
         """Attach a completed turn's spend to the latest assistant message for UI persistence."""
+        self._sync_msg_ts_len()
         if cost_usd <= 0:
             return
-        self._sync_msg_ts_len()
         for i in range(len(self.messages) - 1, -1, -1):
             if self.messages[i].get("role") == "assistant":
                 self.message_costs[i] = round(float(cost_usd), 6)
+                return
+
+    def record_last_assistant_duration(self, duration_ms: float) -> None:
+        """Attach a completed turn's elapsed time (ms) to the latest assistant message."""
+        self._sync_msg_ts_len()
+        if duration_ms <= 0:
+            return
+        for i in range(len(self.messages) - 1, -1, -1):
+            if self.messages[i].get("role") == "assistant":
+                self.message_durations[i] = round(float(duration_ms), 1)
                 return
 
     def _sync_msg_ts_len(self) -> None:
@@ -230,6 +258,11 @@ class ConversationContext:
             self.message_costs.extend([0.0] * (n - cur_c))
         elif cur_c > n:
             self.message_costs = self.message_costs[:n]
+        cur_d = len(self.message_durations)
+        if cur_d < n:
+            self.message_durations.extend([0.0] * (n - cur_d))
+        elif cur_d > n:
+            self.message_durations = self.message_durations[:n]
 
     def record_tool_timing(self, tool_use_id: str, started_at: float, duration_ms: float | None = None) -> None:
         if not tool_use_id:
@@ -293,6 +326,8 @@ class ConversationContext:
                 self.message_timestamps = self.message_timestamps[:1] + self.message_timestamps[start:]
             if len(self.message_costs) >= start:
                 self.message_costs = self.message_costs[:1] + self.message_costs[start:]
+            if len(self.message_durations) >= start:
+                self.message_durations = self.message_durations[:1] + self.message_durations[start:]
             self._sync_msg_ts_len()
             self._anchor = None
 
@@ -549,6 +584,9 @@ class ConversationContext:
                 c_head = self.message_costs[:1] if self.message_costs else [0.0]
                 c_tail = self.message_costs[tail_start:] if len(self.message_costs) >= tail_start else [0.0] * len(tail)
                 self.message_costs = c_head + [0.0] + c_tail
+                d_head = self.message_durations[:1] if self.message_durations else [0.0]
+                d_tail = self.message_durations[tail_start:] if len(self.message_durations) >= tail_start else [0.0] * len(tail)
+                self.message_durations = d_head + [0.0] + d_tail
                 self._sync_msg_ts_len()
                 self.compactions += 1
                 self._anchor = None
@@ -680,6 +718,9 @@ class ConversationContext:
         c_head = self.message_costs[:1] if self.message_costs else [0.0]
         c_tail = self.message_costs[tail_start:] if len(self.message_costs) >= tail_start else [0.0] * len(tail)
         self.message_costs = c_head + [0.0] + c_tail
+        d_head = self.message_durations[:1] if self.message_durations else [0.0]
+        d_tail = self.message_durations[tail_start:] if len(self.message_durations) >= tail_start else [0.0] * len(tail)
+        self.message_durations = d_head + [0.0] + d_tail
         self._sync_msg_ts_len()
         self.compactions += 1
         self._anchor = None
