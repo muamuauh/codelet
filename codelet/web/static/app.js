@@ -2034,7 +2034,7 @@ function appendMsgCostBadge(a, turnCost) {
   _insertBeforeMsgActs(a.head, costEl);
 }
 
-function finalizeAssistantTurn(a, { cancelled = false, mode = "", turnCost = 0 } = {}) {
+function finalizeAssistantTurn(a, { cancelled = false, mode = "", turnCost = 0, turnDurationMs = 0 } = {}) {
   if (!a || a.finalized) return;
   a.finalized = true;
   if (a._md) {
@@ -2061,8 +2061,11 @@ function finalizeAssistantTurn(a, { cancelled = false, mode = "", turnCost = 0 }
   finishActiveThinking(a);
   clearThinking(a);
   const baseTs = a.startedAt || a._thinkStartedAt || _turnLiveStartedAt || 0;
-  if (baseTs) {
-    updateMsgDurationBadge(a, { running: false, finalMs: Math.max(100, Date.now() - baseTs) });
+  const finalMs = turnDurationMs >= 100
+    ? turnDurationMs
+    : (baseTs ? Math.max(100, Date.now() - baseTs) : 0);
+  if (finalMs >= 100) {
+    updateMsgDurationBadge(a, { running: false, finalMs });
   }
   _refreshTurnElapsedBar(null);
   const hasFinalText = Boolean((a.text || "").trim());
@@ -2072,10 +2075,12 @@ function finalizeAssistantTurn(a, { cancelled = false, mode = "", turnCost = 0 }
     a._traceUserScrolledUp = false;
     if (a.traceWrap) a.traceWrap.classList.remove("has-top-fade");
     if (a.traceJumpBtn) a.traceJumpBtn.classList.add("hidden");
-    // Collapse thinking & tool calls automatically once the final answer is ready.
+    // Collapse thinking & tool calls automatically once the final answer is ready
+    // (keep expanded only if cancelled, empty answer, or user explicitly pinned/selected it;
+    // intermediate tool errors remain indicated by the red dot + "· N 失败" badge on summary).
     const selected = window.getSelection();
     const reading = selected && !selected.isCollapsed && a.traceEl.contains(selected.anchorNode);
-    if (a.errCount > 0 || cancelled) a.traceEl.open = true;
+    if (cancelled) a.traceEl.open = true;
     else if (!a.traceTouched && !a.keepTrace && !reading) a.traceEl.open = !hasFinalText;
   }
   if (!cancelled && turnCost > 0) {
@@ -6206,10 +6211,12 @@ function appendHistoryItem(m, { container = transcript } = {}) {
     if (b.text.trim()) {
       b.bubble.classList.remove("empty-bubble");
       setAssistantMarkdown(b);
+      if (Number(m.duration_ms || 0) >= 100) updateMsgDurationBadge(b, { running: false, finalMs: Number(m.duration_ms) });
       if (Number(m.cost_usd || 0) > 0) appendMsgCostBadge(b, m.cost_usd);
       return b;
     }
     b.bubble.classList.add("empty-bubble");
+    if (Number(m.duration_ms || 0) >= 100) updateMsgDurationBadge(b, { running: false, finalMs: Number(m.duration_ms) });
     if (Number(m.cost_usd || 0) > 0) appendMsgCostBadge(b, m.cost_usd);
     return null;
   }

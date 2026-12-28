@@ -32,7 +32,11 @@
 .ac-trend { height:64px; display:flex; align-items:end; gap:3px; border-bottom:1px solid var(--border); }
 .ac-trend i { flex:1; max-width:32px; border-radius:3px 3px 0 0; background:var(--accent); }
 .ac-trend .unknown { background:var(--border-strong); }
-.ac-summary { padding:8px 12px; margin:6px auto 14px; color:var(--muted); font-size:12px; border-left:2px solid var(--border-strong); }
+.ac-summary {
+  width:100%; max-width:var(--measure-w, 780px); align-self:center;
+  padding:6px 12px; margin:4px auto 14px; color:var(--muted); font-size:12px;
+  border-left:2px solid var(--border-strong);
+}
 .ac-warn { border-color:var(--warn); background:var(--bg-soft); }
 .ac-row { border-bottom:1px solid var(--border); padding:14px 0; overflow-wrap:anywhere; }
 .ac-row small { color:var(--accent); display:block; }

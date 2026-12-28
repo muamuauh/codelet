@@ -435,6 +435,9 @@ test('Plan A center-pane typography stack and live trace 260px auto-scroll contr
   assert.doesNotMatch(css, /^\.msg\s*\{\s*content-visibility:\s*auto/m);
   assert.doesNotMatch(css, /\.tool\s*\{[^}]*content-visibility:\s*auto/);
   assert.match(css, /\.turn-trace \.tool\s*\{\s*content-visibility:\s*visible;/);
+  const actCss = fs.readFileSync(path.join(__dirname, '..', 'codelet', 'web', 'static', 'activity.css'), 'utf8');
+  assert.match(actCss, /\.ac-summary\s*\{[^}]*max-width:\s*var\(--measure-w/);
+  assert.doesNotMatch(app, /if\s*\(\s*a\.errCount\s*>\s*0\s*\|\|\s*cancelled\s*\)\s*a\.traceEl\.open\s*=\s*true/);
   assert.ok(html.includes('id="chat-search-btn"'));
   assert.ok(html.includes('id="inline-slash-pill"'));
   assert.match(html, /<textarea id="input" rows="1"/);
