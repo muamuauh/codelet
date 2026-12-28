@@ -24,21 +24,21 @@ jobs:
     timeout-minutes: 40
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
           # Manual runs with a tag must build that tag's commit, not the branch head.
           ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
       - name: Set up Python 3.10
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.10"
           cache: pip
           cache-dependency-path: pyproject.toml
 
       - name: Set up Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: "npm"
@@ -69,6 +69,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           python -m PyInstaller --distpath desktop/backend-dist --workpath desktop/build/pyi -y desktop/scripts/codelet-backend.spec
 
+      - name: Smoke-test packaged backend executable
+        shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+        run: python desktop/scripts/smoke-backend.py
+
       - name: Install Electron dependencies and check JS syntax
         shell: pwsh
         # pwsh steps only fail on the LAST command's exit code, so check each file explicitly.
@@ -78,10 +84,10 @@ jobs:
           $nodeTests = (Get-ChildItem -Path tests -Filter "*.test.cjs").FullName
           node --test $nodeTests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $files = @(Get-ChildItem -Path "codelet/web/static" -Filter "*.js" -File | ForEach-Object { $_.FullName }) + (@("main", "preload", "backend", "secrets", "tray", "updater") | ForEach-Object { "desktop/$_.js" })
+          $files = @(Get-ChildItem -Path "codelet/web/static" -Filter "*.js" -File) + @(Get-ChildItem -Path "desktop" -Filter "*.js" -File)
           foreach ($f in $files) {
-            node --check $f
-            if ($LASTEXITCODE -ne 0) { Write-Error "syntax error in $f"; exit 1 }
+            node --check $f.FullName
+            if ($LASTEXITCODE -ne 0) { Write-Error "syntax error in $($f.FullName)"; exit 1 }
           }
 
       - name: Package Windows Desktop executables
@@ -96,7 +102,7 @@ jobs:
           Get-ChildItem desktop/dist/*.exe, desktop/dist/*.zip, desktop/dist/latest.yml
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: codelet-desktop-windows
           path: |
@@ -118,7 +124,7 @@ jobs:
 
       - name: Create GitHub Release
         if: env.RELEASE_TAG != ''
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: "codelet ${{ env.RELEASE_TAG }} (Windows Desktop)"
