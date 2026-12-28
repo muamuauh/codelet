@@ -178,4 +178,66 @@ test("Renderer and Electron IPC wire top-right update pill and autoUpdate settin
   assert.ok(mainJs.includes("getAutoUpdate"));
   assert.ok(mainJs.includes("mainWindow.hide()"));
   assert.ok(mainJs.includes("app.exit(0)"));
+  assert.ok(mainJs.includes("--wake-check"));
+  assert.ok(mainJs.includes("shouldProceedWake"));
+  const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "desktop", "package.json"), "utf8"));
+  assert.ok(pkg.build.files.includes("wake_check.js"));
+});
+
+test("shouldProceedWake gates --wake-check launches on due user or plugin targets", () => {
+  const { shouldProceedWake } = require("../desktop/wake_check.js");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "codelet-wake-"));
+  const dot = path.join(home, ".codelet");
+  fs.mkdirSync(dot, { recursive: true });
+  const now = 1800000000;
+
+  try {
+    // 1. Empty state -> do not wake
+    assert.deepEqual(shouldProceedWake({ homeDir: home, nowSec: now }), {
+      shouldWake: false,
+      reason: "no_due_targets",
+    });
+
+    // 2. Plugin target 4 hours in the future -> do not wake
+    fs.writeFileSync(path.join(dot, "settings.json"), JSON.stringify({ windows_wake: true }));
+    fs.writeFileSync(path.join(dot, "wake_state.json"), JSON.stringify({
+      version: 1,
+      enabled: true,
+      lead_seconds: 60,
+      next_wake_at: now + 14340,
+      targets: [{ id: "plugin:quant-ops:preflight", source: "plugin", next_run_at: now + 14400, grace_seconds: 1800 }],
+    }));
+    assert.equal(shouldProceedWake({ homeDir: home, nowSec: now }).shouldWake, false);
+
+    // 3. Plugin target 60s away -> wake!
+    const early = shouldProceedWake({ homeDir: home, nowSec: now + 14340 });
+    assert.equal(early.shouldWake, true);
+    assert.equal(early.reason, "wake_state_due");
+
+    // 4. Plugin target 10 minutes past (within 30m grace) -> wake!
+    const grace = shouldProceedWake({ homeDir: home, nowSec: now + 15000 });
+    assert.equal(grace.shouldWake, true);
+
+    // 5. Plugin target 2 hours past (outside 30m grace) -> do not wake!
+    assert.equal(shouldProceedWake({ homeDir: home, nowSec: now + 21600 }).shouldWake, false);
+
+    // 6. Disabled in settings.json -> never wake even when due
+    fs.writeFileSync(path.join(dot, "settings.json"), JSON.stringify({ windows_wake: false }));
+    assert.deepEqual(shouldProceedWake({ homeDir: home, nowSec: now + 14340 }), {
+      shouldWake: false,
+      reason: "windows_wake_disabled",
+    });
+
+    // 7. schedules.json fallback when wake_state.json is absent
+    fs.writeFileSync(path.join(dot, "settings.json"), JSON.stringify({ windows_wake: true }));
+    fs.unlinkSync(path.join(dot, "wake_state.json"));
+    fs.writeFileSync(path.join(dot, "schedules.json"), JSON.stringify({
+      jobs: [{ id: "u1", enabled: true, next_run_at: now + 30, missed_grace_minutes: 60 }],
+    }));
+    const fb = shouldProceedWake({ homeDir: home, nowSec: now });
+    assert.equal(fb.shouldWake, true);
+    assert.equal(fb.reason, "schedule_due");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });

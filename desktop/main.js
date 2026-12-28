@@ -7,6 +7,7 @@ const { app, BrowserWindow, dialog, ipcMain, nativeTheme, screen, shell } = requ
 const { BackendManager } = require("./backend");
 const { SecretVault } = require("./secrets");
 const { createAppTray } = require("./tray");
+const { shouldProceedWake } = require("./wake_check");
 const {
   setupAutoUpdater,
   checkForUpdates,
@@ -44,6 +45,7 @@ let isQuitting = false;
 let trayTipShown = false;
 let currentWorkspace = "";
 const START_HIDDEN = process.argv.includes("--hidden");
+const WAKE_CHECK = process.argv.includes("--wake-check");
 
 function getOpenAtLogin() {
   try {
@@ -607,6 +609,10 @@ if (process.platform === "win32") {
   app.setAppUserModelId("io.github.gjq00.codelet");
 }
 
+const wakeBlocked = WAKE_CHECK && !shouldProceedWake().shouldWake;
+if (wakeBlocked) {
+  app.exit(0);
+} else {
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
@@ -686,4 +692,5 @@ if (!gotLock) {
       event.preventDefault();
     }
   });
+}
 }

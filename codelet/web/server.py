@@ -4100,8 +4100,41 @@ def create_app(
                 pass
             await asyncio.sleep(interval)
 
-    from ..scheduler import UserScheduler, sync_windows_wake_task
+    from ..scheduler import (
+        UserScheduler,
+        collect_upcoming_wake_targets,
+        compute_next_wake_time,
+        sync_windows_wake_task,
+    )
     user_scheduler = UserScheduler()
+    _wake_sync_lock = threading.Lock()
+    _wake_sync_state: dict[str, Any] = {"sig": None, "plugins_restored": False}
+
+    def _sync_windows_wake(*, enabled_override: bool | None = None, force: bool = False) -> dict[str, Any]:
+        with _wake_sync_lock:
+            enabled = bool(settings.get("windows_wake", False)) if enabled_override is None else bool(enabled_override)
+            user_jobs = user_scheduler.list_jobs()
+            plugin_jobs = app_plugins.collect_schedule_views()
+            targets = collect_upcoming_wake_targets(
+                user_jobs if enabled else [],
+                plugin_jobs if enabled else [],
+            )
+            next_wake = compute_next_wake_time(targets) if enabled else None
+            sig = (
+                enabled,
+                int(next_wake) if next_wake is not None else None,
+                tuple((t["id"], int(t["next_run_at"])) for t in targets),
+            )
+            if not force and _wake_sync_state["sig"] == sig:
+                return {"ok": True, "skipped": True, "next_wake_at": next_wake, "target_count": len(targets)}
+            res = sync_windows_wake_task(
+                enabled,
+                user_jobs=user_jobs,
+                plugin_jobs=plugin_jobs,
+            )
+            if res.get("ok"):
+                _wake_sync_state["sig"] = sig
+            return res
 
     def _broadcast_all(frame: dict[str, Any]) -> None:
         for conn in list(connections):
@@ -4140,6 +4173,8 @@ def create_app(
             try:
                 user_scheduler.load()
                 user_scheduler.tick()
+                if _wake_sync_state["plugins_restored"] and bool(settings.get("windows_wake", False)):
+                    await asyncio.to_thread(_sync_windows_wake)
             except Exception as exc:
                 print(f"[scheduler] tick error: {exc}", file=sys.stderr)
             await asyncio.sleep(15)
@@ -4164,6 +4199,11 @@ def create_app(
                 raise
             except Exception as exc:
                 print(f"[plugin] app scope restore failed: {exc}", file=sys.stderr)
+            finally:
+                _wake_sync_state["plugins_restored"] = True
+                if bool(settings.get("windows_wake", False)):
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(_sync_windows_wake, force=True)
 
         async def _warm_sandbox_cache_bg() -> None:
             with contextlib.suppress(Exception):
@@ -5287,7 +5327,7 @@ def create_app(
             user_raw["startup_view"] = sv_val
         if "windows_wake" in body:
             ww_val = bool(body.get("windows_wake"))
-            wake_res = sync_windows_wake_task(ww_val)
+            wake_res = _sync_windows_wake(enabled_override=ww_val, force=True)
             if ww_val and not wake_res.get("ok"):
                 return JSONResponse({"ok": False, "error": wake_res.get("error") or "Failed to register Windows wake task"}, status_code=400)
             user_raw["windows_wake"] = ww_val
@@ -5955,6 +5995,9 @@ def create_app(
 
             def _do_cleanup() -> None:
                 try:
+                    if _wake_sync_state["plugins_restored"] and bool(settings.get("windows_wake", False)):
+                        with contextlib.suppress(Exception):
+                            _sync_windows_wake(force=False)
                     for conn in list(connections):
                         if conn.managed is not None:
                             continue                               # disposed by managed.shutdown()
@@ -6029,10 +6072,19 @@ def create_app(
     @app.get("/api/schedules")
     def api_list_schedules() -> dict[str, Any]:
         user_scheduler.load()
+        jobs = user_scheduler.list_jobs()
+        plugin_jobs = app_plugins.collect_schedule_views()
+        ww_enabled = bool(settings.get("windows_wake", False))
+        next_wake = (
+            compute_next_wake_time(collect_upcoming_wake_targets(jobs, plugin_jobs))
+            if ww_enabled
+            else None
+        )
         return {
-            "jobs": user_scheduler.list_jobs(),
-            "plugin_jobs": app_plugins.collect_schedule_views(),
-            "windows_wake": bool(settings.get("windows_wake", False)),
+            "jobs": jobs,
+            "plugin_jobs": plugin_jobs,
+            "windows_wake": ww_enabled,
+            "next_wake_at": next_wake,
         }
 
     @app.post("/api/schedules")
@@ -6056,6 +6108,9 @@ def create_app(
             )
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        if bool(settings.get("windows_wake", False)):
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(_sync_windows_wake)
         _broadcast_all({"type": "schedules_changed"})
         return {"ok": True, "job": job.to_dict(), "jobs": user_scheduler.list_jobs()}
 
@@ -6073,6 +6128,9 @@ def create_app(
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         if job is None:
             return JSONResponse({"ok": False, "error": f"Schedule not found: {job_id}"}, status_code=404)
+        if bool(settings.get("windows_wake", False)):
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(_sync_windows_wake)
         _broadcast_all({"type": "schedules_changed"})
         return {"ok": True, "job": job.to_dict(), "jobs": user_scheduler.list_jobs()}
 
@@ -6080,6 +6138,9 @@ def create_app(
     def api_delete_schedule(job_id: str) -> Any:
         if not user_scheduler.delete_job(job_id):
             return JSONResponse({"ok": False, "error": f"Schedule not found: {job_id}"}, status_code=404)
+        if bool(settings.get("windows_wake", False)):
+            with contextlib.suppress(Exception):
+                _sync_windows_wake()
         _broadcast_all({"type": "schedules_changed"})
         return {"ok": True, "jobs": user_scheduler.list_jobs()}
 
@@ -6088,6 +6149,9 @@ def create_app(
         job = user_scheduler.run_now(job_id)
         if job is None:
             return JSONResponse({"ok": False, "error": f"Schedule not found: {job_id}"}, status_code=404)
+        if bool(settings.get("windows_wake", False)):
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(_sync_windows_wake)
         _broadcast_all({"type": "schedules_changed"})
         return {"ok": True, "job": job.to_dict(), "jobs": user_scheduler.list_jobs()}
 

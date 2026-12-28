@@ -47,6 +47,7 @@
       "secrets.js",
       "tray.js",
       "updater.js",
+      "wake_check.js",
       "splash.html",
       "assets/**/*",
       "package.json"

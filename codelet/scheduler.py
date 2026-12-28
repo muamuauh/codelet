@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -18,10 +19,14 @@ import threading
 import time
 from typing import Any, Callable
 import uuid
+from xml.sax.saxutils import escape as _xml_escape
 
 
 DEFAULT_SCHEDULES_PATH = Path.home() / ".codelet" / "schedules.json"
+DEFAULT_WAKE_STATE_PATH = Path.home() / ".codelet" / "wake_state.json"
 WINDOWS_WAKE_TASK_NAME = "CodeletAutoWake"
+DEFAULT_WAKE_LEAD_SECONDS = 60
+DEFAULT_PLUGIN_GRACE_SECONDS = 1800
 
 _CRON_ALIASES = {
     "@hourly": "0 * * * *",
@@ -504,23 +509,249 @@ class UserScheduler:
         return due
 
 
-def sync_windows_wake_task(enabled: bool, exe_path: str | None = None) -> dict[str, Any]:
+def _finite_timestamp(value: Any) -> float | None:
+    if type(value) in (int, float) and math.isfinite(value) and value > 0:
+        return float(value)
+    return None
+
+
+def _load_user_jobs_from_disk(path: Path | None = None) -> list[dict[str, Any]]:
+    p = path or DEFAULT_SCHEDULES_PATH
+    if not p.is_file():
+        return []
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    items = raw.get("jobs", []) if isinstance(raw, dict) else []
+    return [item for item in items if isinstance(item, dict)]
+
+
+def collect_upcoming_wake_targets(
+    user_jobs: list[Any] | None = None,
+    plugin_jobs: list[dict[str, Any]] | None = None,
+    *,
+    now: float | None = None,
+    default_plugin_grace_seconds: int = DEFAULT_PLUGIN_GRACE_SECONDS,
+) -> list[dict[str, Any]]:
+    """Merge enabled user schedules and app-plugin schedules into normalized wake targets."""
+    now_ts = float(now if now is not None else time.time())
+    now_dt = datetime.fromtimestamp(now_ts)
+    targets: list[dict[str, Any]] = []
+
+    for raw in user_jobs or []:
+        if isinstance(raw, ScheduleJob):
+            enabled = bool(raw.enabled)
+            if not enabled:
+                continue
+            next_ts = _finite_timestamp(raw.next_run_at)
+            if next_ts is None:
+                next_ts = _finite_timestamp(raw.compute_next_run(now_dt))
+            grace_sec = max(60, int(raw.missed_grace_minutes or 60) * 60)
+            tid = str(raw.id)
+            name = str(raw.name)
+        elif isinstance(raw, dict):
+            if not raw.get("enabled", False):
+                continue
+            next_ts = _finite_timestamp(raw.get("next_run_at"))
+            if next_ts is None:
+                try:
+                    job_obj = ScheduleJob.from_dict(raw)
+                    next_ts = _finite_timestamp(job_obj.compute_next_run(now_dt))
+                except Exception:
+                    next_ts = None
+            grace_sec = max(60, int(raw.get("missed_grace_minutes") or 60) * 60)
+            tid = str(raw.get("id") or "")
+            name = str(raw.get("name") or tid)
+        else:
+            continue
+        if next_ts is None or (next_ts + grace_sec) < now_ts:
+            continue
+        targets.append({
+            "id": tid,
+            "source": "user",
+            "owner": "scheduler",
+            "name": name,
+            "next_run_at": next_ts,
+            "grace_seconds": grace_sec,
+        })
+
+    for row in plugin_jobs or []:
+        if not isinstance(row, dict) or row.get("enabled") is not True:
+            continue
+        next_ts = _finite_timestamp(row.get("next_run_at"))
+        if next_ts is None:
+            continue
+        raw_grace = row.get("grace_seconds")
+        grace_sec = (
+            max(60, int(raw_grace))
+            if type(raw_grace) in (int, float) and math.isfinite(raw_grace) and raw_grace > 0
+            else max(60, int(default_plugin_grace_seconds))
+        )
+        if (next_ts + grace_sec) < now_ts:
+            continue
+        targets.append({
+            "id": str(row.get("id") or ""),
+            "source": "plugin",
+            "owner": str(row.get("owner") or "plugin"),
+            "name": str(row.get("name") or row.get("id") or ""),
+            "next_run_at": next_ts,
+            "grace_seconds": grace_sec,
+        })
+
+    targets.sort(key=lambda t: (t["next_run_at"], t["id"]))
+    return targets
+
+
+def compute_next_wake_time(
+    targets: list[dict[str, Any]],
+    *,
+    now: float | None = None,
+    lead_seconds: int = DEFAULT_WAKE_LEAD_SECONDS,
+) -> float | None:
+    """Return the exact epoch second when Windows should wake codelet for the earliest upcoming target."""
+    now_ts = float(now if now is not None else time.time())
+    lead = max(0, int(lead_seconds))
+    upcoming = [t for t in targets if _finite_timestamp(t.get("next_run_at")) is not None and float(t["next_run_at"]) > now_ts]
+    if not upcoming:
+        return None
+    earliest_ts = min(float(t["next_run_at"]) for t in upcoming)
+    wake_ts = max(now_ts + 15.0, earliest_ts - lead)
+    return float(math.floor(wake_ts))
+
+
+def write_wake_state(
+    targets: list[dict[str, Any]],
+    next_wake_at: float | None,
+    *,
+    enabled: bool,
+    lead_seconds: int = DEFAULT_WAKE_LEAD_SECONDS,
+    path: Path | None = None,
+    now: float | None = None,
+) -> Path:
+    """Persist upcoming wake targets atomically for Electron's `--wake-check` preflight."""
+    dst = path or DEFAULT_WAKE_STATE_PATH
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "version": 1,
+        "enabled": bool(enabled),
+        "updated_at": float(now if now is not None else time.time()),
+        "lead_seconds": max(0, int(lead_seconds)),
+        "next_wake_at": float(next_wake_at) if next_wake_at is not None else None,
+        "targets": targets if enabled else [],
+    }
+    raw = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".wake-state-", suffix=".tmp", dir=str(dst.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(raw)
+        os.replace(tmp_name, dst)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return dst
+
+
+def build_windows_wake_task_xml(
+    exe_path: str,
+    wake_dt: datetime,
+    *,
+    arguments: str = "--hidden --wake-check",
+) -> str:
+    """Build a locale-independent Windows Task Scheduler XML definition for one-shot wake."""
+    start_boundary = wake_dt.strftime("%Y-%m-%dT%H:%M:%S")
+    cmd_xml = _xml_escape(str(exe_path))
+    args_xml = _xml_escape(str(arguments))
+    return (
+        '<?xml version="1.0" encoding="UTF-16"?>\n'
+        '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
+        "  <RegistrationInfo>\n"
+        "    <Description>Precise one-shot wake trigger for codelet scheduled tasks.</Description>\n"
+        "  </RegistrationInfo>\n"
+        "  <Triggers>\n"
+        "    <TimeTrigger>\n"
+        f"      <StartBoundary>{start_boundary}</StartBoundary>\n"
+        "      <Enabled>true</Enabled>\n"
+        "    </TimeTrigger>\n"
+        "  </Triggers>\n"
+        "  <Settings>\n"
+        "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n"
+        "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n"
+        "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n"
+        "    <AllowHardTerminate>true</AllowHardTerminate>\n"
+        "    <StartWhenAvailable>true</StartWhenAvailable>\n"
+        "    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\n"
+        "    <AllowStartOnDemand>true</AllowStartOnDemand>\n"
+        "    <Enabled>true</Enabled>\n"
+        "    <Hidden>false</Hidden>\n"
+        "    <RunOnlyIfIdle>false</RunOnlyIfIdle>\n"
+        "    <WakeToRun>false</WakeToRun>\n"
+        "    <ExecutionTimeLimit>PT5M</ExecutionTimeLimit>\n"
+        "    <Priority>7</Priority>\n"
+        "  </Settings>\n"
+        "  <Actions Context=\"Author\">\n"
+        "    <Exec>\n"
+        f"      <Command>{cmd_xml}</Command>\n"
+        f"      <Arguments>{args_xml}</Arguments>\n"
+        "    </Exec>\n"
+        "  </Actions>\n"
+        "</Task>\n"
+    )
+
+
+def _delete_windows_wake_task() -> bool:
+    res = subprocess.run(
+        ["schtasks", "/Delete", "/TN", WINDOWS_WAKE_TASK_NAME, "/F"],
+        capture_output=True, text=True, timeout=10,
+    )
+    return res.returncode == 0
+
+
+def sync_windows_wake_task(
+    enabled: bool,
+    exe_path: str | None = None,
+    *,
+    user_jobs: list[Any] | None = None,
+    plugin_jobs: list[dict[str, Any]] | None = None,
+    wake_state_path: Path | None = None,
+    lead_seconds: int = DEFAULT_WAKE_LEAD_SECONDS,
+    now: float | None = None,
+) -> dict[str, Any]:
     """Optional Windows Task Scheduler registration (current user, no admin required).
 
-    When enabled, registers a lightweight 5-minute trigger that launches
-    `codelet.exe --hidden` if codelet is closed (Electron's single-instance lock
-    exits immediately when already running), letting missed_grace_minutes catch
-    any due user schedules even after the app was fully closed.
+    Schedules a single one-shot wake (`codelet.exe --hidden --wake-check`) shortly before
+    the earliest upcoming enabled user or plugin schedule, and removes the OS task whenever
+    disabled or when no enabled schedules are pending.
     """
+    now_ts = float(now if now is not None else time.time())
+    effective_user_jobs = _load_user_jobs_from_disk() if (enabled and user_jobs is None) else (user_jobs or [])
+    targets = collect_upcoming_wake_targets(
+        effective_user_jobs if enabled else [],
+        plugin_jobs if enabled else [],
+        now=now_ts,
+    )
+    next_wake_at = compute_next_wake_time(targets, now=now_ts, lead_seconds=lead_seconds) if enabled else None
+
+    try:
+        write_wake_state(
+            targets,
+            next_wake_at,
+            enabled=enabled,
+            lead_seconds=lead_seconds,
+            path=wake_state_path,
+            now=now_ts,
+        )
+    except OSError:
+        pass
+
     if os.name != "nt":
         return {"ok": False, "error": "Windows Task Scheduler is only available on Windows."}
     if not enabled:
-        res = subprocess.run(
-            ["schtasks", "/Delete", "/TN", WINDOWS_WAKE_TASK_NAME, "/F"],
-            capture_output=True, text=True, timeout=10,
-        )
-        # Exit code 1 when task doesn't exist is fine on disable.
-        return {"ok": True, "removed": res.returncode == 0}
+        removed = _delete_windows_wake_task()
+        return {"ok": True, "scheduled": False, "removed": removed, "next_wake_at": None, "target_count": 0}
 
     target = (exe_path or "").strip() or os.environ.get("CODELET_DESKTOP_EXE", "").strip()
     if not target:
@@ -539,15 +770,46 @@ def sync_windows_wake_task(enabled: bool, exe_path: str | None = None) -> dict[s
     if not target or not Path(target).is_file():
         return {"ok": False, "error": "未找到 codelet.exe 安装路径，请先安装桌面版或在桌面端内开启。"}
 
-    cmd = [
-        "schtasks", "/Create",
-        "/TN", WINDOWS_WAKE_TASK_NAME,
-        "/SC", "MINUTE", "/MO", "5",
-        "/TR", f'"{target}" --hidden',
-        "/F",
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-    if res.returncode != 0:
-        err = (res.stderr or res.stdout or "schtasks failed").strip()
-        return {"ok": False, "error": err}
-    return {"ok": True, "task_name": WINDOWS_WAKE_TASK_NAME, "executable": target}
+    if next_wake_at is None:
+        removed = _delete_windows_wake_task()
+        return {
+            "ok": True,
+            "scheduled": False,
+            "removed": removed,
+            "task_name": WINDOWS_WAKE_TASK_NAME,
+            "executable": target,
+            "next_wake_at": None,
+            "target_count": 0,
+        }
+
+    wake_dt = datetime.fromtimestamp(next_wake_at)
+    xml_body = build_windows_wake_task_xml(target, wake_dt)
+    tmp_xml: str | None = None
+    try:
+        fd, tmp_xml = tempfile.mkstemp(prefix="codelet-wake-", suffix=".xml")
+        with os.fdopen(fd, "w", encoding="utf-16") as fh:
+            fh.write(xml_body)
+        cmd = [
+            "schtasks", "/Create",
+            "/TN", WINDOWS_WAKE_TASK_NAME,
+            "/XML", tmp_xml,
+            "/F",
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or "schtasks failed").strip()
+            return {"ok": False, "error": err}
+    finally:
+        if tmp_xml:
+            try:
+                os.unlink(tmp_xml)
+            except OSError:
+                pass
+    return {
+        "ok": True,
+        "scheduled": True,
+        "task_name": WINDOWS_WAKE_TASK_NAME,
+        "executable": target,
+        "next_wake_at": next_wake_at,
+        "target_count": len(targets),
+    }

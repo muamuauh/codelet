@@ -318,3 +318,97 @@ def test_web_api_schedules_and_startup_view(tmp_path: Path, monkeypatch: pytest.
     r_del = client.delete(f"/api/schedules/{jid}")
     assert r_del.status_code == 200
     assert r_del.json()["jobs"] == []
+
+
+def test_precise_windows_wake_targets_xml_and_no_empty_polling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from codelet import scheduler as sched_mod
+
+    fake_exe = tmp_path / "codelet.exe"
+    fake_exe.write_bytes(b"MZ")
+    wake_state = tmp_path / "wake_state.json"
+    calls: list[dict[str, object]] = []
+
+    def fake_run(cmd, **kwargs):
+        rec: dict[str, object] = {"cmd": list(cmd)}
+        if "/XML" in cmd:
+            xml_path = Path(cmd[cmd.index("/XML") + 1])
+            rec["xml"] = xml_path.read_text(encoding="utf-16")
+        calls.append(rec)
+
+        class _Res:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+        return _Res()
+
+    monkeypatch.setattr(sched_mod.os, "name", "nt")
+    monkeypatch.setattr(sched_mod.subprocess, "run", fake_run)
+
+    now_ts = 1_800_000_000.0
+
+    # 1. Enabled with NO user or plugin schedules -> removes stale task instead of 5-min polling
+    res_empty = sched_mod.sync_windows_wake_task(
+        True,
+        exe_path=str(fake_exe),
+        user_jobs=[],
+        plugin_jobs=[],
+        wake_state_path=wake_state,
+        now=now_ts,
+    )
+    assert res_empty["ok"] is True
+    assert res_empty["scheduled"] is False
+    assert res_empty["next_wake_at"] is None
+    assert calls[-1]["cmd"][:2] == ["schtasks", "/Delete"]
+    st_empty = json.loads(wake_state.read_text(encoding="utf-8"))
+    assert st_empty["enabled"] is True
+    assert st_empty["targets"] == []
+    assert st_empty["next_wake_at"] is None
+
+    # 2. Enabled with plugin job earlier than user job -> registers ONE-SHOT XML at earliest - 60s
+    plugin_due = now_ts + 3600.0
+    user_due = now_ts + 7200.0
+    res_plug = sched_mod.sync_windows_wake_task(
+        True,
+        exe_path=str(fake_exe),
+        user_jobs=[{
+            "id": "u1", "name": "Daily", "kind": "cron", "expr": "0 9 * * *",
+            "prompt": "hi", "enabled": True, "next_run_at": user_due, "missed_grace_minutes": 60,
+        }],
+        plugin_jobs=[
+            {"id": "plugin:quant-ops:preflight", "owner": "quant-ops", "name": "盘前预检", "enabled": True, "next_run_at": plugin_due},
+            {"id": "plugin:quant-ops:paused", "owner": "quant-ops", "name": "暂停", "enabled": False, "next_run_at": now_ts + 120.0},
+        ],
+        wake_state_path=wake_state,
+        now=now_ts,
+    )
+    assert res_plug["ok"] is True
+    assert res_plug["scheduled"] is True
+    assert res_plug["target_count"] == 2
+    assert res_plug["next_wake_at"] == plugin_due - 60.0
+    create_call = calls[-1]
+    assert create_call["cmd"][:2] == ["schtasks", "/Create"]
+    assert "/XML" in create_call["cmd"]
+    assert "MINUTE" not in create_call["cmd"]
+    xml_text = str(create_call["xml"])
+    assert "<TimeTrigger>" in xml_text
+    assert "<Arguments>--hidden --wake-check</Arguments>" in xml_text
+    assert str(fake_exe) in xml_text
+
+    st_armed = json.loads(wake_state.read_text(encoding="utf-8"))
+    assert st_armed["next_wake_at"] == plugin_due - 60.0
+    assert [t["id"] for t in st_armed["targets"]] == ["plugin:quant-ops:preflight", "u1"]
+
+    # 3. Disabling removes OS task and marks wake_state disabled
+    res_off = sched_mod.sync_windows_wake_task(
+        False,
+        exe_path=str(fake_exe),
+        wake_state_path=wake_state,
+        now=now_ts,
+    )
+    assert res_off["ok"] is True
+    assert res_off["scheduled"] is False
+    assert calls[-1]["cmd"][:2] == ["schtasks", "/Delete"]
+    st_off = json.loads(wake_state.read_text(encoding="utf-8"))
+    assert st_off["enabled"] is False
+    assert st_off["targets"] == []
+
