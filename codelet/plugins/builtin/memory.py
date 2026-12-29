@@ -72,9 +72,9 @@ _SECRET_RE = re.compile(
 )
 
 PROMPT_HEAD = (
-    "## Memory (persists across sessions · frozen snapshot for prompt cache)\n\n"
-    "Curated index of saved cross-session facts (writes persist to disk immediately and refresh on the next "
-    "session to keep KV cache intact). Call `memory(action='view', key=...)` for details, "
+    "## Memory (persists across sessions)\n\n"
+    "Curated index of saved cross-session facts (frozen snapshot: writes persist to disk immediately and "
+    "refresh on the next session to keep KV cache intact). Call `memory(action='view', key=...)` for details, "
     "`memory(action='search', query=...)` to search across memory + experience, or `session_search` for past "
     "discussions. Verify entries against current code before acting."
 )
