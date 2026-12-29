@@ -101,6 +101,10 @@
           <button id="cmd-palette-btn" class="top-btn" type="button" title="快捷指令面板 (Ctrl+K)" aria-label="Open command palette">
             <svg class="ic" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
           </button>
+          <button id="risk-tier-pill" class="top-pill risk-pill hidden" type="button" title="当前工作区风险分级与红线 — 点击管理" aria-label="工作区风险分级">
+            <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            <span id="topRiskLbl" class="sbx-lbl">高危锁定</span>
+          </button>
           <button id="sandbox-pill" class="top-pill sbx-pill sbx-on" type="button" title="沙盒保护状态 — 点击打开安全与沙盒设置" aria-label="沙盒保护状态">
             <svg class="ic sbx-ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
             <span class="sbx-dot" aria-hidden="true"></span>
@@ -360,7 +364,7 @@
                   <div id="mode-menu" class="popover popover-right hidden" role="listbox">
                     <button class="pop-item" type="button" data-mode="normal" role="option">
                       <span class="pop-ic"><svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9 12l2 2 4-4"/></svg></span>
-                      <span class="pop-text"><b>normal</b><small>Diff approval on edits; safe commands auto-run</small></span>
+                      <span class="pop-text"><b>normal</b><small>Auto-allow safe commands &amp; sandboxed workspace edits; confirm risky actions</small></span>
                       <svg class="ic pop-check" viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>
                     </button>
                     <button class="pop-item" type="button" data-mode="ask" role="option">
@@ -1134,6 +1138,10 @@
                   </select>
                 </div>
               </div>
+              <label class="st-check" style="margin-top:8px;">
+                <input id="st-sbx-auto-allow" type="checkbox" checked />
+                <span>普通工作区沙盒内免逐条 Diff 审批（NORMAL 模式下仅放行工作区内编辑；高危工作区与越界操作不受影响）</span>
+              </label>
               <details class="st-sub-details">
                 <summary class="st-sub-sum">高级选项（执行后端、白名单域名与额外可写目录）</summary>
                 <div class="st-field" style="margin-top:10px;">
@@ -1254,7 +1262,21 @@
                 <span>当前工作区覆盖轮廓</span>
               </summary>
               <div class="st-sec-body">
-                <div class="st-hint">仅对当前工作区生效：覆写专属 Python 路径、验收命令、沙盒模式、工具集预设与 AI 审批上限。</div>
+                <div class="st-hint">仅对当前工作区生效：选择风险分级即可自动联动模式上限、AI 审批与实盘红线；更多细粒度规则（<code>confirm_patterns</code> / <code>denied_patterns</code>）可直接写入项目 <code>.codelet/settings.json</code> 自动生效。</div>
+                <div class="st-row">
+                  <label class="st-field">
+                    <span class="st-lbl">工作区风险分级</span>
+                    <select id="st-wsp-risk-tier" class="st-input">
+                      <option value="standard">普通研发 (standard · 沙盒内丝滑)</option>
+                      <option value="elevated">受控项目 (elevated · 禁 AUTO，push 必审)</option>
+                      <option value="high-stakes">高危锁定 (high-stakes · 上限 ASK，禁 AI 放行与实盘红线)</option>
+                    </select>
+                  </label>
+                  <label class="st-field">
+                    <span class="st-lbl">受保护路径（全模式禁止修改，逗号分隔）</span>
+                    <input id="st-wsp-protected-paths" class="st-input mono" type="text" placeholder="例如：configs/risk_limits.yaml, deploy/prod/*" />
+                  </label>
+                </div>
                 <div class="st-row">
                   <label class="st-field">
                     <span class="st-lbl">专属 Python 路径（可选）</span>
@@ -1276,18 +1298,6 @@
                     </select>
                   </label>
                   <label class="st-field">
-                    <span class="st-lbl">AI 审批官权限上限</span>
-                    <select id="st-wsp-sv-cap" class="st-input">
-                      <option value="">跟随全局设置</option>
-                      <option value="off">禁止 AI 自动审批（严格人工）</option>
-                      <option value="conservative">仅保守档 (conservative)</option>
-                      <option value="balanced">最高平衡档 (balanced)</option>
-                      <option value="autonomous">允许高自主档 (autonomous)</option>
-                    </select>
-                  </label>
-                </div>
-                <div class="st-row">
-                  <label class="st-field">
                     <span class="st-lbl">工具集预设（精简前缀 Token）</span>
                     <select id="st-wsp-tool-preset" class="st-input">
                       <option value="">默认（按工具列表配置）</option>
@@ -1296,6 +1306,8 @@
                       <option value="read-only">只读审计（仅只读检索与分析工具）</option>
                     </select>
                   </label>
+                </div>
+                <div class="st-row">
                   <label class="st-field">
                     <span class="st-lbl">额外放行域名（逗号或换行分隔）</span>
                     <input id="st-wsp-domains" class="st-input mono" type="text" placeholder="例如：api.example.com, data.local.org" />

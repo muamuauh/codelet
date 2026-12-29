@@ -5766,6 +5766,40 @@ $("cmd-input").addEventListener("keydown", (e) => {
 });
 
 // ---------- mode & model UI ----------
+const _PERM_MODE_ORDER = { plan: 0, ask: 1, normal: 2, auto: 3 };
+let activeRiskTier = "standard";
+let activePermissionCap = "";
+
+function updateRiskTierUI(tier, cap) {
+  activeRiskTier = (tier && ["standard", "elevated", "high-stakes"].includes(tier)) ? tier : "standard";
+  activePermissionCap = (cap && Object.prototype.hasOwnProperty.call(_PERM_MODE_ORDER, cap)) ? cap : "";
+  const pill = $("risk-tier-pill");
+  const lbl = $("topRiskLbl");
+  if (pill) {
+    pill.classList.toggle("hidden", activeRiskTier === "standard");
+    pill.classList.toggle("risk-elevated", activeRiskTier === "elevated");
+    pill.classList.toggle("risk-high-stakes", activeRiskTier === "high-stakes");
+    if (lbl) {
+      lbl.textContent = activeRiskTier === "high-stakes"
+        ? (currentLang === "en" ? "High-Stakes" : "高危锁定")
+        : (currentLang === "en" ? "Elevated" : "受控项目");
+    }
+    const capTxt = activePermissionCap ? activePermissionCap.toUpperCase() : "AUTO";
+    pill.title = activeRiskTier === "high-stakes"
+      ? `高危锁定工作区（最高权限模式：${capTxt}，禁 AI 自动放行，点击配置红线）`
+      : `受控工作区（最高权限模式：${capTxt}，点击配置）`;
+  }
+  const capRank = activePermissionCap ? _PERM_MODE_ORDER[activePermissionCap] : 99;
+  document.querySelectorAll("#mode-menu .pop-item").forEach((b) => {
+    const m = b.dataset.mode || "";
+    const rank = Object.prototype.hasOwnProperty.call(_PERM_MODE_ORDER, m) ? _PERM_MODE_ORDER[m] : 0;
+    const capped = rank > capRank;
+    b.disabled = capped;
+    b.classList.toggle("is-capped", capped);
+    b.title = capped ? `当前工作区上限为 ${activePermissionCap.toUpperCase()}（在 设置 → 安全与联网 → 工作区覆盖 中调整）` : "";
+  });
+}
+
 function updateModeUI(mode) {
   if (!MODE_ICONS[mode]) return;
   activeMode = mode;
@@ -5814,6 +5848,9 @@ function onProfile(ev) {
     if ($("user-avatar")) $("user-avatar").textContent = (ev.user[0] || "?").toUpperCase();
   }
   if (ev.mode) updateModeUI(ev.mode);
+  if (ev.risk_tier !== undefined || ev.permission_mode_cap !== undefined) {
+    updateRiskTierUI(ev.risk_tier, ev.permission_mode_cap);
+  }
   if (ev.reasoning_effort) updateEffortUI(ev.reasoning_effort);
   if (ev.sandbox) updateSandboxUI(ev.sandbox);
   if (ev.model) activeModel = ev.model;
@@ -6077,6 +6114,9 @@ function onWorkspace(ev) {
   const name = ev.name || ev.cwd;
   $("ws-name").textContent = name;
   $("ws-chip").title = ev.cwd;
+  if (ev.risk_tier !== undefined || ev.permission_mode_cap !== undefined) {
+    updateRiskTierUI(ev.risk_tier, ev.permission_mode_cap);
+  }
   if (ev.ui_state) {
     applyWorkspaceUiState(ev.ui_state);
     loadSessions();
@@ -10063,6 +10103,7 @@ function populateSandboxSection(sbx) {
   _setSbxModeButtons(sbx.mode || "workspace-write");
   if ($("st-sbx-backend")) $("st-sbx-backend").value = sbx.backend || "auto";
   if ($("st-sbx-network")) $("st-sbx-network").value = sbx.network || "allowlist";
+  if ($("st-sbx-auto-allow")) $("st-sbx-auto-allow").checked = sbx.auto_allow_in_sandbox !== false;
   if ($("st-sbx-mem")) $("st-sbx-mem").value = sbx.memory_limit_mb ?? 4096;
   if ($("st-sbx-procs")) $("st-sbx-procs").value = sbx.max_processes ?? 64;
   if ($("st-sbx-domains")) $("st-sbx-domains").value = (sbx.allowed_domains || []).join("\n");
@@ -10085,6 +10126,7 @@ function _readSandboxFormPayload() {
     mode: _sbxFormMode,
     backend: $("st-sbx-backend")?.value || "auto",
     network: $("st-sbx-network")?.value || "allowlist",
+    auto_allow_in_sandbox: $("st-sbx-auto-allow") ? Boolean($("st-sbx-auto-allow").checked) : (sbxPrev.auto_allow_in_sandbox !== false),
     memory_limit_mb: $("st-sbx-mem") ? Number($("st-sbx-mem").value || 4096) : (sbxPrev.memory_limit_mb ?? 4096),
     max_processes: $("st-sbx-procs") ? Number($("st-sbx-procs").value || 64) : (sbxPrev.max_processes ?? 64),
     allowed_domains: splitLines("st-sbx-domains"),
@@ -10094,6 +10136,15 @@ function _readSandboxFormPayload() {
 
 document.querySelectorAll("#st-sbx-mode-seg .st-seg-btn").forEach((btn) => {
   btn.addEventListener("click", () => _setSbxModeButtons(btn.dataset.sbxMode));
+});
+
+$("risk-tier-pill")?.addEventListener("click", async () => {
+  await openSettingsModal("security");
+  const sec = document.querySelector('[data-st-sec="ws-profile"]');
+  if (sec) {
+    sec.open = true;
+    sec.scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth", block: "start" });
+  }
 });
 
 $("sandbox-pill")?.addEventListener("click", async () => {
@@ -11359,14 +11410,7 @@ $("st-sec-save")?.addEventListener("click", async () => {
       const wspRes = await (await workspaceFetch("/api/workspace/profile", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          python_path: ($("st-wsp-python")?.value || "").trim(),
-          verify_command: ($("st-wsp-verify")?.value || "").trim(),
-          sandbox_mode: $("st-wsp-sbx")?.value || "",
-          supervisor_level_cap: $("st-wsp-sv-cap")?.value || "",
-          tool_preset: $("st-wsp-tool-preset")?.value || "",
-          extra_allowed_domains: ($("st-wsp-domains")?.value || "").trim(),
-        }),
+        body: JSON.stringify(_readWorkspaceProfilePayload()),
       })).json();
       if (!wspRes || !wspRes.ok) {
         errors.push("工作区覆盖: " + ((wspRes && wspRes.error) || "保存失败"));
@@ -15053,7 +15097,25 @@ document.addEventListener("click", (e) => {
   }
 });
 
-// Per-workspace Safety & Runtime Profile in General Settings
+// Per-workspace Safety & Runtime Profile in Security Settings
+function _readWorkspaceProfilePayload() {
+  const payload = {
+    python_path: ($("st-wsp-python")?.value || "").trim(),
+    verify_command: ($("st-wsp-verify")?.value || "").trim(),
+    sandbox_mode: $("st-wsp-sbx")?.value || "",
+    tool_preset: $("st-wsp-tool-preset")?.value || "",
+    extra_allowed_domains: ($("st-wsp-domains")?.value || "").trim(),
+    risk_tier: $("st-wsp-risk-tier")?.value || "standard",
+    protected_paths: ($("st-wsp-protected-paths")?.value || "").trim(),
+  };
+  if ($("st-wsp-sv-cap")) payload.supervisor_level_cap = $("st-wsp-sv-cap").value || "";
+  if ($("st-wsp-perm-cap")) payload.permission_mode_cap = $("st-wsp-perm-cap").value || "";
+  if ($("st-wsp-confirm-patterns")) payload.confirm_patterns = ($("st-wsp-confirm-patterns").value || "").trim();
+  if ($("st-wsp-denied-patterns")) payload.denied_patterns = ($("st-wsp-denied-patterns").value || "").trim();
+  if ($("st-wsp-trusted")) payload.trusted = Boolean($("st-wsp-trusted").checked);
+  return payload;
+}
+
 async function loadWorkspaceProfileSettings() {
   try {
     const r = await (await workspaceFetch("/api/workspace/profile")).json();
@@ -15065,6 +15127,12 @@ async function loadWorkspaceProfileSettings() {
     if ($("st-wsp-sv-cap")) $("st-wsp-sv-cap").value = p.supervisor_level_cap || "";
     if ($("st-wsp-tool-preset")) $("st-wsp-tool-preset").value = p.tool_preset || "";
     if ($("st-wsp-domains")) $("st-wsp-domains").value = Array.isArray(p.extra_allowed_domains) ? p.extra_allowed_domains.join(", ") : "";
+    if ($("st-wsp-risk-tier")) $("st-wsp-risk-tier").value = p.risk_tier || "standard";
+    if ($("st-wsp-perm-cap")) $("st-wsp-perm-cap").value = p.permission_mode_cap || "";
+    if ($("st-wsp-protected-paths")) $("st-wsp-protected-paths").value = Array.isArray(p.protected_paths) ? p.protected_paths.join(", ") : "";
+    if ($("st-wsp-confirm-patterns")) $("st-wsp-confirm-patterns").value = Array.isArray(p.confirm_patterns) ? p.confirm_patterns.join(", ") : "";
+    if ($("st-wsp-denied-patterns")) $("st-wsp-denied-patterns").value = Array.isArray(p.denied_patterns) ? p.denied_patterns.join(", ") : "";
+    if ($("st-wsp-trusted")) $("st-wsp-trusted").checked = Boolean(p.trusted);
   } catch (_) {}
 }
 $("st-wsp-save")?.addEventListener("click", async () => {
@@ -15074,14 +15142,7 @@ $("st-wsp-save")?.addEventListener("click", async () => {
     const r = await (await workspaceFetch("/api/workspace/profile", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        python_path: ($("st-wsp-python")?.value || "").trim(),
-        verify_command: ($("st-wsp-verify")?.value || "").trim(),
-        sandbox_mode: $("st-wsp-sbx")?.value || "",
-        supervisor_level_cap: $("st-wsp-sv-cap")?.value || "",
-        tool_preset: $("st-wsp-tool-preset")?.value || "",
-        extra_allowed_domains: ($("st-wsp-domains")?.value || "").trim(),
-      }),
+      body: JSON.stringify(_readWorkspaceProfilePayload()),
     })).json();
     if (fb) fb.textContent = r.ok ? "✓ 已保存并立即应用于当前工作区" : ("✕ " + (r.error || "保存失败"));
   } catch (err) {

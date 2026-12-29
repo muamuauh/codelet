@@ -640,7 +640,14 @@ class Connection:
         ws_state = _load_workspace_state(self.workspace)
         global_defaults = _load_workspace_state("__defaults__")
         self._ws_ui_state = dict(ws_state.get("ui") or {})
-        plugins_cfg = self.settings.setdefault("plugins", {})
+        ws_prof = ws_state.get("profile") if isinstance(ws_state.get("profile"), dict) else {}
+        from ..settings import merge_project_settings
+        effective_settings = merge_project_settings(
+            self.settings,
+            project_dir=self.workspace,
+            trust_project=bool(ws_prof.get("trusted", False)),
+        )
+        plugins_cfg = effective_settings.setdefault("plugins", {})
         plugins_cfg["enabled"] = _resolve_plugins_enabled(
             ws_state,
             self._base_plugins_enabled,
@@ -683,7 +690,7 @@ class Connection:
 
         ns = SimpleNamespace(profile=None, provider=None, model=resolved_model, base_url=None,
                              api_key=None, mode=resolved_mode, effort=resolved_effort, max_turns=None, no_stream=False)
-        config = _build_config(ns, self.settings)
+        config = _build_config(ns, effective_settings)
         # Restore persisted Cockpit context window override (0 = Auto).
         raw_ctx_ov = ws_state.get("context_window_override")
         if raw_ctx_ov is None:
@@ -720,6 +727,7 @@ class Connection:
         if self._on_persist_domains is not None:
             self.agent._on_persist_sandbox_domains = self._on_persist_domains
         self._apply_workspace_profile(self.agent, ws_state.get("profile"))
+        self.mode = self.agent.config.permission_mode.value
         self._wire_plugin_host(self.agent)
         self._apply_workspace_tool_preset(self.agent, ws_state.get("profile"))
         for tname in ws_state.get("disabled_tools") or []:
@@ -739,9 +747,12 @@ class Connection:
     @staticmethod
     def _apply_workspace_profile(agent: AgentLoop, raw_prof: Any) -> None:
         """Apply per-workspace safety & runtime profile overrides (Python path,
-        verify command, sandbox mode, extra allowed domains, supervisor cap)."""
+        verify command, sandbox mode, extra allowed domains, supervisor cap,
+        risk tier, permission mode cap, protected paths, and confirm/deny rules)."""
         if not isinstance(raw_prof, dict):
             return
+        from ..config import PERMISSION_MODE_ORDER, clamp_permission_mode, normalize_risk_tier
+
         py_path = str(raw_prof.get("python_path") or "").strip()
         if py_path:
             agent._workspace_python_path = py_path
@@ -757,6 +768,23 @@ class Connection:
                 ds = str(d or "").strip().lower()
                 if ds and ds not in agent.config.sandbox.allowed_domains:
                     agent.config.sandbox.allowed_domains.append(ds)
+        risk_tier_raw = str(raw_prof.get("risk_tier") or "").strip().lower()
+        if risk_tier_raw:
+            agent.config.risk_tier = normalize_risk_tier(risk_tier_raw)
+        cap_raw = str(raw_prof.get("permission_mode_cap") or "").strip().lower()
+        if cap_raw in PERMISSION_MODE_ORDER:
+            agent.config.permission_mode_cap = cap_raw
+        elif "permission_mode_cap" in raw_prof and not cap_raw:
+            agent.config.permission_mode_cap = ""
+        for list_field in ("protected_paths", "confirm_patterns", "denied_patterns"):
+            raw_list = raw_prof.get(list_field)
+            if isinstance(raw_list, list):
+                target = getattr(agent.config, list_field, None)
+                if isinstance(target, list):
+                    for item in raw_list:
+                        s = str(item or "").strip()
+                        if s and s not in target:
+                            target.append(s)
         sv_cap = str(raw_prof.get("supervisor_level_cap") or "").strip().lower()
         if sv_cap == "aggressive":
             sv_cap = "autonomous"
@@ -769,6 +797,15 @@ class Connection:
                 agent.config.autonomy.supervisor_enabled = False
             elif order.get(cur_lvl, 2) > order[sv_cap]:
                 agent.config.autonomy.supervisor_level = sv_cap
+        if normalize_risk_tier(agent.config.risk_tier) == "high-stakes" and getattr(agent.config, "autonomy", None) is not None:
+            agent.config.autonomy.supervisor_enabled = False
+        clamped, _ = clamp_permission_mode(
+            agent.config.permission_mode,
+            agent.config.risk_tier,
+            agent.config.permission_mode_cap,
+        )
+        if clamped != agent.config.permission_mode:
+            agent.set_permission_mode(clamped)
 
     _CODING_MINIMAL_TOOLS = frozenset({
         "read_file", "write_file", "edit_file", "glob", "grep", "bash",
@@ -2705,13 +2742,31 @@ class Connection:
     def _set_mode(self, mode: str) -> None:
         mode = (mode or "").strip().lower()
         if mode in ("normal", "ask", "auto", "plan"):
-            self.mode = mode
-            self.agent.set_permission_mode(PermissionMode(mode))
+            from ..config import clamp_permission_mode, effective_permission_cap
+            clamped, was_clamped = clamp_permission_mode(
+                mode,
+                getattr(self.agent.config, "risk_tier", "standard"),
+                getattr(self.agent.config, "permission_mode_cap", ""),
+            )
+            eff_mode = clamped.value
+            if was_clamped:
+                cap = effective_permission_cap(
+                    getattr(self.agent.config, "risk_tier", "standard"),
+                    getattr(self.agent.config, "permission_mode_cap", ""),
+                )
+                self.sink.notice(
+                    f"🔒 当前工作区受安全上限保护（risk_tier={self.agent.config.risk_tier}），"
+                    f"禁止切换到 {mode.upper()}，已保持 {cap.upper()} 模式",
+                    level="warn",
+                )
+            self.mode = eff_mode
+            self.agent.set_permission_mode(clamped)
             if self.managed is not None:
-                self.managed.mode = mode
+                self.managed.mode = eff_mode
                 self.managed.manager.changed()
-            _save_workspace_state(self.workspace, {"mode": mode})
-            _save_workspace_state("__defaults__", {"mode": mode})
+            _save_workspace_state(self.workspace, {"mode": eff_mode})
+            if not was_clamped:
+                _save_workspace_state("__defaults__", {"mode": eff_mode})
             self.send({"type": "profile", **self._profile_data()})
             self.send({"type": "cockpit", **self._cockpit_snapshot()})
 
@@ -3563,9 +3618,14 @@ class Connection:
             ttl_seconds=self.catalog.ttl_seconds,
             profile_models=_active_profile_models(self.settings, c.profile_name),
         )
+        from ..config import effective_permission_cap, normalize_risk_tier
+        rt = normalize_risk_tier(getattr(c, "risk_tier", "standard"))
+        cap = effective_permission_cap(rt, getattr(c, "permission_mode_cap", ""))
         return {
             "profile": c.profile_name, "provider": c.provider.value, "model": c.model,
             "base_url": c.base_url or "", "mode": c.permission_mode.value,
+            "risk_tier": rt,
+            "permission_mode_cap": cap,
             "reasoning_effort": c.reasoning_effort,
             "api_key_configured": bool(c.api_key),
             "models": model_ids, "model_catalog": model_catalog,
@@ -3578,12 +3638,17 @@ class Connection:
         }
 
     def _workspace_data(self) -> dict[str, Any]:
+        from ..config import effective_permission_cap, normalize_risk_tier
+        rt = normalize_risk_tier(getattr(self.agent.config, "risk_tier", "standard"))
+        cap = effective_permission_cap(rt, getattr(self.agent.config, "permission_mode_cap", ""))
         return {
             "cwd": self.workspace,
             "connection_id": self.connection_id,
             "fresh": not self.busy and not self.managed and not self.agent.context.messages,
             "session_id": self.store.id if self.store else "",
             "name": os.path.basename(self.workspace) or self.workspace,
+            "risk_tier": rt,
+            "permission_mode_cap": cap,
             "ui_state": dict(self._ws_ui_state),
         }
 
@@ -4583,7 +4648,7 @@ def create_app(
         user_raw = _read_user_settings_raw()
         prev = SandboxConfig.from_dict(user_raw.get("sandbox")).to_dict()
         merged = dict(prev)
-        for k in ("mode", "backend", "network", "allowed_domains", "extra_writable_dirs",
+        for k in ("mode", "backend", "network", "auto_allow_in_sandbox", "allowed_domains", "extra_writable_dirs",
                   "extra_readable_dirs", "allow_sensitive_paths", "env_passthrough",
                   "memory_limit_mb", "max_processes", "docker_image", "wsl_distro"):
             if k in body and body[k] is not None:
@@ -4773,38 +4838,67 @@ def create_app(
     async def api_save_workspace_profile(request: Request) -> dict[str, Any]:
         body = await request.json()
         ws = _resolve_api_workspace(request, str(body.get("workspace") or ""))
-        raw_doms = body.get("extra_allowed_domains")
-        if isinstance(raw_doms, str):
-            doms = [x.strip().lower() for x in re.split(r"[\s,;]+", raw_doms) if x.strip()]
-        elif isinstance(raw_doms, list):
-            doms = [str(x).strip().lower() for x in raw_doms if str(x).strip()]
+        prev_st = _load_workspace_state(ws)
+        prev_prof = prev_st.get("profile") if isinstance(prev_st.get("profile"), dict) else {}
+        if "extra_allowed_domains" in body:
+            raw_doms = body.get("extra_allowed_domains")
+            if isinstance(raw_doms, str):
+                doms = [x.strip().lower() for x in re.split(r"[\s,;]+", raw_doms) if x.strip()]
+            elif isinstance(raw_doms, list):
+                doms = [str(x).strip().lower() for x in raw_doms if str(x).strip()]
+            else:
+                doms = []
         else:
-            doms = []
-        sbx_mode = str(body.get("sandbox_mode") or "").strip().lower()
+            doms = list(prev_prof.get("extra_allowed_domains") or [])
+        sbx_mode = str(body.get("sandbox_mode") if "sandbox_mode" in body else prev_prof.get("sandbox_mode") or "").strip().lower()
         if sbx_mode not in ("", "workspace-write", "read-only", "off"):
             sbx_mode = ""
-        sv_cap = str(body.get("supervisor_level_cap") or "").strip().lower()
+        sv_cap = str(body.get("supervisor_level_cap") if "supervisor_level_cap" in body else prev_prof.get("supervisor_level_cap") or "").strip().lower()
         if sv_cap == "aggressive":
             sv_cap = "autonomous"
         if sv_cap not in ("", "off", "conservative", "balanced", "autonomous"):
             sv_cap = ""
-        tool_preset = str(body.get("tool_preset") or "").strip().lower()
+        tool_preset = str(body.get("tool_preset") if "tool_preset" in body else prev_prof.get("tool_preset") or "").strip().lower()
         if tool_preset not in ("", "full", "coding-minimal", "read-only"):
             tool_preset = ""
+
+        def _parse_lines_or_list(raw_val: Any) -> list[str]:
+            if isinstance(raw_val, str):
+                return [x.strip() for x in re.split(r"[\r\n,]+", raw_val) if x.strip()]
+            if isinstance(raw_val, list):
+                return [str(x).strip() for x in raw_val if str(x).strip()]
+            return []
+
+        from ..config import PERMISSION_MODE_ORDER, RISK_TIERS
+        risk_tier = str(body.get("risk_tier") if "risk_tier" in body else prev_prof.get("risk_tier") or "").strip().lower()
+        if risk_tier not in ("", *RISK_TIERS):
+            risk_tier = ""
+        perm_cap = str(body.get("permission_mode_cap") if "permission_mode_cap" in body else prev_prof.get("permission_mode_cap") or "").strip().lower()
+        if perm_cap not in ("", *PERMISSION_MODE_ORDER):
+            perm_cap = ""
         prof = {
-            "python_path": str(body.get("python_path") or "").strip(),
-            "verify_command": str(body.get("verify_command") or "").strip(),
+            "python_path": str(body.get("python_path") if "python_path" in body else prev_prof.get("python_path") or "").strip(),
+            "verify_command": str(body.get("verify_command") if "verify_command" in body else prev_prof.get("verify_command") or "").strip(),
             "sandbox_mode": sbx_mode,
             "extra_allowed_domains": doms,
             "supervisor_level_cap": sv_cap,
             "tool_preset": tool_preset,
+            "risk_tier": risk_tier,
+            "permission_mode_cap": perm_cap,
+            "protected_paths": _parse_lines_or_list(body["protected_paths"]) if "protected_paths" in body else list(prev_prof.get("protected_paths") or []),
+            "confirm_patterns": _parse_lines_or_list(body["confirm_patterns"]) if "confirm_patterns" in body else list(prev_prof.get("confirm_patterns") or []),
+            "denied_patterns": _parse_lines_or_list(body["denied_patterns"]) if "denied_patterns" in body else list(prev_prof.get("denied_patterns") or []),
+            "trusted": bool(body["trusted"]) if "trusted" in body else bool(prev_prof.get("trusted", False)),
         }
         _save_workspace_state(ws, {"profile": prof})
         norm_ws = os.path.normcase(str(Path(ws).expanduser().resolve()))
         for c in list(connections):
             if os.path.normcase(str(Path(c.workspace).expanduser().resolve())) == norm_ws:
                 c._apply_workspace_profile(c.agent, prof)
+                c.mode = c.agent.config.permission_mode.value
                 c._apply_workspace_tool_preset(c.agent, prof)
+                c.send({"type": "workspace", **c._workspace_data()})
+                c.send({"type": "profile", **c._profile_data()})
                 c.send({"type": "sandbox_status", **c._sandbox_status_data()})
                 c.send({"type": "tools", "tools": c.agent.tools_state()})
         return {"ok": True, "workspace": ws, "profile": prof}
