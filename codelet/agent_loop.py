@@ -23,6 +23,7 @@ Public API:
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import contextlib
 import contextvars
 import hashlib
@@ -445,6 +446,10 @@ class AgentLoop:
         self.decision_client: Any = None
         # Duplicate read_file dedup cache: (resolved_path, offset, limit) -> (mtime_ns, size, call ID, digest)
         self._read_file_cache: dict[tuple[str, int, int], tuple[int, int, str, bytes]] = {}
+        # SubAgent P1 runtime state: resumable LRU session cache + parallel shared-workspace write guard
+        self._subagent_sessions: OrderedDict[str, Any] = OrderedDict()
+        self._subagent_write_locks: dict[str, asyncio.Lock] = {}
+        self._subagent_file_owners: dict[str, tuple[str, str]] = {}
         # Autonomy & Proactivity runtimes (all gated by self.config.autonomy toggles)
         self.autonomy_audit = AutonomyAuditLog()
         self.approval_memory = ApprovalMemory()
@@ -523,6 +528,11 @@ class AgentLoop:
         """Synchronous wrapper for REPL use."""
         return asyncio.run(self.run_async(user_message))
 
+    def cleanup_subagent_worktrees(self) -> int:
+        """Remove any tracked temporary git worktrees owned by cached subagents."""
+        from .subagent.runner import cleanup_saved_subagents
+        return cleanup_saved_subagents(self._subagent_sessions)
+
     async def run_async(
         self,
         user_message: str,
@@ -533,6 +543,8 @@ class AgentLoop:
     ) -> str:
         """Run one user turn inside this agent's workspace (see `_run_turn`)."""
         from .plugins.runtime import use_turn_context
+        if not self._is_subagent:
+            self._subagent_file_owners.clear()
         report = self.report = TurnReport(self)
         self.last_checkpoint = None
         status = "error"

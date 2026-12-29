@@ -8,7 +8,7 @@ from typing import Any, Awaitable, Callable
 
 from . import workspace as _ws
 from .llm.base import ToolCall
-from .subagent.runner import normalize_agent_type
+from .subagent.runner import infer_agent_type
 
 Result = dict[str, Any]
 
@@ -49,8 +49,15 @@ def _is_barrier_call(call: ToolCall) -> bool:
     if call.name == "bash":
         return True
     if call.name == "task":
-        agent_type = (call.input or {}).get("agent_type")
-        return normalize_agent_type(agent_type) != "explore"
+        inp = call.input or {}
+        if str(inp.get("isolation") or "").strip().lower() == "worktree":
+            return False
+        return infer_agent_type(
+            inp.get("agent_type"),
+            description=str(inp.get("description") or ""),
+            prompt=str(inp.get("prompt") or ""),
+            allowed_tools=inp.get("allowed_tools") if isinstance(inp.get("allowed_tools"), list) else None,
+        ) != "explore"
     return False
 
 

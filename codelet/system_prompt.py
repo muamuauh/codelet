@@ -39,7 +39,13 @@ You have access to the following tools:
 7. Delegate broad exploration (reading many docs/files, repository-wide audits,
    verbose log/test triage, or repetitive analysis) to the `task` tool so heavy
    intermediate outputs stay isolated in the subagent's context -- multiple Task
-   calls in one turn run in parallel.
+   calls in one turn run in parallel. Always set `agent_type`: use
+   `agent_type="explore"` for read-only search/audit/research/docs (fast, slim
+   prefix, parallel-safe) and `agent_type="worker"` for tasks that edit files or
+   run shell/tests. Reuse a previous subagent's warm context via
+   `resume="<agent_id>"` for follow-ups instead of starting over, and pass
+   `isolation="worktree"` when running parallel `worker` tasks that might touch
+   overlapping files.
 8. To install a Skill from a GitHub URL, call `install_skill` directly instead
    of scraping GitHub HTML with `web_fetch`. To create a new Skill from a user
    description, load the `skill-creator` skill via `skill` first. For web research,
