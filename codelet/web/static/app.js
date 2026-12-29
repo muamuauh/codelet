@@ -296,8 +296,8 @@ const I18N = {
     "plan.edit": "编辑",
     "plan.delete": "删除",
     "plan.open_side": "在右侧查看",
-    "plan.pane_empty_title": "暂无已保存的计划",
-    "plan.pane_empty_desc": "在 Plan 模式下生成的实施计划会自动保存为 Markdown 文件并固定在这里，随时可查阅、切换版本或导出。",
+    "plan.pane_empty_title": "暂无计划或产物",
+    "plan.pane_empty_desc": "实施计划、调研报告（.md）、生成网页（.html）、图表（.svg/.png）与数据表（.csv）都会自动汇总在这里预览；也可点击对话或代码改动中的文件直接打开。",
     "plan.pane_enter_mode": "切换到 Plan 模式",
     "plan.pane_draft": "草稿",
     "plan.pane_approved": "已批准",
@@ -513,8 +513,8 @@ const I18N = {
     "plan.edit": "Edit",
     "plan.delete": "Delete",
     "plan.open_side": "View in sidebar",
-    "plan.pane_empty_title": "No saved plan yet",
-    "plan.pane_empty_desc": "Plans generated in Plan mode are automatically saved as Markdown files and pinned here for quick viewing, version switching, or export.",
+    "plan.pane_empty_title": "No plans or artifacts yet",
+    "plan.pane_empty_desc": "Plans, research reports (.md), generated webpages (.html), diagrams (.svg/.png), and tables (.csv) appear here automatically. Click any previewable file in chat or Changes to open it.",
     "plan.pane_enter_mode": "Switch to Plan mode",
     "plan.pane_draft": "Draft",
     "plan.pane_approved": "Approved",
@@ -2241,7 +2241,7 @@ const _LIVE_STREAM_TYPES = new Set([
   "text_delta", "stream_end", "text_block", "reasoning_delta",
   "tool_start", "tool_result", "subagent_progress", "phase", "turn_done", "turn_cancelled",
   "turn_policy", "mode_changed", "plan_approval_request", "plan_approval_resolved",
-  "checkpoint", "external_prompt", "plan", "error",
+  "checkpoint", "external_prompt", "plan", "artifacts", "error",
 ]);
 
 // ---------- incoming WS frames ----------
@@ -2283,11 +2283,15 @@ function render(ev) {
       setBusy(false);
       if (Array.isArray(ev.running_sessions)) syncRunningSessions(ev.running_sessions);
       if (typeof resetPlanReviewState === "function") resetPlanReviewState();
+      sessionArtifacts = [];
+      selectedArtifactId = null;
+      _loadedArtifactData = null;
       if (typeof renderPlanPane === "function") renderPlanPane(ev.plan || null);
       if (typeof renderQueueTray === "function") renderQueueTray();
       toggleEmpty(); highlight(); renderCockpitToolbar();
       return;
     case "plan": return onPlanFrame(ev);
+    case "artifacts": return onArtifactsFrame(ev);
     case "message_rejected":
     case "message_ack": {
       const item = delivery.settle(ev);
@@ -3120,7 +3124,7 @@ const BUILTIN_INSPECTOR_TABS = [
     svg: '<svg viewBox="0 0 24 24"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg>',
   },
   {
-    id: "plan", group: "workspace", label: "Plan", labelZh: "实施计划",
+    id: "plan", group: "workspace", label: "Artifacts", labelZh: "产物",
     svg: '<svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="9" y1="13" x2="15" y2="13"/><line x1="9" y1="17" x2="13" y2="17"/></svg>',
   },
   {
@@ -3137,7 +3141,7 @@ const BUILTIN_INSPECTOR_TABS = [
   },
 ];
 const _PLUGIN_PANEL_SVG = '<svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>';
-const _inspectorBadges = { changes: 0, schedules: 0, planStatus: "" };
+const _inspectorBadges = { changes: 0, schedules: 0, planStatus: "", artifacts: 0 };
 let openInspectorTabs = ["changes", "plan", "btw", "cockpit", "schedules"];
 let autoOpenInspectorEnabled = (() => {
   try { return localStorage.getItem("codelet_insp_auto_open") !== "0"; } catch (_) { return true; }
@@ -3185,8 +3189,10 @@ function _inspectorTabMeta(tab) {
 function _inspectorBadgeText(tab) {
   if (tab === "changes" && _inspectorBadges.changes > 0) return String(_inspectorBadges.changes);
   if (tab === "schedules" && _inspectorBadges.schedules > 0) return String(_inspectorBadges.schedules);
-  if (tab === "plan" && _inspectorBadges.planStatus) {
-    return _inspectorBadges.planStatus === "draft" ? (currentLang === "en" ? "Draft" : "草稿") : "";
+  if (tab === "plan") {
+    if (_inspectorBadges.planStatus === "draft") return currentLang === "en" ? "Draft" : "草稿";
+    if (_inspectorBadges.artifacts > 0) return String(_inspectorBadges.artifacts);
+    return "";
   }
   return "";
 }
@@ -5548,6 +5554,16 @@ async function loadGitChanges() {
     const li = el("li", "git-file" + (f.path === activeDiffPath ? " active" : ""));
     li.appendChild(el("span", `gf-code ${f.status}`, f.code));
     li.appendChild(el("span", "gf-path", f.path));
+    if (typeof isPreviewableArtifactPath === "function" && isPreviewableArtifactPath(f.path)) {
+      const prevBtn = el("button", "gf-prev-btn", currentLang === "en" ? "Preview" : "预览");
+      prevBtn.type = "button";
+      prevBtn.title = currentLang === "en" ? "Open in Artifacts preview" : "在产物栏中预览";
+      prevBtn.onclick = (e) => {
+        e.stopPropagation();
+        openFileArtifact(f.path, { pin: true, wake: true });
+      };
+      li.appendChild(prevBtn);
+    }
     const stat = el("span", "gf-stat");
     if (f.added) stat.appendChild(el("span", "gf-add", `+${f.added}`));
     if (f.deleted) stat.appendChild(el("span", "gf-del", `-${f.deleted}`));
@@ -7107,6 +7123,9 @@ function onResumed(ev) {
     syncHistoryDay();
   }
   setBusy(isLiveBusy);
+  sessionArtifacts = Array.isArray(ev.artifacts) ? ev.artifacts.slice() : [];
+  selectedArtifactId = null;
+  _loadedArtifactData = null;
   if (typeof renderPlanPane === "function") renderPlanPane(ev.plan || null);
   if (typeof renderQueueTray === "function") renderQueueTray();
   highlight(); renderCockpitToolbar();
@@ -13175,6 +13194,390 @@ function setPlanCollapsed(ver, collapsed) {
   } catch (_) {}
 }
 
+let sessionArtifacts = [];
+let selectedArtifactId = null; // "__plan__" | "art_..."
+let artifactViewMode = "preview"; // "preview" | "source"
+let _loadedArtifactData = null;
+let _artifactFetchSeq = 0;
+const _ARTIFACT_EXT_RE = /\.(md|markdown|html|htm|svg|png|jpe?g|webp|gif|csv|tsv)$/i;
+
+function isPreviewableArtifactPath(p) {
+  const s = String(p || "").split(/[?#]/)[0].trim();
+  return Boolean(s && _ARTIFACT_EXT_RE.test(s));
+}
+
+function _artifactKindIcon(kind) {
+  switch (kind) {
+    case "html": return "🌐";
+    case "markdown": return "📄";
+    case "svg": return "📐";
+    case "image": return "🖼";
+    case "csv": return "📊";
+    default: return "📎";
+  }
+}
+
+function _artifactKindLabel(kind) {
+  switch (kind) {
+    case "html": return "HTML";
+    case "markdown": return "MD";
+    case "svg": return "SVG";
+    case "image": return "IMG";
+    case "csv": return "CSV";
+    default: return "FILE";
+  }
+}
+
+function _buildSvgSrcdoc(svgText) {
+  return `<!doctype html><html><head><meta charset="utf-8"><style>
+html,body{margin:0;padding:12px;width:100%;height:100%;box-sizing:border-box;display:flex;align-items:center;justify-content:center;background:#faf9f5;overflow:auto;}
+svg{max-width:100%;height:auto;}
+</style></head><body>${svgText}</body></html>`;
+}
+
+function _parseDelimitedRows(text, delimiter) {
+  const rows = [];
+  let row = [];
+  let cell = "";
+  let inQuotes = false;
+  const src = String(text || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (inQuotes) {
+      if (ch === '"' && src[i + 1] === '"') { cell += '"'; i++; }
+      else if (ch === '"') inQuotes = false;
+      else cell += ch;
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === delimiter) {
+      row.push(cell); cell = "";
+    } else if (ch === "\n") {
+      row.push(cell); rows.push(row); row = []; cell = "";
+      if (rows.length >= 201) break;
+    } else {
+      cell += ch;
+    }
+  }
+  if (cell.length > 0 || row.length > 0) {
+    row.push(cell);
+    if (row.some((c) => c.trim() !== "")) rows.push(row);
+  }
+  return rows;
+}
+
+function _renderCsvTableEl(text, filename = "") {
+  const delim = /\.tsv$/i.test(String(filename || "")) ? "\t" : ",";
+  const rows = _parseDelimitedRows(text, delim);
+  const wrap = el("div", "art-csv-wrap");
+  if (!rows.length) {
+    wrap.appendChild(el("div", "muted", currentLang === "en" ? "(Empty table)" : "（空表格）"));
+    return wrap;
+  }
+  const table = document.createElement("table");
+  table.className = "art-csv-table";
+  const thead = document.createElement("thead");
+  const headTr = document.createElement("tr");
+  rows[0].forEach((h) => headTr.appendChild(el("th", "", h)));
+  thead.appendChild(headTr);
+  table.appendChild(thead);
+  const tbody = document.createElement("tbody");
+  rows.slice(1, 201).forEach((r) => {
+    const tr = document.createElement("tr");
+    r.forEach((c) => tr.appendChild(el("td", "", c)));
+    tbody.appendChild(tr);
+  });
+  table.appendChild(tbody);
+  wrap.appendChild(table);
+  if (rows.length > 200) {
+    wrap.appendChild(el("div", "art-csv-more muted", currentLang === "en"
+      ? "Showing first 200 rows. Switch to Source or Open External for full file."
+      : "仅预览前 200 行；完整内容请切换源码或点击外部打开。"));
+  }
+  return wrap;
+}
+
+function openArtifactModal(data) {
+  if (!data) return;
+  const kind = data.kind || "text";
+  const title = data.title || data.rel_path || "Artifact";
+  const subtitle = data.path || data.rel_path || "";
+  if (kind === "markdown") {
+    openMarkdownReader({
+      title,
+      subtitle,
+      markdown: data.content || "",
+      filename: (data.rel_path || "report.md").split("/").pop(),
+    });
+    return;
+  }
+  const modal = $("md-reader-modal");
+  const body = $("md-reader-body");
+  if (!modal || !body) return;
+  _mdReaderState = {
+    markdown: String(data.content || ""),
+    filename: (data.rel_path || "artifact.txt").split("/").pop(),
+  };
+  $("md-reader-title").textContent = title;
+  const subEl = $("md-reader-sub");
+  if (subEl) {
+    subEl.textContent = subtitle;
+    subEl.classList.toggle("hidden", !subtitle);
+  }
+  body.innerHTML = "";
+  if (kind === "html") {
+    const iframe = document.createElement("iframe");
+    iframe.className = "art-html-frame art-modal-frame";
+    iframe.setAttribute("sandbox", "allow-scripts");
+    iframe.setAttribute("referrerpolicy", "no-referrer");
+    iframe.srcdoc = String(data.content || "");
+    body.appendChild(iframe);
+  } else if (kind === "svg") {
+    const iframe = document.createElement("iframe");
+    iframe.className = "art-html-frame art-modal-frame";
+    iframe.setAttribute("sandbox", "");
+    iframe.srcdoc = _buildSvgSrcdoc(String(data.content || ""));
+    body.appendChild(iframe);
+  } else if (kind === "image" && data.raw_url) {
+    const imgWrap = el("div", "art-img-wrap art-modal-img");
+    const img = document.createElement("img");
+    img.src = data.raw_url;
+    img.alt = title;
+    imgWrap.appendChild(img);
+    body.appendChild(imgWrap);
+  } else if (kind === "csv") {
+    body.appendChild(_renderCsvTableEl(data.content || "", data.rel_path || ""));
+  } else {
+    const pre = el("pre", "art-source-pre mono", String(data.content || ""));
+    body.appendChild(pre);
+  }
+  body.scrollTop = 0;
+  modal.classList.remove("hidden");
+}
+
+function _renderArtifactBody(data) {
+  const bodyEl = $("art-pane-body");
+  const badgeEl = $("art-kind-badge");
+  const segEl = $("art-mode-seg");
+  const pathEl = $("art-pane-path");
+  const copyBtn = $("art-copy-btn");
+  if (!bodyEl) return;
+
+  if (!data || !data.ok) {
+    bodyEl.innerHTML = "";
+    bodyEl.className = "art-pane-body";
+    bodyEl.appendChild(el("div", "art-error muted", (data && data.error) || (currentLang === "en" ? "Unable to load artifact." : "无法读取该产物文件。")));
+    return;
+  }
+
+  const kind = data.kind || "text";
+  if (badgeEl) {
+    badgeEl.textContent = _artifactKindLabel(kind);
+    badgeEl.className = `art-kind-badge mono kind-${kind}`;
+  }
+  if (pathEl) {
+    pathEl.textContent = data.rel_path || data.path || "";
+    pathEl.title = data.path || "";
+    pathEl.classList.toggle("hidden", !(data.rel_path || data.path));
+  }
+  const hasModeToggle = kind === "html" || kind === "svg" || kind === "csv";
+  if (segEl) {
+    segEl.classList.toggle("hidden", !hasModeToggle);
+    const pBtn = $("art-mode-preview");
+    const sBtn = $("art-mode-source");
+    if (pBtn) {
+      pBtn.classList.toggle("active", artifactViewMode === "preview");
+      pBtn.setAttribute("aria-selected", String(artifactViewMode === "preview"));
+    }
+    if (sBtn) {
+      sBtn.classList.toggle("active", artifactViewMode === "source");
+      sBtn.setAttribute("aria-selected", String(artifactViewMode === "source"));
+    }
+  }
+  if (copyBtn) copyBtn.classList.toggle("hidden", kind === "image");
+
+  bodyEl.innerHTML = "";
+  const showSource = hasModeToggle && artifactViewMode === "source";
+  if (showSource || kind === "text") {
+    bodyEl.className = "art-pane-body is-source";
+    bodyEl.appendChild(el("pre", "art-source-pre mono", String(data.content || "")));
+  } else if (kind === "markdown") {
+    bodyEl.className = "art-pane-body md";
+    bodyEl.innerHTML = renderMarkdown(String(data.content || ""));
+    wireCodeCopies(bodyEl);
+  } else if (kind === "html") {
+    bodyEl.className = "art-pane-body is-frame";
+    const iframe = document.createElement("iframe");
+    iframe.className = "art-html-frame";
+    iframe.setAttribute("sandbox", "allow-scripts");
+    iframe.setAttribute("referrerpolicy", "no-referrer");
+    iframe.title = data.title || "HTML Preview";
+    iframe.srcdoc = String(data.content || "");
+    bodyEl.appendChild(iframe);
+  } else if (kind === "svg") {
+    bodyEl.className = "art-pane-body is-frame";
+    const iframe = document.createElement("iframe");
+    iframe.className = "art-html-frame art-svg-frame";
+    iframe.setAttribute("sandbox", "");
+    iframe.title = data.title || "SVG Preview";
+    iframe.srcdoc = _buildSvgSrcdoc(String(data.content || ""));
+    bodyEl.appendChild(iframe);
+  } else if (kind === "image") {
+    bodyEl.className = "art-pane-body is-image";
+    const wrap = el("div", "art-img-wrap");
+    const img = document.createElement("img");
+    img.src = data.raw_url || "";
+    img.alt = data.title || "Image";
+    wrap.appendChild(img);
+    bodyEl.appendChild(wrap);
+  } else if (kind === "csv") {
+    bodyEl.className = "art-pane-body is-csv";
+    bodyEl.appendChild(_renderCsvTableEl(data.content || "", data.rel_path || ""));
+  }
+  if (data.truncated) {
+    bodyEl.appendChild(el("div", "art-trunc-note muted", currentLang === "en"
+      ? "File exceeded 2 MB preview cap (truncated)."
+      : "文件超过 2 MB 预览上限，已截断显示；可点击「外部打开」查看完整文件。"));
+  }
+}
+
+async function loadAndRenderSelectedArtifact(force = false) {
+  const entry = sessionArtifacts.find((a) => a.id === selectedArtifactId);
+  if (!entry) return;
+  if (!force && _loadedArtifactData && _loadedArtifactData._artifactId === entry.id) {
+    _renderArtifactBody(_loadedArtifactData);
+    return;
+  }
+  const bodyEl = $("art-pane-body");
+  if (bodyEl) {
+    bodyEl.className = "art-pane-body";
+    bodyEl.innerHTML = `<div class="muted" style="padding:14px 4px;font-size:12.5px;">${currentLang === "en" ? "Loading preview…" : "正在加载预览…"}</div>`;
+  }
+  const seq = ++_artifactFetchSeq;
+  try {
+    const r = await fetch(`/api/artifacts/content?path=${encodeURIComponent(entry.path)}`);
+    const data = await r.json();
+    if (seq !== _artifactFetchSeq) return;
+    data._artifactId = entry.id;
+    _loadedArtifactData = data;
+    _renderArtifactBody(data);
+  } catch (err) {
+    if (seq !== _artifactFetchSeq) return;
+    _renderArtifactBody({ ok: false, error: String(err) });
+  }
+}
+
+function renderArtifactsHub() {
+  const barEl = $("art-switcher-bar");
+  const selEl = $("art-select");
+  const emptyEl = $("plan-empty");
+  const planEl = $("plan-active");
+  const artEl = $("artifact-active");
+  if (!emptyEl || !planEl || !artEl) return;
+
+  const hasPlan = Boolean(activePlan);
+  const hasArts = sessionArtifacts.length > 0;
+  const totalCount = (hasPlan ? 1 : 0) + sessionArtifacts.length;
+  setInspectorBadge("artifacts", totalCount);
+
+  if (!hasPlan && !hasArts) {
+    selectedArtifactId = null;
+    _loadedArtifactData = null;
+    if (barEl) barEl.classList.add("hidden");
+    emptyEl.classList.remove("hidden");
+    planEl.classList.add("hidden");
+    artEl.classList.add("hidden");
+    return;
+  }
+
+  // Keep current selection valid; default to Plan when present, else newest artifact.
+  const validSel = (selectedArtifactId === "__plan__" && hasPlan)
+    || sessionArtifacts.some((a) => a.id === selectedArtifactId);
+  if (!validSel) {
+    selectedArtifactId = hasPlan ? "__plan__" : sessionArtifacts[0].id;
+  }
+
+  if (barEl && selEl) {
+    selEl.innerHTML = "";
+    if (hasPlan) {
+      const st = activePlan.status || "draft";
+      const stLbl = st === "completed" ? t("plan.pane_completed") : (st === "approved" ? t("plan.pane_approved") : t("plan.pane_draft"));
+      const opt = document.createElement("option");
+      opt.value = "__plan__";
+      opt.textContent = `📋 ${currentLang === "en" ? "Implementation Plan" : "实施计划"} (v${activePlan.version || 1} · ${stLbl})`;
+      if (selectedArtifactId === "__plan__") opt.selected = true;
+      selEl.appendChild(opt);
+    }
+    sessionArtifacts.forEach((a) => {
+      const opt = document.createElement("option");
+      opt.value = a.id;
+      opt.textContent = `${_artifactKindIcon(a.kind)} ${a.title || a.rel_path}`;
+      opt.title = a.rel_path || a.path || "";
+      if (selectedArtifactId === a.id) opt.selected = true;
+      selEl.appendChild(opt);
+    });
+    barEl.classList.toggle("hidden", totalCount === 0);
+  }
+
+  emptyEl.classList.add("hidden");
+  if (selectedArtifactId === "__plan__") {
+    planEl.classList.remove("hidden");
+    artEl.classList.add("hidden");
+  } else {
+    planEl.classList.add("hidden");
+    artEl.classList.remove("hidden");
+    loadAndRenderSelectedArtifact();
+  }
+}
+
+function onArtifactsFrame(ev) {
+  if (!ev || !Array.isArray(ev.artifacts)) return;
+  sessionArtifacts = ev.artifacts.slice();
+  const latestId = ev.latest_id || (sessionArtifacts[0] ? sessionArtifacts[0].id : null);
+  const draftPlanWaiting = Boolean(activePlan && (activePlan.status || "draft") === "draft");
+  if (latestId && (!draftPlanWaiting || selectedArtifactId !== "__plan__")) {
+    selectedArtifactId = latestId;
+    _loadedArtifactData = null;
+  }
+  renderArtifactsHub();
+  if (ev.auto_wake && latestId) {
+    autoWakeInspectorTab("plan");
+  }
+}
+
+async function openFileArtifact(rawPath, { pin = true, wake = true } = {}) {
+  const cleaned = String(rawPath || "").trim();
+  if (!cleaned) return;
+  try {
+    const r = await fetch(`/api/artifacts/content?path=${encodeURIComponent(cleaned)}`);
+    const data = await r.json();
+    if (!data || !data.ok) {
+      showAppToast((data && data.error) || (currentLang === "en" ? "Cannot preview file" : "无法预览该文件"), "warn");
+      return;
+    }
+    const existing = sessionArtifacts.find((a) => a.path === data.path || a.rel_path === data.rel_path);
+    const entry = existing || {
+      id: `art_local_${Date.now().toString(36)}`,
+      title: data.title || data.rel_path || cleaned,
+      path: data.path,
+      rel_path: data.rel_path || cleaned,
+      kind: data.kind || "markdown",
+      source: "manual",
+    };
+    if (!existing) {
+      sessionArtifacts = [entry, ...sessionArtifacts.filter((a) => a.path !== entry.path)].slice(0, 30);
+    }
+    selectedArtifactId = entry.id;
+    artifactViewMode = "preview";
+    data._artifactId = entry.id;
+    _loadedArtifactData = data;
+    renderArtifactsHub();
+    if (wake) openInspector("plan");
+    if (pin) send({ type: "pin_artifact", path: data.path, title: data.title });
+  } catch (err) {
+    showAppToast(String(err), "warn");
+  }
+}
+
 function renderPlanPane(plan) {
   activePlan = plan && typeof plan === "object" && plan.content ? plan : null;
   const emptyEl = $("plan-empty");
@@ -13184,8 +13587,7 @@ function renderPlanPane(plan) {
   if (!activePlan) {
     selectedPlanVer = null;
     setInspectorBadge("planStatus", "");
-    emptyEl.classList.remove("hidden");
-    activeEl.classList.add("hidden");
+    renderArtifactsHub();
     return;
   }
 
@@ -13201,8 +13603,7 @@ function renderPlanPane(plan) {
   const collapsed = canCollapse && isPlanCollapsed(cur);
 
   setInspectorBadge("planStatus", latestStatus);
-  emptyEl.classList.add("hidden");
-  activeEl.classList.remove("hidden");
+  renderArtifactsHub();
 
   const stEl = $("plan-pane-status");
   if (stEl) {
@@ -13288,12 +13689,107 @@ function onPlanFrame(ev) {
   const prevVer = activePlan ? activePlan.version : 0;
   const nextPlan = ev && ev.plan ? ev.plan : null;
   selectedPlanVer = nextPlan ? Number(nextPlan.version || 1) : null;
+  if (nextPlan) selectedArtifactId = "__plan__";
   renderPlanPane(nextPlan);
   if (nextPlan && Number(nextPlan.version || 1) > prevVer) {
-    // Open the Plan tab automatically when a brand-new or updated plan arrives.
+    // Open the Artifacts/Plan tab automatically when a brand-new or updated plan arrives.
     autoWakeInspectorTab("plan");
   }
 }
+
+if ($("art-select")) {
+  $("art-select").addEventListener("change", (e) => {
+    selectedArtifactId = e.target.value || null;
+    artifactViewMode = "preview";
+    renderArtifactsHub();
+  });
+}
+if ($("art-refresh-btn")) {
+  $("art-refresh-btn").addEventListener("click", () => {
+    if (selectedArtifactId === "__plan__") {
+      renderPlanPane(activePlan);
+    } else {
+      loadAndRenderSelectedArtifact(true);
+    }
+  });
+}
+if ($("art-mode-preview")) {
+  $("art-mode-preview").addEventListener("click", () => {
+    artifactViewMode = "preview";
+    if (_loadedArtifactData) _renderArtifactBody(_loadedArtifactData);
+  });
+}
+if ($("art-mode-source")) {
+  $("art-mode-source").addEventListener("click", () => {
+    artifactViewMode = "source";
+    if (_loadedArtifactData) _renderArtifactBody(_loadedArtifactData);
+  });
+}
+if ($("art-copy-btn")) {
+  $("art-copy-btn").addEventListener("click", async () => {
+    if (!_loadedArtifactData || !_loadedArtifactData.content) return;
+    try {
+      await navigator.clipboard.writeText(String(_loadedArtifactData.content));
+      const btn = $("art-copy-btn");
+      btn.textContent = t("plan.pane_copied");
+      setTimeout(() => { btn.textContent = t("plan.pane_copy"); }, 1400);
+    } catch (_) {}
+  });
+}
+if ($("art-expand-btn")) {
+  $("art-expand-btn").addEventListener("click", () => {
+    if (_loadedArtifactData && _loadedArtifactData.ok) openArtifactModal(_loadedArtifactData);
+  });
+}
+if ($("art-ext-btn")) {
+  $("art-ext-btn").addEventListener("click", async () => {
+    const entry = sessionArtifacts.find((a) => a.id === selectedArtifactId);
+    const targetPath = (_loadedArtifactData && _loadedArtifactData.path) || (entry && entry.path);
+    if (!targetPath) return;
+    try {
+      const r = await fetch("/api/artifacts/open-external", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: targetPath }),
+      });
+      const res = await r.json();
+      if (!res || !res.ok) {
+        showAppToast((res && res.error) || (currentLang === "en" ? "Open external failed" : "外部打开失败"), "warn");
+      }
+    } catch (err) {
+      showAppToast(String(err), "warn");
+    }
+  });
+}
+if ($("art-remove-btn")) {
+  $("art-remove-btn").addEventListener("click", () => {
+    if (!selectedArtifactId || selectedArtifactId === "__plan__") return;
+    const rid = selectedArtifactId;
+    sessionArtifacts = sessionArtifacts.filter((a) => a.id !== rid);
+    if (_loadedArtifactData && _loadedArtifactData._artifactId === rid) _loadedArtifactData = null;
+    selectedArtifactId = null;
+    renderArtifactsHub();
+    send({ type: "remove_artifact", id: rid });
+  });
+}
+// Click-to-preview: intercept previewable local file links (file:///... or relative .md/.html/.svg/.png/.csv) in main chat.
+transcript?.addEventListener("click", (e) => {
+  const a = e.target?.closest?.("a[href]");
+  if (!a) return;
+  const href = String(a.getAttribute("href") || "").trim();
+  if (!href || /^https?:\/\//i.test(href) || /^mailto:/i.test(href) || href.startsWith("#")) return;
+  let localPath = href;
+  if (/^file:\/\//i.test(href)) {
+    localPath = decodeURIComponent(href.replace(/^file:\/\//i, ""));
+    if (/^\/[A-Za-z]:\//.test(localPath)) localPath = localPath.slice(1);
+    localPath = localPath.split("#")[0].split("?")[0];
+  } else {
+    localPath = decodeURIComponent(href.split("#")[0].split("?")[0]);
+  }
+  if (!isPreviewableArtifactPath(localPath)) return;
+  e.preventDefault();
+  openFileArtifact(localPath, { pin: true, wake: true });
+});
 
 if ($("plan-ver-select")) {
   $("plan-ver-select").addEventListener("change", (e) => {

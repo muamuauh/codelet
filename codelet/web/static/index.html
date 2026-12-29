@@ -628,12 +628,16 @@
         </form>
       </section>
 
-      <!-- Tab 3: Persistent Plan Viewer -->
+      <!-- Tab 3: Unified Artifacts & Plan Viewer -->
       <section class="insp-pane plan-pane" data-pane="plan">
+        <div id="art-switcher-bar" class="art-switcher-bar hidden">
+          <select id="art-select" class="ck-tb-sel art-select" title="切换实施计划或会话产物" aria-label="Switch plan or artifact"></select>
+          <button id="art-refresh-btn" class="insp-ghost-btn art-icon-btn" type="button" title="重新读取当前内容" aria-label="Refresh artifact">↻</button>
+        </div>
         <div id="plan-empty" class="plan-pane-empty">
-          <div class="btw-empty-ic">📋</div>
-          <div class="btw-empty-t" data-i18n="plan.pane_empty_title">暂无已保存的计划</div>
-          <p class="muted" data-i18n="plan.pane_empty_desc">在 Plan 模式下生成的实施计划会自动保存为 Markdown 文件并固定在这里，随时可查阅、切换版本或导出。</p>
+          <div class="btw-empty-ic">📑</div>
+          <div class="btw-empty-t" data-i18n="plan.pane_empty_title">暂无计划或产物</div>
+          <p class="muted" data-i18n="plan.pane_empty_desc">实施计划、调研报告（.md）、生成网页（.html）、图表（.svg/.png）与数据表（.csv）都会自动汇总在这里预览；也可点击对话或代码改动中的文件直接打开。</p>
           <button id="plan-enter-mode" class="plan-btn primary" type="button" data-i18n="plan.pane_enter_mode">切换到 Plan 模式</button>
         </div>
         <div id="plan-active" class="plan-pane-active hidden">
@@ -664,6 +668,25 @@
             <button id="plan-pane-approve" class="plan-btn primary" type="button" data-i18n="plan.approve_btn">批准并执行</button>
             <button id="plan-pane-approve-auto" class="plan-btn" type="button" data-i18n="plan.approve_auto">Auto 执行</button>
           </div>
+        </div>
+        <div id="artifact-active" class="art-pane-active hidden">
+          <div class="art-pane-head">
+            <div class="art-pane-meta">
+              <span id="art-kind-badge" class="art-kind-badge mono">MD</span>
+              <div id="art-mode-seg" class="art-mode-seg hidden" role="tablist">
+                <button id="art-mode-preview" class="art-seg-btn active" type="button" role="tab" aria-selected="true">预览</button>
+                <button id="art-mode-source" class="art-seg-btn" type="button" role="tab" aria-selected="false">源码</button>
+              </div>
+            </div>
+            <div class="art-pane-tools">
+              <button id="art-copy-btn" class="insp-ghost-btn" type="button">复制</button>
+              <button id="art-expand-btn" class="insp-ghost-btn" type="button" title="在宽屏弹窗中查看">放大</button>
+              <button id="art-ext-btn" class="insp-ghost-btn" type="button" title="用系统默认浏览器或应用打开">外部打开</button>
+              <button id="art-remove-btn" class="insp-ghost-btn art-icon-btn" type="button" title="从本会话产物列表移出" aria-label="Remove from artifacts">×</button>
+            </div>
+          </div>
+          <div id="art-pane-path" class="plan-pane-path mono hidden"></div>
+          <div id="art-pane-body" class="art-pane-body"></div>
         </div>
       </section>
 
