@@ -783,7 +783,7 @@ class ExperienceTool(Tool):
             key = str(params.get("key") or "").strip()
             if not key:
                 return ToolResult(output="Error: 'key' is required for action='view'.", is_error=True)
-            entry = self._lib.view(key, scope=params.get("scope") or None)
+            entry = self._lib.view(key, scope=params.get("scope") or None, record_hit=True)
             if entry is None:
                 return ToolResult(output=f"Experience '{key}' not found.", is_error=True)
             return ToolResult(output=render_card(entry))

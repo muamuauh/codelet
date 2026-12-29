@@ -54,11 +54,14 @@ class ExperienceEntry:
     updated: str = ""
     notes: str = ""
     path: Path | None = None
+    hits: int = 0
+    last_used: str = ""
 
     def index_line(self) -> str:
         cat = f"/{self.category}" if self.category and self.category != "general" else ""
         when = f" ({self.updated})" if self.updated else ""
-        return f"- [{self.scope}{cat} · {self.confidence}] `{self.key}` — {self.cue}{when}"
+        hit_s = f" · {self.hits}×" if self.hits > 0 else ""
+        return f"- [{self.scope}{cat} · {self.confidence}{hit_s}] `{self.key}` — {self.cue}{when}"
 
 
 def normalize_key(raw: str) -> str:
@@ -124,6 +127,12 @@ def render_card(entry: ExperienceEntry) -> str:
         f"confidence: {entry.confidence}",
         f"cue: {_clean_meta_line(entry.cue)}",
         f"updated: {updated}",
+    ]
+    if entry.hits > 0:
+        lines.append(f"hits: {entry.hits}")
+    if entry.last_used:
+        lines.append(f"last_used: {entry.last_used}")
+    lines += [
         "---",
         "",
         "## Lesson",
@@ -174,6 +183,10 @@ def parse_card(path: Path, default_scope: str = "dom") -> ExperienceEntry | None
     conf = meta.get("confidence", "medium")
     if conf not in CONFIDENCES:
         conf = "medium"
+    try:
+        hits = max(0, int(meta.get("hits") or 0))
+    except ValueError:
+        hits = 0
     return ExperienceEntry(
         key=meta.get("key") or path.stem,
         scope=scope,
@@ -185,6 +198,8 @@ def parse_card(path: Path, default_scope: str = "dom") -> ExperienceEntry | None
         updated=meta.get("updated", ""),
         notes=notes,
         path=path,
+        hits=hits,
+        last_used=meta.get("last_used", ""),
     )
 
 
@@ -258,15 +273,22 @@ class ExperienceLibrary:
                         continue
                 found.append(entry)
         found.sort(
-            key=lambda e: (_CONF_RANK.get(e.confidence, 0), e.updated, e.key),
+            key=lambda e: (_CONF_RANK.get(e.confidence, 0), e.hits > 0, e.updated, e.hits, e.key),
             reverse=True,
         )
         return found
 
-    def view(self, key: str, scope: str | None = None) -> ExperienceEntry | None:
+    def view(self, key: str, scope: str | None = None, *, record_hit: bool = False) -> ExperienceEntry | None:
         norm = normalize_key(key)
         for entry in self.list_entries(scope=scope):
             if entry.key == norm or entry.key == key:
+                if record_hit and entry.path is not None and entry.path.is_file():
+                    entry.hits = int(entry.hits or 0) + 1
+                    entry.last_used = date.today().isoformat()
+                    try:
+                        _write_atomic(entry.path, render_card(entry))
+                    except OSError:
+                        pass
                 return entry
         return None
 
@@ -284,6 +306,7 @@ class ExperienceLibrary:
         allow_grader_terms: bool = False,
     ) -> ExperienceEntry:
         norm_key = normalize_key(key)
+        prev = self.view(norm_key, scope=scope)
         entry = ExperienceEntry(
             key=norm_key,
             scope=scope,
@@ -294,6 +317,8 @@ class ExperienceLibrary:
             confidence=confidence,
             updated=date.today().isoformat(),
             notes=notes.strip(),
+            hits=prev.hits if prev else 0,
+            last_used=prev.last_used if prev else "",
         )
         errs = validate_entry(entry, allow_grader_terms=allow_grader_terms)
         if errs:

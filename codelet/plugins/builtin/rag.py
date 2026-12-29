@@ -33,10 +33,19 @@ SKIP_DIRS = {
     "build", ".mypy_cache", ".pytest_cache", ".idea", ".vscode", "site-packages",
 }
 _TOKEN = re.compile(r"[A-Za-z_][A-Za-z0-9_]+")
+_CJK_RUN = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]+")
 
 
 def _tokenize(text: str) -> list[str]:
-    return [t.lower() for t in _TOKEN.findall(text)]
+    """Mixed English/identifier + CJK bigram/unigram tokenizer for BM25."""
+    tokens = [t.lower() for t in _TOKEN.findall(text)]
+    for run in _CJK_RUN.findall(text):
+        if len(run) == 1:
+            tokens.append(run)
+        else:
+            for i in range(len(run) - 1):
+                tokens.append(run[i : i + 2])
+    return tokens
 
 
 class _Chunk:
