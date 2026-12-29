@@ -22,6 +22,7 @@ class TurnState:
     readonly_probe_rounds: int = 0
     checkpoint_created: bool = False
     supervisor_denies: int = 0
+    supervisor_consec_denies: int = 0
     supervisor_calls: int = 0
     last_checkpoint: dict[str, Any] | None = None
     last_edited_files: list[str] = field(default_factory=list)
@@ -46,6 +47,7 @@ class TurnState:
         self.readonly_probe_rounds = 0
         self.checkpoint_created = False
         self.supervisor_denies = 0
+        self.supervisor_consec_denies = 0
         self.supervisor_calls = 0
         self.last_checkpoint = None
         self.last_edited_files = []

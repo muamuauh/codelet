@@ -248,6 +248,7 @@ class AgentLoop:
     _readonly_probe_rounds = _turn_prop("readonly_probe_rounds")
     _turn_checkpoint_created = _turn_prop("checkpoint_created")
     _turn_supervisor_denies = _turn_prop("supervisor_denies")
+    _turn_supervisor_consec_denies = _turn_prop("supervisor_consec_denies")
     _turn_supervisor_calls = _turn_prop("supervisor_calls")
     last_checkpoint = _turn_prop("last_checkpoint")
     last_edited_files = _turn_prop("last_edited_files")
@@ -1401,11 +1402,20 @@ class AgentLoop:
         3) Interactive human confirmation callback
         """
         auto_cfg = getattr(self.config, "autonomy", None)
+        risk_tier = str(getattr(self.config, "risk_tier", "standard") or "standard").strip().lower()
+        if risk_tier == "high-stakes":
+            allow_memory = False
+            allow_supervisor = False
 
         # Layer A: workspace Approval Memory (only for normal tool/bash confirmations)
         if allow_memory and auto_cfg is not None and auto_cfg.approval_memory_enabled:
             matched = await asyncio.to_thread(
-                self.approval_memory.match, self.workspace, tool_name, params, preview
+                self.approval_memory.match,
+                self.workspace,
+                tool_name,
+                params,
+                preview,
+                risk_tier=risk_tier,
             )
             if matched is not None:
                 pat = matched.get("pattern") or tool_name
@@ -1422,10 +1432,15 @@ class AgentLoop:
                 return True, {"allow": True, "source": "approval_memory", "rule": matched}
 
         effective_preview = preview
-        # Layer B: AI Supervisor (fail-closed, capped per turn to prevent runaway aux spend)
+        # Layer B: AI Supervisor (fail-closed, reasoning-blind, circuit-broken on consecutive denies)
         if allow_supervisor and auto_cfg is not None and auto_cfg.supervisor_enabled:
             sv_calls = int(getattr(self, "_turn_supervisor_calls", 0) or 0)
-            if self._turn_supervisor_denies < auto_cfg.max_supervisor_denies_per_turn and sv_calls < 12:
+            consec_denies = int(getattr(self, "_turn_supervisor_consec_denies", 0) or 0)
+            if (
+                self._turn_supervisor_denies < auto_cfg.max_supervisor_denies_per_turn
+                and consec_denies < 3
+                and sv_calls < 12
+            ):
                 self._turn_supervisor_calls = sv_calls + 1
                 sv = await self.ai_supervisor.evaluate(
                     client=self.client,
@@ -1449,6 +1464,7 @@ class AgentLoop:
                     detail=sv.model,
                 )
                 if sv.decision == "allow":
+                    self._turn_supervisor_consec_denies = 0
                     self._sink.notice(
                         f"🤖 AI 审批官已放行（{tool_name} · {sv.risk}）：{sv.reason}",
                         level="dim",
@@ -1456,6 +1472,7 @@ class AgentLoop:
                     return True, {"allow": True, "source": "supervisor", "supervisor": sv.to_dict()}
                 if sv.decision == "deny":
                     self._turn_supervisor_denies += 1
+                    self._turn_supervisor_consec_denies = consec_denies + 1
                     self._sink.notice(
                         f"🤖 AI 审批官已拦截（{tool_name} · {sv.risk}）：{sv.reason}",
                         level="warn",
@@ -1496,6 +1513,7 @@ class AgentLoop:
                 tool_name,
                 params,
                 preview,
+                risk_tier=risk_tier,
             )
             if saved is not None:
                 self._sink.notice(
@@ -2596,16 +2614,47 @@ class AgentLoop:
             self._emit_tool("tool_result", call.id, call.name, msg, True)
             return self._error_result(call.id, msg), "permission_denied", msg
 
+        # Workspace/tier forced human confirmation (enforced EVEN in AUTO mode and
+        # fail-closed when non-interactive, e.g. scheduled/headless runs).
+        forced_confirm_reason = self.permission_gate.needs_forced_human_confirmation(tool, exec_input)
+        if forced_confirm_reason and not remote_force_confirm_reason:
+            if self._confirm_callback is None:
+                msg = f"Permission denied: non-interactive execution blocked ({forced_confirm_reason})."
+                self._emit_tool("tool_result", call.id, call.name, msg, True)
+                return self._error_result(call.id, msg), "forced_confirm_denied", msg
+            cmd_preview = str(exec_input.get("command") or "").strip()
+            path_preview = str(exec_input.get("path") or "").strip()
+            detail = f"$ {cmd_preview}" if cmd_preview else (path_preview or str(exec_input))
+            forced_preview = f"[CONFIRM REQUIRED · {forced_confirm_reason}]\n{detail}"
+            if self.report:
+                self.report.event("approval", tool_use_id=call.id)
+            approved, _meta = await self._resolve_approval(
+                call.name,
+                exec_input,
+                forced_preview,
+                category="forced_redline",
+                allow_memory=False,
+                allow_supervisor=False,
+            )
+            if self.report:
+                self.report.event("decision", tool_use_id=call.id, approved=approved)
+            if not approved:
+                self._sink.notice(f"rejected by user ({forced_confirm_reason})", level="warn")
+                msg = f"User rejected high-risk operation ({forced_confirm_reason})."
+                self._emit_tool("tool_result", call.id, call.name, msg, True)
+                return self._error_result(call.id, msg), "user_rejected", msg
+
         # Diff preview + confirmation for destructive writes (ASK / NORMAL) and
         # non-whitelisted bash commands. Routed through the sync/async callback
         # so the Web GUI never blocks on terminal `input()`.
-        if self._confirm_callback is not None and not proactive_bypass and not remote_force_confirm_reason:
+        if self._confirm_callback is not None and not proactive_bypass and not remote_force_confirm_reason and not forced_confirm_reason:
             preview: str | None = None
             if (
                 self.config.permission_mode in (PermissionMode.ASK, PermissionMode.NORMAL)
                 and (call.name in _DIFF_CONFIRM_TOOLS or tool.confirm_in_ask)
             ):
-                preview = await asyncio.to_thread(tool.preview_diff, exec_input)
+                if not self.permission_gate.can_auto_allow_workspace_edit(call.name, exec_input):
+                    preview = await asyncio.to_thread(tool.preview_diff, exec_input)
             elif call.name == "bash" and await asyncio.to_thread(self.permission_gate.needs_bash_confirmation, tool, exec_input):
                 cmd = str(exec_input.get("command", "")).strip()
                 preview = f"$ {cmd}" if cmd else None
