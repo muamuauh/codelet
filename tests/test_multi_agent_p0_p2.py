@@ -22,6 +22,8 @@ from codelet.subagent.runner import (
     SubAgentSession,
     SubAgentSpec,
     infer_agent_type,
+    normalize_effort,
+    resolve_subagent_budget,
 )
 from codelet.system_prompt import build_system_prompt
 from codelet.tool_scheduler import _is_barrier_call
@@ -480,3 +482,65 @@ async def test_p2_subagent_step_trace_recording_and_ui_contract():
     assert "function _renderSubagentTrace(" in app_js
     assert ".tsubtrace" in css
     assert ".tsub-chip" in css
+
+
+# ---------- Effort budget tiers & graceful wind-down nudge ----------
+
+def test_subagent_effort_budget_tiers_and_timeout_scaling():
+    assert Config().subagent_max_turns == 35
+
+    # Standard role-aware defaults
+    assert resolve_subagent_budget("explore", None, cfg_turns=35, cfg_timeout=180.0) == (20, 180.0, "standard")
+    assert resolve_subagent_budget("worker", None, cfg_turns=35, cfg_timeout=180.0) == (35, 280.0, "standard")
+
+    # Quick tier tightens turns and timeout
+    assert resolve_subagent_budget("explore", "quick", cfg_turns=35, cfg_timeout=180.0) == (12, 120.0, "quick")
+    assert resolve_subagent_budget("worker", "fast", cfg_turns=35, cfg_timeout=180.0) == (18, 120.0, "quick")
+
+    # Thorough tier expands turns and extends soft timeout
+    assert resolve_subagent_budget("explore", "thorough", cfg_turns=35, cfg_timeout=180.0) == (35, 360.0, "thorough")
+    assert resolve_subagent_budget("worker", "very thorough", cfg_turns=35, cfg_timeout=180.0) == (60, 480.0, "thorough")
+
+    # Explicit max_turns override wins over effort and scales timeout when appropriate
+    assert resolve_subagent_budget("worker", "quick", cfg_turns=35, cfg_timeout=180.0, max_turns_override=50) == (50, 400.0, "quick")
+    # Explicit timeout_override and unlimited (0.0) are always preserved verbatim
+    assert resolve_subagent_budget("worker", "thorough", cfg_turns=35, cfg_timeout=180.0, timeout_override=25.0) == (60, 25.0, "thorough")
+    assert resolve_subagent_budget("worker", "thorough", cfg_turns=35, cfg_timeout=0.0) == (60, 0.0, "thorough")
+    # Small test configs are never inflated
+    assert resolve_subagent_budget("worker", "standard", cfg_turns=5, cfg_timeout=0.5) == (5, 0.5, "standard")
+    assert normalize_effort("deep") == "thorough"
+
+    cfg = Config(permission_mode=PermissionMode.AUTO)
+    parent = AgentLoop(config=cfg, registry=ToolRegistry(), client=_QueueClient([]))
+    tt = TaskTool(parent)
+    assert tt.input_schema["properties"]["effort"]["enum"] == ["quick", "standard", "thorough"]
+    assert "effort" in build_system_prompt(parent.registry, permission_mode="auto")
+
+
+@pytest.mark.asyncio
+async def test_subagent_graceful_wind_down_nudge_at_two_steps_remaining():
+    reg = ToolRegistry()
+    reg.register(_ProbeTool("read_file", read_only=True))
+    cfg = Config(permission_mode=PermissionMode.AUTO, subagent_max_turns=4)
+
+    seen_after_step2: list[str] = []
+
+    def _capture_step3(call: dict[str, Any]) -> LLMResponse:
+        for msg in call["messages"]:
+            if msg.get("role") == "user" and isinstance(msg.get("content"), list):
+                for b in msg["content"]:
+                    if isinstance(b, dict) and b.get("type") == "tool_result":
+                        seen_after_step2.append(str(b.get("content") or ""))
+        return _text("Wrapped up cleanly right after receiving the 2-step budget notice.")
+
+    client = _QueueClient([
+        _tool(ToolCall(id="t1", name="read_file", input={"query": "step1"})),
+        _tool(ToolCall(id="t2", name="read_file", input={"query": "step2"})),
+        _capture_step3,
+    ])
+    sess = SubAgentSession(parent_config=cfg, parent_registry=reg, client=client, parent_depth=0)
+    res = await sess.run(SubAgentSpec(description="wind down", prompt="check repo", agent_type="worker"))
+
+    assert res.max_turns_hit is False
+    assert "Wrapped up cleanly" in res.summary
+    assert any("<budget_notice>" in txt and "2 step(s) remaining" in txt for txt in seen_after_step2)

@@ -1027,7 +1027,18 @@ class AgentLoop:
                     rounds_since_todo_sync = 0
                     had_work_since_todo_sync = False
 
-            tail_directives = [d for d in (stuck_directive, todo_sync_hint) if d]
+            budget_nudge: str | None = None
+            if self._is_subagent and self.config.max_turns >= 3:
+                remaining_steps = self.config.max_turns - (_turn + 1)
+                warn_at = 2 if self.config.max_turns >= 4 else 1
+                if remaining_steps == warn_at:
+                    budget_nudge = (
+                        f"<budget_notice>You have {remaining_steps} step(s) remaining before your subagent "
+                        "step limit. Stop expanding scope, run any essential final verification, and return "
+                        "your concise final summary without unnecessary tool calls.</budget_notice>"
+                    )
+
+            tail_directives = [d for d in (stuck_directive, todo_sync_hint, budget_nudge) if d]
             if tail_directives:
                 combined_directive = "\n\n".join(tail_directives)
                 # Attach to the last tool_result tail instead of appending a second consecutive

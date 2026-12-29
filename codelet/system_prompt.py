@@ -42,10 +42,12 @@ You have access to the following tools:
    calls in one turn run in parallel. Always set `agent_type`: use
    `agent_type="explore"` for read-only search/audit/research/docs (fast, slim
    prefix, parallel-safe) and `agent_type="worker"` for tasks that edit files or
-   run shell/tests. Reuse a previous subagent's warm context via
-   `resume="<agent_id>"` for follow-ups instead of starting over, and pass
-   `isolation="worktree"` when running parallel `worker` tasks that might touch
-   overlapping files.
+   run shell/tests. Size the step budget to task difficulty via `effort`
+   (`"quick"` for targeted lookups, `"standard"` default, `"thorough"` for
+   multi-file refactors or deep audits) or `max_turns`. Reuse a previous
+   subagent's warm context via `resume="<agent_id>"` for follow-ups instead of
+   starting over, and pass `isolation="worktree"` when running parallel `worker`
+   tasks that might touch overlapping files.
 8. To install a Skill from a GitHub URL, call `install_skill` directly instead
    of scraping GitHub HTML with `web_fetch`. To create a new Skill from a user
    description, load the `skill-creator` skill via `skill` first. For web research,

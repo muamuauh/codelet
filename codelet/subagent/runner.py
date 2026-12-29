@@ -44,7 +44,8 @@ if TYPE_CHECKING:  # avoid circular at runtime
 
 
 MAX_SUBAGENT_DEPTH = 2          # default cap: parent (0) -> subagent (1) -> sub-subagent (2).
-PER_SUBAGENT_TURN_CAP = 20      # default max turns per subagent (configurable via Config.subagent_max_turns)
+PER_SUBAGENT_TURN_CAP = 35      # default worker max turns per subagent (configurable via Config.subagent_max_turns)
+EXPLORE_DEFAULT_TURN_CAP = 20   # default explore max turns when effort='standard' and max_turns not overridden
 MAX_SUMMARY_CHARS = 8_000       # default summary char cap back to parent (configurable via Config.subagent_max_summary_chars)
 DEFAULT_SUBAGENT_TIMEOUT_SECONDS = 180.0  # wall-clock soft cap per subagent (0 = unlimited)
 MAX_SAVED_SUBAGENTS = 10        # per-parent LRU cache size for resumable subagents
@@ -87,6 +88,69 @@ def normalize_agent_type(raw: str | None) -> str:
     if val in _EXPLORE_ALIASES:
         return "explore"
     return "worker"
+
+
+def normalize_effort(raw: str | None) -> str:
+    """Normalize task difficulty / budget tier into `quick` | `standard` | `thorough`."""
+    val = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if val in ("quick", "fast", "low", "brief", "shallow"):
+        return "quick"
+    if val in ("thorough", "very_thorough", "deep", "high", "exhaustive"):
+        return "thorough"
+    return "standard"
+
+
+def resolve_subagent_budget(
+    agent_type: str,
+    effort: str | None,
+    *,
+    cfg_turns: int,
+    cfg_timeout: float,
+    max_turns_override: int | None = None,
+    timeout_override: float | None = None,
+) -> tuple[int, float, str]:
+    """Compute `(max_turns, timeout_seconds, normalized_effort)` for a subagent.
+
+    Role-aware defaults:
+      - `quick`:    12 (explore) / 18 (worker), bounded by `cfg_turns`
+      - `standard`: min(cfg_turns, 20) (explore) / cfg_turns (worker, default 35)
+      - `thorough`: max(cfg_turns, 35) (explore) / max(cfg_turns, 60) (worker)
+    An explicit `max_turns_override` always wins (1..100). When the resolved step
+    budget is high (>25) and `cfg_timeout` is a real interactive timeout (>=30s),
+    soft wall-clock timeout scales proportionally (up to 600s) so large budgets
+    don't get cut short prematurely at 180s.
+    """
+    is_explore = normalize_agent_type(agent_type) == "explore"
+    norm_effort = normalize_effort(effort)
+    base_turns = max(1, min(100, int(cfg_turns)))
+    base_timeout = max(0.0, float(cfg_timeout))
+
+    if max_turns_override is not None:
+        turns = max(1, min(100, int(max_turns_override)))
+    elif norm_effort == "quick":
+        turns = min(base_turns, 12 if is_explore else 18)
+    elif norm_effort == "thorough":
+        turns = min(100, max(base_turns, 35 if is_explore else 60))
+    else:
+        turns = min(base_turns, EXPLORE_DEFAULT_TURN_CAP) if is_explore else base_turns
+
+    if timeout_override is not None:
+        timeout_s = max(0.0, float(timeout_override))
+    elif base_timeout <= 0.0:
+        timeout_s = 0.0
+    elif norm_effort == "quick":
+        timeout_s = min(base_timeout, 120.0)
+    elif norm_effort == "thorough":
+        timeout_s = max(base_timeout, 360.0 if is_explore else 480.0) if base_timeout >= 30.0 else base_timeout
+    else:
+        timeout_s = base_timeout
+        if base_timeout >= 30.0 and turns > 25:
+            timeout_s = max(base_timeout, min(600.0, float(turns) * 8.0))
+
+    if timeout_override is None and base_timeout >= 30.0 and max_turns_override is not None and turns > 25:
+        timeout_s = max(timeout_s, min(600.0, float(turns) * 8.0))
+
+    return turns, timeout_s, norm_effort
 
 
 def infer_agent_type(
@@ -339,6 +403,7 @@ class SubAgentSpec:
     tool_use_id: str = ""
     resume: str | None = None
     isolation: str = "shared"  # "shared" | "worktree"
+    effort: str | None = None  # "quick" | "standard" | "thorough"
 
 
 @dataclass
@@ -696,7 +761,8 @@ class SubAgentSession:
 
         cfg_turns = getattr(self._parent_config, "subagent_max_turns", PER_SUBAGENT_TURN_CAP)
         default_turns = max(1, int(cfg_turns if cfg_turns is not None else PER_SUBAGENT_TURN_CAP))
-        max_turns = max(1, int(spec.max_turns)) if spec.max_turns else default_turns
+        cfg_timeout = getattr(self._parent_config, "subagent_timeout_seconds", DEFAULT_SUBAGENT_TIMEOUT_SECONDS)
+        default_timeout = max(0.0, float(DEFAULT_SUBAGENT_TIMEOUT_SECONDS if cfg_timeout is None else cfg_timeout))
 
         # Enable silent streaming whenever the LLM client declares an explicit `on_text`
         # streaming hook so timeout/Stop immediately closes the live HTTP stream via
@@ -735,12 +801,24 @@ class SubAgentSession:
             resumed = True
             agent_id = saved.agent_id
             norm_type = saved.agent_type
+            max_turns, timeout_s, _norm_effort = resolve_subagent_budget(
+                norm_type,
+                spec.effort,
+                cfg_turns=default_turns,
+                cfg_timeout=default_timeout,
+                max_turns_override=spec.max_turns,
+                timeout_override=spec.timeout_seconds,
+            )
             child = saved.child
             worktree_path = saved.worktree_path
             worktree_repo_root = saved.worktree_repo_root
             effective_isolation = "worktree" if worktree_path is not None else "shared"
-            child_config = replace(child.config, max_turns=max_turns) if spec.max_turns else child.config
-            child.config = child_config
+            if spec.max_turns or spec.effort:
+                child_config = replace(child.config, max_turns=max_turns)
+                child.config = child_config
+            else:
+                child_config = child.config
+                max_turns = child_config.max_turns
             progress_sink = SubAgentProgressSink(
                 parent_sink=parent_sink,
                 tool_use_id=spec.tool_use_id,
@@ -759,6 +837,14 @@ class SubAgentSession:
             agent_id = f"sub_{uuid.uuid4().hex[:8]}"
             norm_type = normalize_agent_type(spec.agent_type)
             is_explore = norm_type == "explore"
+            max_turns, timeout_s, _norm_effort = resolve_subagent_budget(
+                norm_type,
+                spec.effort,
+                cfg_turns=default_turns,
+                cfg_timeout=default_timeout,
+                max_turns_override=spec.max_turns,
+                timeout_override=spec.timeout_seconds,
+            )
             req_isolation = str(spec.isolation or "shared").strip().lower()
             effective_isolation = "worktree" if (req_isolation == "worktree" and not is_explore) else "shared"
 
@@ -926,12 +1012,6 @@ class SubAgentSession:
             if worktree_path is not None and isolation_note:
                 sys_prompt = sys_prompt + isolation_note
             child.context.set_system_prompt(sys_prompt)
-
-        cfg_timeout = getattr(self._parent_config, "subagent_timeout_seconds", DEFAULT_SUBAGENT_TIMEOUT_SECONDS)
-        if spec.timeout_seconds is not None:
-            timeout_s = max(0.0, float(spec.timeout_seconds))
-        else:
-            timeout_s = max(0.0, float(DEFAULT_SUBAGENT_TIMEOUT_SECONDS if cfg_timeout is None else cfg_timeout))
 
         # Preserve parent turn origin & source so RemoteGuard and scheduled-run
         # boundaries cannot be bypassed via `task`.

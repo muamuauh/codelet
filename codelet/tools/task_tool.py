@@ -11,7 +11,15 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from ..subagent.runner import MAX_SUBAGENT_DEPTH, SubAgentSession, SubAgentSpec, infer_agent_type
+from ..subagent.runner import (
+    EXPLORE_DEFAULT_TURN_CAP,
+    MAX_SUBAGENT_DEPTH,
+    PER_SUBAGENT_TURN_CAP,
+    SubAgentSession,
+    SubAgentSpec,
+    infer_agent_type,
+    normalize_effort,
+)
 from .base import Tool, ToolResult
 
 if TYPE_CHECKING:
@@ -50,10 +58,12 @@ class TaskTool(Tool):
     @property
     def description(self) -> str:
         max_depth = int(getattr(self._parent.config, "subagent_max_depth", MAX_SUBAGENT_DEPTH))
-        max_turns = int(getattr(self._parent.config, "subagent_max_turns", 20))
+        worker_turns = int(getattr(self._parent.config, "subagent_max_turns", PER_SUBAGENT_TURN_CAP))
+        explore_turns = min(worker_turns, EXPLORE_DEFAULT_TURN_CAP)
         return (
             "Spawn a SubAgent in an isolated context (multiple calls run in parallel) and return a concise summary. "
-            f"Use for broad exploration or heavy log/file analysis. Defaults: {max_turns} steps, max depth {max_depth}."
+            f"Use 'effort' (quick/standard/thorough) or 'max_turns' to size the step budget to task difficulty. "
+            f"Defaults: explore={explore_turns}, worker={worker_turns} steps, max depth {max_depth}."
         )
 
     @property
@@ -72,8 +82,20 @@ class TaskTool(Tool):
                         "edit files or run shell/tests."
                     ),
                 },
+                "effort": {
+                    "type": "string",
+                    "enum": ["quick", "standard", "thorough"],
+                    "description": (
+                        "Task difficulty / step-budget tier: 'quick' (12 explore / 18 worker steps for targeted lookups), "
+                        "'standard' (default: 20 explore / 35 worker steps for routine audits or single-module edits), "
+                        "'thorough' (35 explore / 60 worker steps with extended timeout for multi-file refactors or deep audits)."
+                    ),
+                },
                 "allowed_tools": {"type": "array", "items": {"type": "string"}, "description": "Tool name whitelist."},
-                "max_turns": {"type": "integer", "description": "Step cap override."},
+                "max_turns": {
+                    "type": "integer",
+                    "description": "Optional exact step cap override (1-100); takes precedence over 'effort' when specified.",
+                },
                 "timeout_seconds": {"type": "number", "description": "Soft timeout in seconds (0 = unlimited)."},
                 "resume": {
                     "type": "string",
@@ -128,6 +150,8 @@ class TaskTool(Tool):
         resume_id = str(params.get("resume") or "").strip() or None
         isolation_raw = str(params.get("isolation") or "shared").strip().lower()
         isolation = "worktree" if isolation_raw == "worktree" else "shared"
+        effort_raw = str(params.get("effort") or "").strip() or None
+        effort = normalize_effort(effort_raw) if effort_raw else None
 
         from ..agent_loop import current_tool_use_id
         session = SubAgentSession(
@@ -151,6 +175,7 @@ class TaskTool(Tool):
             tool_use_id=current_tool_use_id(),
             resume=resume_id,
             isolation=isolation,
+            effort=effort,
         )
         result = await session.run(spec)
 
@@ -160,6 +185,8 @@ class TaskTool(Tool):
         extra_meta = ""
         if result.agent_id:
             extra_meta += f" agent_id={result.agent_id}"
+        if effort and effort != "standard":
+            extra_meta += f" effort={effort}"
         if result.resumed:
             extra_meta += " resumed=True"
         if result.worktree_path:

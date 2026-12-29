@@ -399,7 +399,7 @@ class Config:
     max_output_chars: int = 16_000              # L0: longer tool outputs spill to a temp file
 
     # SubAgent (`task` tool)
-    subagent_max_turns: int = 20                # max tool-loop steps per subagent
+    subagent_max_turns: int = 35                # default worker max tool-loop steps per subagent (explore caps at 20 unless overridden)
     subagent_max_depth: int = 2                 # max nested subagent recursion depth
     subagent_max_summary_chars: int = 8_000     # max characters returned by a subagent
     subagent_timeout_seconds: float = 180.0     # wall-clock soft timeout per subagent (0 = unlimited)
