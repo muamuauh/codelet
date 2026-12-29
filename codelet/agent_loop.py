@@ -1756,6 +1756,58 @@ class AgentLoop:
         if not self.context.messages:
             self.rebuild_system_prompt()
 
+    def _matches_sandbox_excluded_command(
+        self,
+        command: str,
+        tool: Tool,
+        params: dict[str, Any],
+    ) -> str | None:
+        """Return matching `sandbox.excluded_commands` prefix if this command may
+        safely bypass the sandbox on a local non-high-stakes workspace."""
+        from .autonomy.supervisor import check_hard_invariant
+        from .config import normalize_risk_tier
+        from .shell_policy import command_matches_remembered_prefix
+
+        if normalize_risk_tier(getattr(self.config, "risk_tier", "standard")) == "high-stakes":
+            return None
+        sbx = getattr(self.config, "sandbox", None)
+        excluded = list(getattr(sbx, "excluded_commands", None) or [])
+        if not excluded:
+            return None
+        if self.permission_gate.needs_forced_human_confirmation(tool, params) is not None:
+            return None
+        hard, _ = check_hard_invariant("bash", {"command": command}, "")
+        if hard:
+            return None
+        for pat in excluded:
+            if command_matches_remembered_prefix(command, pat):
+                return pat
+        return None
+
+    def _remember_sandbox_excluded_command(self, command: str) -> str | None:
+        """Persist a safe normalized prefix into `sandbox.excluded_commands` for
+        this workspace (blocked in `high-stakes` and for hard invariants/trampolines)."""
+        from .autonomy.supervisor import check_hard_invariant
+        from .config import normalize_risk_tier
+        from .shell_policy import extract_rememberable_bash_prefix
+
+        if normalize_risk_tier(getattr(self.config, "risk_tier", "standard")) == "high-stakes":
+            return None
+        hard, _ = check_hard_invariant("bash", {"command": command}, "")
+        if hard:
+            return None
+        prefix = extract_rememberable_bash_prefix(command)
+        if not prefix:
+            return None
+        sbx = getattr(self.config, "sandbox", None)
+        if sbx is not None and prefix not in sbx.excluded_commands:
+            sbx.excluded_commands.append(prefix)
+        persist_cb = getattr(self, "_on_persist_sandbox_excluded", None)
+        if callable(persist_cb):
+            with contextlib.suppress(Exception):
+                persist_cb(self.workspace, [prefix])
+        return prefix
+
     def sandbox_summary(self) -> str:
         """One-line description of the active sandbox for the system prompt & UI."""
         from .sandbox import resolve_backend
@@ -2554,7 +2606,21 @@ class AgentLoop:
             if verdict.action == "confirm":
                 remote_force_confirm_reason = verdict.reason
 
-        # Proactive sandbox bypass ALWAYS requires explicit user confirmation, even in AUTO mode.
+        # Proactive sandbox bypass ALWAYS requires explicit user confirmation unless
+        # the command matches a workspace-remembered safe `sandbox.excluded_commands` prefix
+        # on a non-high-stakes local workspace (e.g. `gh pr`, `pip install`, `conda install`).
+        if sbx_active and turn_origin == "local":
+            cmd_for_excl = str(exec_input.get("command") or "").strip()
+            if cmd_for_excl and (proactive_bypass or self.config.permission_mode == PermissionMode.AUTO):
+                matched_excl = self._matches_sandbox_excluded_command(cmd_for_excl, tool, exec_input)
+                if matched_excl:
+                    exec_input["_sandbox_bypass_approved"] = True
+                    proactive_bypass = False
+                    self._sink.notice(
+                        f"⚡ 已按工作区免沙盒规则直通（{matched_excl}）",
+                        level="dim",
+                    )
+
         if proactive_bypass:
             if self._confirm_callback is None:
                 msg = "Sandbox bypass denied: non-interactive sessions cannot bypass the sandbox."
@@ -2566,13 +2632,21 @@ class AgentLoop:
             decision = self._confirm_callback("bash_sandbox_bypass", preview)
             if inspect.isawaitable(decision):
                 decision = await decision
-            approved = bool(decision.get("allow")) if isinstance(decision, dict) else bool(decision)
+            meta_bp: dict[str, Any] = dict(decision) if isinstance(decision, dict) else {"allow": bool(decision)}
+            approved = bool(meta_bp.get("allow"))
             if not approved:
                 self._sink.notice("sandbox bypass rejected by user", level="warn")
                 msg = "User rejected sandbox bypass request."
                 self._emit_tool("tool_result", call.id, call.name, msg, True)
                 return self._error_result(call.id, msg), "user_rejected", msg
             exec_input["_sandbox_bypass_approved"] = True
+            if meta_bp.get("remember"):
+                saved_excl = self._remember_sandbox_excluded_command(cmd)
+                if saved_excl:
+                    self._sink.notice(
+                        f"📌 已记住工作区免沙盒命令：{saved_excl}（后续 AUTO 模式将自动宿主机直通）",
+                        level="dim",
+                    )
 
         # Remote side-effect confirmation (even in AUTO mode, never skipped by memory/supervisor).
         if remote_force_confirm_reason:
@@ -2766,6 +2840,13 @@ class AgentLoop:
                         )
                     else:
                         retry_input["_sandbox_bypass_approved"] = True
+                        if meta.get("remember"):
+                            saved_excl = self._remember_sandbox_excluded_command(cmd)
+                            if saved_excl:
+                                self._sink.notice(
+                                    f"📌 已记住工作区免沙盒命令：{saved_excl}（后续 AUTO 模式将自动宿主机直通）",
+                                    level="dim",
+                                )
                         self._sink.notice(
                             f"Retrying on host (one-shot sandbox bypass approved): {short_cmd}",
                             level="dim",

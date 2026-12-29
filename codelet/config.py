@@ -37,24 +37,25 @@ def normalize_risk_tier(raw: str | None) -> str:
 
 
 def effective_permission_cap(risk_tier: str | None = "standard", explicit_cap: str | None = "") -> str:
-    """Return the strictest effective permission mode ceiling (`plan`/`ask`/`normal`/`auto` or `""`).
+    """Return the effective permission mode ceiling (`plan`/`ask`/`normal`/`auto` or `""`).
 
-    - `high-stakes` defaults to `ask` and can NEVER exceed `normal` (physically blocks `auto`).
-    - `elevated` defaults to `normal` and can NEVER exceed `normal` (physically blocks `auto`).
-    - `standard` has no default cap unless `explicit_cap` is set.
+    - `standard`: no default cap (`""`, allows `auto`) unless `explicit_cap` tightens it.
+    - `elevated`: allows Guarded `AUTO` by default (`""`), enforcing external side-effect
+      confirmations (`git push`, `confirm_patterns`) unless `explicit_cap` tightens it.
+    - `high-stakes`: defaults to `ask` to prevent accidental `AUTO` on live/production
+      repos; if an explicit `explicit_cap` is configured by the user (e.g. `normal` or
+      `auto`), honors it while Layer 1 redlines + forced confirmations stay mandatory.
     """
     tier = normalize_risk_tier(risk_tier)
     cap = str(explicit_cap or "").strip().lower()
     if cap not in PERMISSION_MODE_ORDER:
         cap = ""
 
+    if cap:
+        return "" if cap == "auto" else cap
     if tier == "high-stakes":
-        tier_cap = "ask" if not cap else (cap if PERMISSION_MODE_ORDER[cap] <= PERMISSION_MODE_ORDER["normal"] else "normal")
-        return tier_cap
-    if tier == "elevated":
-        tier_cap = "normal" if not cap else (cap if PERMISSION_MODE_ORDER[cap] <= PERMISSION_MODE_ORDER["normal"] else "normal")
-        return tier_cap
-    return cap
+        return "ask"
+    return ""
 
 
 def clamp_permission_mode(
@@ -112,6 +113,7 @@ class SandboxConfig:
     network: str = "allowlist"            # allowlist | off | allow
     auto_allow_in_sandbox: bool = True    # standard workspaces: skip diff-confirm on bounded workspace edits in NORMAL mode
     allowed_domains: list[str] = field(default_factory=lambda: list(DEFAULT_SANDBOX_ALLOWED_DOMAINS))
+    excluded_commands: list[str] = field(default_factory=list)  # safe command prefixes allowed to bypass sandbox in AUTO/standard
     extra_writable_dirs: list[str] = field(default_factory=list)
     extra_readable_dirs: list[str] = field(default_factory=list)
     allow_sensitive_paths: list[str] = field(default_factory=list)
@@ -131,6 +133,7 @@ class SandboxConfig:
             network=network,
             auto_allow_in_sandbox=bool(self.auto_allow_in_sandbox),
             allowed_domains=[str(d).strip().lower() for d in (self.allowed_domains or []) if str(d).strip()],
+            excluded_commands=[str(c).strip().lower() for c in (self.excluded_commands or []) if str(c).strip()],
             extra_writable_dirs=[str(p).strip() for p in (self.extra_writable_dirs or []) if str(p).strip()],
             extra_readable_dirs=[str(p).strip() for p in (self.extra_readable_dirs or []) if str(p).strip()],
             allow_sensitive_paths=[str(p).strip() for p in (self.allow_sensitive_paths or []) if str(p).strip()],
@@ -149,6 +152,7 @@ class SandboxConfig:
             "network": c.network,
             "auto_allow_in_sandbox": c.auto_allow_in_sandbox,
             "allowed_domains": list(c.allowed_domains),
+            "excluded_commands": list(c.excluded_commands),
             "extra_writable_dirs": list(c.extra_writable_dirs),
             "extra_readable_dirs": list(c.extra_readable_dirs),
             "allow_sensitive_paths": list(c.allow_sensitive_paths),
@@ -174,6 +178,8 @@ class SandboxConfig:
             d.auto_allow_in_sandbox = bool(raw["auto_allow_in_sandbox"])
         if isinstance(raw.get("allowed_domains"), list):
             d.allowed_domains = [str(x) for x in raw["allowed_domains"] if str(x).strip()]
+        if isinstance(raw.get("excluded_commands"), list):
+            d.excluded_commands = [str(x) for x in raw["excluded_commands"] if str(x).strip()]
         if isinstance(raw.get("extra_writable_dirs"), list):
             d.extra_writable_dirs = [str(x) for x in raw["extra_writable_dirs"] if str(x).strip()]
         if isinstance(raw.get("extra_readable_dirs"), list):

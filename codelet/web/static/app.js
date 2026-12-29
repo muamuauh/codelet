@@ -7042,10 +7042,15 @@ function _renderApprovalItem(ev) {
     }
   }
   if (approveRemBtn) {
-    const canRemember = (ev.tool === "bash" || ev.tool === "write_file" || ev.tool === "edit_file") && !isSbxRetry && !isSbxBypass;
+    const isSbxHost = (isSbxRetry && blockedDomains.length === 0) || isSbxBypass;
+    const canRememberTool = (ev.tool === "bash" || ev.tool === "write_file" || ev.tool === "edit_file") && !isSbxRetry && !isSbxBypass;
+    const canRememberSbx = isSbxHost && activeRiskTier !== "high-stakes";
+    const canRemember = canRememberTool || canRememberSbx;
     approveRemBtn.classList.toggle("hidden", !canRemember);
     if (canRemember) {
-      approveRemBtn.textContent = currentLang === "en" ? "Approve & Remember" : "批准并记住";
+      approveRemBtn.textContent = canRememberSbx
+        ? (currentLang === "en" ? "Allow & Remember Host Run" : "放行并记住免沙盒（本项目）")
+        : (currentLang === "en" ? "Approve & Remember" : "批准并记住");
     }
   }
 

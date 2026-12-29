@@ -148,17 +148,20 @@ def test_approval_memory_handles_windows_conda_and_blocks_trampolines(tmp_path: 
 
 def test_permission_mode_cap_clamping():
     assert effective_permission_cap("standard", "") == ""
-    assert effective_permission_cap("elevated", "") == "normal"
+    # Elevated allows Guarded AUTO by default (enforcing git push / confirm_patterns)
+    assert effective_permission_cap("elevated", "") == ""
     assert effective_permission_cap("high-stakes", "") == "ask"
-    # Even explicit cap on high-stakes cannot unlock AUTO
-    assert effective_permission_cap("high-stakes", "auto") == "normal"
+    # Explicit cap on high-stakes allows opt-in to normal/auto while Layer 1 redlines stay enforced
+    assert effective_permission_cap("high-stakes", "auto") == ""
     assert effective_permission_cap("high-stakes", "plan") == "plan"
 
     clamped, changed = clamp_permission_mode(PermissionMode.AUTO, "high-stakes", "")
     assert clamped == PermissionMode.ASK and changed is True
 
     clamped2, changed2 = clamp_permission_mode(PermissionMode.AUTO, "elevated", "")
-    assert clamped2 == PermissionMode.NORMAL and changed2 is True
+    assert clamped2 == PermissionMode.AUTO and changed2 is False
+    clamped3, changed3 = clamp_permission_mode(PermissionMode.AUTO, "elevated", "normal")
+    assert clamped3 == PermissionMode.NORMAL and changed3 is True
 
 
 def test_layer1_protected_paths_and_high_stakes_redlines_enforced_in_auto(tmp_path: Path):
@@ -402,3 +405,67 @@ def test_supervisor_refuses_high_stakes_without_calling_model(tmp_path: Path):
     ))
     assert dec.decision == "ask_human" and dec.source == "risk_tier"
     assert called is False
+
+
+# ---------- 7. AUTO-mode UX: excluded_commands, library read roots & block noise filter ----------
+
+
+def test_auto_mode_sandbox_excluded_commands_remember_and_replay(tmp_path: Path):
+    persisted: list[tuple[Path, list[str]]] = []
+    cfg = Config(
+        permission_mode=PermissionMode.AUTO,
+        risk_tier="standard",
+        sandbox=SandboxConfig(mode="workspace-write", backend="auto"),
+    )
+    reg = ToolRegistry()
+    bash = BashTool()
+    reg.register(bash)
+    loop = AgentLoop(config=cfg, registry=reg, workspace=tmp_path, _is_subagent=True)
+    loop._on_persist_sandbox_excluded = lambda ws, pats: persisted.append((Path(ws), list(pats)))
+
+    # Remembering `gh pr view 123` saves normalized `gh pr` and persists per workspace
+    saved = loop._remember_sandbox_excluded_command("gh pr view 123")
+    assert saved == "gh pr"
+    assert "gh pr" in cfg.sandbox.excluded_commands
+    assert persisted and persisted[0][1] == ["gh pr"]
+
+    # Matches subsequent `gh pr` invocations in AUTO mode
+    assert loop._matches_sandbox_excluded_command("gh pr list --limit 5", bash, {"command": "gh pr list --limit 5"}) == "gh pr"
+    # Anti-trampoline: bare `python -c` is refused from excluded_commands
+    assert loop._remember_sandbox_excluded_command("python -c 'print(1)'") is None
+    # Hard invariants (git push / rm -rf) are NEVER remembered or matched
+    assert loop._remember_sandbox_excluded_command("git push origin main") is None
+    assert loop._matches_sandbox_excluded_command("gh pr list && rm -rf /", bash, {"command": "gh pr list && rm -rf /"}) is None
+
+    # High-stakes workspace refuses both remembering and replaying excluded_commands
+    cfg.risk_tier = "high-stakes"
+    assert loop._remember_sandbox_excluded_command("gh pr view 1") is None
+    assert loop._matches_sandbox_excluded_command("gh pr list", bash, {"command": "gh pr list"}) is None
+
+
+def test_implicit_read_roots_include_python_stdlib_and_detect_block_ignores_assertions(tmp_path: Path):
+    import sys
+    from codelet import workspace as _ws
+    from codelet.sandbox.base import detect_sandbox_block
+
+    # Active Python Lib directory is readable for library/traceback inspection, but NOT writable
+    stdlib_file = Path(sys.prefix) / "Lib" / "json" / "__init__.py"
+    if stdlib_file.is_file():
+        _, read_err = _ws.check_path_access(stdlib_file, mode="read", workspace=tmp_path)
+        assert read_err is None
+        _, write_err = _ws.check_path_access(stdlib_file, mode="write", workspace=tmp_path)
+        assert write_err is not None
+
+    # Pytest assertion text containing "Permission denied" must not trigger false sandbox popup
+    fake_pytest_fail = (
+        "FAILED tests/test_perm.py::test_deny\n"
+        "> assert 'Permission denied' in res.output\n"
+        "E AssertionError: assert 'Permission denied' in 'ok'\n"
+    )
+    blocked, _ = detect_sandbox_block(1, fake_pytest_fail)
+    assert blocked is False
+
+    # Real WinError 5 / Access is denied STILL triggers sandbox block detection
+    real_block, _ = detect_sandbox_block(1, "PermissionError: [WinError 5] Access is denied: 'C:\\\\Users\\\\x'")
+    assert real_block is True
+

@@ -728,6 +728,7 @@ class Connection:
         self.agent.context._page_archive = True
         if self._on_persist_domains is not None:
             self.agent._on_persist_sandbox_domains = self._on_persist_domains
+        self.agent._on_persist_sandbox_excluded = self._persist_sandbox_excluded_commands
         self._apply_workspace_profile(self.agent, ws_state.get("profile"))
         self.mode = self.agent.config.permission_mode.value
         self._wire_plugin_host(self.agent)
@@ -745,6 +746,22 @@ class Connection:
             self.store = None
         self._title_finalized = False
         self._apply_catalog_metadata(self._catalog_snapshot())
+
+    @staticmethod
+    def _persist_sandbox_excluded_commands(workspace: str | Path, prefixes: list[str]) -> None:
+        ws = str(workspace)
+        st = _load_workspace_state(ws)
+        prof = dict(st.get("profile") or {}) if isinstance(st.get("profile"), dict) else {}
+        cur = [str(x).strip().lower() for x in (prof.get("sandbox_excluded_commands") or []) if str(x).strip()]
+        changed = False
+        for p in prefixes:
+            ps = str(p or "").strip().lower()
+            if ps and ps not in cur:
+                cur.append(ps)
+                changed = True
+        if changed:
+            prof["sandbox_excluded_commands"] = cur[-40:]
+            _save_workspace_state(ws, {"profile": prof})
 
     @staticmethod
     def _apply_workspace_profile(agent: AgentLoop, raw_prof: Any) -> None:
@@ -770,6 +787,12 @@ class Connection:
                 ds = str(d or "").strip().lower()
                 if ds and ds not in agent.config.sandbox.allowed_domains:
                     agent.config.sandbox.allowed_domains.append(ds)
+        excl_cmds = raw_prof.get("sandbox_excluded_commands")
+        if isinstance(excl_cmds, list) and getattr(agent.config, "sandbox", None) is not None:
+            for c in excl_cmds:
+                cs = str(c or "").strip().lower()
+                if cs and cs not in agent.config.sandbox.excluded_commands:
+                    agent.config.sandbox.excluded_commands.append(cs)
         risk_tier_raw = str(raw_prof.get("risk_tier") or "").strip().lower()
         if risk_tier_raw:
             agent.config.risk_tier = normalize_risk_tier(risk_tier_raw)
@@ -4685,7 +4708,7 @@ def create_app(
         user_raw = _read_user_settings_raw()
         prev = SandboxConfig.from_dict(user_raw.get("sandbox")).to_dict()
         merged = dict(prev)
-        for k in ("mode", "backend", "network", "auto_allow_in_sandbox", "allowed_domains", "extra_writable_dirs",
+        for k in ("mode", "backend", "network", "auto_allow_in_sandbox", "allowed_domains", "excluded_commands", "extra_writable_dirs",
                   "extra_readable_dirs", "allow_sensitive_paths", "env_passthrough",
                   "memory_limit_mb", "max_processes", "docker_image", "wsl_distro"):
             if k in body and body[k] is not None:
@@ -4918,6 +4941,7 @@ def create_app(
             "verify_command": str(body.get("verify_command") if "verify_command" in body else prev_prof.get("verify_command") or "").strip(),
             "sandbox_mode": sbx_mode,
             "extra_allowed_domains": doms,
+            "sandbox_excluded_commands": _parse_lines_or_list(body["sandbox_excluded_commands"]) if "sandbox_excluded_commands" in body else list(prev_prof.get("sandbox_excluded_commands") or []),
             "supervisor_level_cap": sv_cap,
             "tool_preset": tool_preset,
             "risk_tier": risk_tier,
