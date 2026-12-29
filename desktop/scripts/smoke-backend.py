@@ -143,12 +143,12 @@ def smoke_test(exe: Path, timeout_s: float = 30.0) -> None:
                 if status != 200 or b"<html" not in html.lower():
                     raise RuntimeError(f"Unexpected response from GET /?desktop_token=...: status={status}, len={len(html)}")
 
-                # Verify authenticated API route works end-to-end.
+                # Verify authenticated API route works end-to-end (allow extra time for cold sandbox backend probes).
                 status, settings_raw = _http_get(
                     opener,
                     f"{base_url}/api/settings",
                     headers={"X-Codelet-Token": token},
-                    timeout=3.0,
+                    timeout=15.0,
                 )
                 if status != 200:
                     raise RuntimeError(f"Unexpected response from GET /api/settings: status={status}")
