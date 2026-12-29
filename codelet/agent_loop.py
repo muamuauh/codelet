@@ -450,6 +450,8 @@ class AgentLoop:
         self._subagent_sessions: OrderedDict[str, Any] = OrderedDict()
         self._subagent_write_locks: dict[str, asyncio.Lock] = {}
         self._subagent_file_owners: dict[str, tuple[str, str]] = {}
+        # Optional async mid-turn persistence callback (invoked after each tool round on root loop)
+        self._on_step_checkpoint: Callable[[int], Any] | None = None
         # Autonomy & Proactivity runtimes (all gated by self.config.autonomy toggles)
         self.autonomy_audit = AutonomyAuditLog()
         self.approval_memory = ApprovalMemory()
@@ -1074,6 +1076,18 @@ class AgentLoop:
                 # A failing summarizer must NOT kill the agent. Log and move on.
                 self._sink.notice(f"compaction skipped: {exc}", level="dim")
                 self._trace("error", where="compaction", error=str(exc)[:2000])
+
+            # Mid-turn incremental checkpointing (root agent only): lets the caller
+            # atomically persist progress periodically so an abrupt crash/kill never
+            # wipes a long multi-step turn's conversation memory.
+            ckpt_cb = getattr(self, "_on_step_checkpoint", None)
+            if not self._is_subagent and callable(ckpt_cb):
+                try:
+                    maybe = ckpt_cb(_turn + 1)
+                    if inspect.isawaitable(maybe):
+                        await maybe
+                except Exception:
+                    pass
 
             cur_turn_cost = max(0.0, float(getattr(self.telemetry.cumulative, "cost_usd", 0.0) or 0.0) - turn_cost_start)
             if cost_limit_usd > 0 and cur_turn_cost >= cost_limit_usd:

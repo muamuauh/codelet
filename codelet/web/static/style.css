@@ -4161,6 +4161,52 @@ html.page-hidden *, html.page-hidden *::before, html.page-hidden *::after { anim
 .tsubtrace-st.st-error { color: var(--err); }
 .tsubtrace-st.st-running { color: var(--muted); }
 .tsubtrace-more { color: var(--faint); font-size: 10.8px; padding: 3px 4px 0; }
+
+/* Mid-turn crash recovery banner */
+.note.interrupted-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  margin: 10px 0 4px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--warn, #b45309) 35%, var(--border));
+  background: color-mix(in srgb, var(--warn, #b45309) 8%, var(--panel-2));
+  color: var(--text);
+}
+.interrupted-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.interrupted-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.6px;
+  font-weight: 500;
+}
+.interrupted-ic {
+  color: var(--warn, #b45309);
+  font-size: 14px;
+  line-height: 1;
+}
+.interrupted-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.interrupted-prompt {
+  font-size: 11.8px;
+  color: var(--muted);
+  padding-left: 21px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .ro-tool-group {
   border: 0;
   border-radius: 7px;

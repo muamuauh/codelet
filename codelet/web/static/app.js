@@ -2399,6 +2399,7 @@ function render(ev) {
       return;
     }
     case "tool_start": {
+      clearInterruptedTurnBanner();
       countUnreadStep();
       setTurnPhase("tools");
       const a = ensureAssistant(); clearThinking(a);
@@ -2953,6 +2954,69 @@ function setCompactingState(active, info = null) {
     const secs = Math.max(0, Math.floor((Date.now() - compactStartedAt) / 1000));
     elapsed.textContent = `${secs}s`;
   }, 1000);
+}
+
+function clearInterruptedTurnBanner() {
+  document.querySelectorAll(".interrupted-banner").forEach((n) => n.remove());
+}
+
+function renderInterruptedTurnBanner(info) {
+  clearInterruptedTurnBanner();
+  if (!info || typeof info !== "object") return;
+  const step = Number(info.step || 0);
+  const edited = Array.isArray(info.edited_files) ? info.edited_files.filter(Boolean) : [];
+  const rawWhen = String(info.updated_at || info.started_at || "");
+  let whenStr = "";
+  if (rawWhen) {
+    const parsed = Date.parse(rawWhen);
+    if (Number.isFinite(parsed)) whenStr = fmtFullDateTime(parsed / 1000);
+  }
+  const metaParts = [];
+  if (step > 0) metaParts.push(currentLang === "en" ? `saved through step ${step}` : `已保留至第 ${step} 步`);
+  if (edited.length > 0) metaParts.push(currentLang === "en" ? `${edited.length} file(s) edited` : `修改 ${edited.length} 个文件`);
+  if (whenStr) metaParts.push(whenStr);
+
+  const card = el("div", "note interrupted-banner");
+  const head = el("div", "interrupted-head");
+  const titleWrap = el("div", "interrupted-title");
+  titleWrap.appendChild(el("span", "interrupted-ic", "⚠"));
+  const headline = currentLang === "en"
+    ? "Previous run interrupted unexpectedly"
+    : "检测到上次运行异常中断";
+  titleWrap.appendChild(el("span", "interrupted-txt", metaParts.length ? `${headline}（${metaParts.join(" · ")}）` : headline));
+  head.appendChild(titleWrap);
+
+  const acts = el("div", "interrupted-acts");
+  const btnResume = el("button", "btn pri sm", currentLang === "en" ? "Resume Run" : "一键继续");
+  btnResume.type = "button";
+  btnResume.onclick = () => {
+    clearInterruptedTurnBanner();
+    const continuePrompt = currentLang === "en"
+      ? (step > 0
+        ? `The previous run was interrupted unexpectedly around step ${step}. Review the restored conversation context and workspace files, then continue completing the remaining work.`
+        : "The previous run was interrupted unexpectedly. Review the restored conversation context and workspace files, then continue completing the remaining work.")
+      : (step > 0
+        ? `上次运行在第 ${step} 步附近异常中断。请基于已恢复的上下文和当前工作区文件状态，继续完成剩余任务。`
+        : "上次运行异常中断。请基于已恢复的上下文和当前工作区文件状态，继续完成剩余任务。");
+    triggerProactivePrompt(continuePrompt, "", false);
+  };
+  const btnDismiss = el("button", "btn sm", currentLang === "en" ? "Dismiss" : "忽略");
+  btnDismiss.type = "button";
+  btnDismiss.onclick = () => {
+    clearInterruptedTurnBanner();
+    send({ type: "dismiss_interrupted", session_id: activeSession || "" });
+  };
+  acts.appendChild(btnResume);
+  acts.appendChild(btnDismiss);
+  head.appendChild(acts);
+  card.appendChild(head);
+
+  const origPrompt = String(info.prompt || "").trim();
+  if (origPrompt) {
+    const preview = origPrompt.length > 140 ? `${origPrompt.slice(0, 140)}…` : origPrompt;
+    card.appendChild(el("div", "interrupted-prompt", (currentLang === "en" ? "Task: " : "原任务：") + preview));
+  }
+  appendTransientNote(card);
 }
 
 function renderCompactionBanner(info) {
@@ -7060,6 +7124,11 @@ function onResumed(ev) {
       if (activeSession !== sidNow) return;
       if (ev.last_compaction) {
         renderCompactionBanner(ev.last_compaction);
+      }
+      if (!isLiveBusy && ev.interrupted_turn) {
+        renderInterruptedTurnBanner(ev.interrupted_turn);
+      }
+      if (ev.last_compaction || (!isLiveBusy && ev.interrupted_turn)) {
         toggleEmpty();
         scroll(true);
       }
@@ -7080,6 +7149,7 @@ function onResumed(ev) {
   renderLoadOlderBar();
   renderHistoryModeBar();
   if (ev.last_compaction) renderCompactionBanner(ev.last_compaction);
+  if (!isLiveBusy && ev.interrupted_turn) renderInterruptedTurnBanner(ev.interrupted_turn);
   current = null;
   if (isLiveBusy && Array.isArray(ev.live_events) && ev.live_events.length) {
     // Reconstruct the in-flight assistant turn so live streaming continues seamlessly.

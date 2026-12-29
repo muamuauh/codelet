@@ -33,7 +33,7 @@ import threading
 import time
 import sys
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1397,6 +1397,11 @@ class Connection:
             last_seq = int(raw_seq) if isinstance(raw_seq, int) or (isinstance(raw_seq, str) and raw_seq.isdigit()) else None
             await self._resume(sid, last_seq=last_seq)
             self.send({"type": "resume_finished", "session_id": self.store.id if self.store else "", "target": sid})
+        elif kind == "dismiss_interrupted":
+            from ..persistence.session import clear_session_in_progress
+            sid = str(frame.get("session_id") or (self.store.id if self.store is not None else "")).strip()
+            if sid:
+                await asyncio.to_thread(clear_session_in_progress, sid)
         elif kind == "set_tool_enabled":
             self.agent.set_tool_enabled(str(frame.get("name", "")), bool(frame.get("enabled")))
             tools_st = self.agent.tools_state()
@@ -1910,7 +1915,38 @@ class Connection:
             options: dict[str, Any] = {"turn_origin": self.origin}
             if text_only:
                 options["turn_source"] = "continue_text"
-            final_text = await run_agent.run_async(prompt, images=images or None, **options)
+
+            # Mid-turn incremental checkpointing: persist every 3 tool steps or >=15s
+            # with an `in_progress` marker so an abrupt crash/kill never wipes a long
+            # multi-step turn's memory; clean completion/cancel/error clears it.
+            _ckpt_last_ts = time.monotonic()
+            _ckpt_last_step = 0
+            _turn_started_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+            async def _mid_turn_checkpoint(step_num: int) -> None:
+                nonlocal _ckpt_last_ts, _ckpt_last_step
+                if run_store is None:
+                    return
+                now_mono = time.monotonic()
+                if (step_num - _ckpt_last_step) < 3 and (now_mono - _ckpt_last_ts) < 15.0:
+                    return
+                _ckpt_last_step = step_num
+                _ckpt_last_ts = now_mono
+                ip_meta = {
+                    "started_at": _turn_started_iso,
+                    "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "step": int(step_num),
+                    "prompt": str(text or prompt or "")[:240],
+                    "edited_files": list(getattr(run_agent, "last_edited_files", None) or [])[:20],
+                }
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(run_store.record, run_agent, in_progress=ip_meta)
+
+            run_agent._on_step_checkpoint = _mid_turn_checkpoint
+            try:
+                final_text = await run_agent.run_async(prompt, images=images or None, **options)
+            finally:
+                run_agent._on_step_checkpoint = None
             plan_updated = False
             is_plan_turn = (
                 run_agent.config.permission_mode == PermissionMode.PLAN
@@ -3497,6 +3533,8 @@ class Connection:
         multi_day = _transcript_is_multi_day(all_ui.headers)
         has_past_day = _transcript_has_past_day(all_ui.headers)
         is_managed = bool(snapshot.get("owner"))
+        raw_ip = snapshot.get("in_progress")
+        interrupted_turn = dict(raw_ip) if isinstance(raw_ip, dict) and raw_ip else None
         # Send `resumed` FIRST (with embedded day_buckets) so the browser renders
         # the conversation immediately without waiting for secondary metadata frames
         # or a second /buckets HTTP round-trip.
@@ -3515,6 +3553,7 @@ class Connection:
             "running_sessions": self._running_session_ids(),
             "plan": getattr(self.agent, "plan_state", None),
             "last_compaction": self._recent_compaction_banner(),
+            "interrupted_turn": interrupted_turn,
         })
         if ws_changed:
             self.send({"type": "workspace", **self._workspace_data()})

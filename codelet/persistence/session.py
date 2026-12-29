@@ -369,9 +369,21 @@ class SessionStore:
             self._flushed_archive_count = n
         return n
 
-    def record(self, agent: "AgentLoop", *, initial_prompt: str | None = None) -> Path:
+    def record(
+        self,
+        agent: "AgentLoop",
+        *,
+        initial_prompt: str | None = None,
+        in_progress: dict[str, Any] | None = None,
+    ) -> Path:
         """Atomically write a snapshot of `agent` to disk (live context only;
-        compacted archive is appended incrementally to `{id}.archive.jsonl`)."""
+        compacted archive is appended incrementally to `{id}.archive.jsonl`).
+
+        When `in_progress` is provided (mid-turn checkpoint), an `in_progress`
+        marker is embedded so an abrupt crash/kill can be detected on next resume;
+        passing `in_progress=None` (turn completed/cancelled/handled error)
+        clears any prior marker.
+        """
         workspace = str(self.project_dir.parent.resolve()) if self.project_dir is not None else str(_ws.current())
         summary = self.title
         if not summary:
@@ -390,6 +402,10 @@ class SessionStore:
             snapshot_path=self.path,
         )
         snapshot.update(self.extra)
+        if isinstance(in_progress, dict) and in_progress:
+            snapshot["in_progress"] = dict(in_progress)
+        else:
+            snapshot.pop("in_progress", None)
         path = _write_atomic(self.path, snapshot)
         if self.project_dir is not None:
             # Best-effort: a broken registry must never sink the real save.
@@ -414,6 +430,27 @@ def save_session(agent: "AgentLoop", store: SessionStore | None = None) -> Sessi
     store = store or SessionStore()
     store.record(agent)
     return store
+
+
+def clear_session_in_progress(session_id: str, base_dir: Path | None = None) -> bool:
+    """Atomically remove the `in_progress` crash marker from a saved session."""
+    base_dir = base_dir or SESSION_DIR
+    try:
+        sid = _validate_session_id(session_id, base_dir)
+    except ValueError:
+        return False
+    path = base_dir / f"{sid}.json"
+    if not path.is_file():
+        return False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or "in_progress" not in data:
+            return False
+        data.pop("in_progress", None)
+        _write_atomic(path, data)
+        return True
+    except (OSError, json.JSONDecodeError):
+        return False
 
 
 def load_session(session_id: str, base_dir: Path | None = None, *, lazy_archive: bool = False,
