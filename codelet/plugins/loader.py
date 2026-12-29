@@ -48,6 +48,7 @@ _BUILTIN = {
     "memory": "codelet.plugins.builtin.memory",
     "router": "codelet.plugins.builtin.router",
     "mcp": "codelet.plugins.builtin.mcp",
+    "companion": "codelet.plugins.builtin.companion",
 }
 
 BUILTIN_DESCRIPTIONS: dict[str, str] = {
@@ -58,6 +59,7 @@ BUILTIN_DESCRIPTIONS: dict[str, str] = {
     "memory": "Cross-session typed markdown memory (/memory).",
     "router": "Intent router: make read-only Q&A/planning turns unable to edit files.",
     "mcp": "Bridge external MCP servers (stdio / HTTP) into native codelet tools (/mcp).",
+    "companion": "Optional warm conversational companion style with task isolation & check-in briefs (/companion).",
 }
 
 # Declarative settings schemas for built-in plugins. Third-party or user-authored
@@ -65,6 +67,24 @@ BUILTIN_DESCRIPTIONS: dict[str, str] = {
 # object/class and the Settings Center will auto-render their configuration form.
 BUILTIN_SETTINGS_SCHEMAS: dict[str, list[dict[str, Any]]] = {
     "cockpit": [],
+    "companion": [
+        {
+            "key": "tone",
+            "label": "交流风格档位 (tone)",
+            "type": "select",
+            "options": ["partner", "warm", "crisp"],
+            "default": "partner",
+            "description": "partner：松弛有观点的搭子感（推荐）；warm：更温暖的日常陪伴感；crisp：干练幽默零废话。高危工作区与 PLAN 模式自动切换回严格客观。",
+        },
+        {
+            "key": "companion_name",
+            "label": "搭子称呼 (companion_name)",
+            "type": "string",
+            "default": "codelet",
+            "placeholder": "codelet",
+            "description": "在简报与对话风格中使用的名字。",
+        },
+    ],
     "rag": [
         {
             "key": "inject",
