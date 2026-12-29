@@ -353,6 +353,8 @@ class AgentLoop:
         self.todo_store = todo_store or TodoStore()
         # Persisted plan document state (updated in PLAN mode / web Plan tab).
         self.plan_state: dict[str, Any] | None = None
+        # Persisted session deliverables (Markdown reports, HTML previews, SVG/images/CSV).
+        self.artifacts: list[dict[str, Any]] = []
         # Mode remembered when `enter_plan_mode` temporarily switches into PLAN.
         self._pre_plan_mode: PermissionMode | None = None
         self._on_mode_change: Callable[[str, str], None] | None = on_mode_change

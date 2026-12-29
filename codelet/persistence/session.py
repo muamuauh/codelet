@@ -806,6 +806,7 @@ def _serialize(
         "branch": getattr(agent, "branch", None),
         "archived_count": n_arch,
         "plan": getattr(agent, "plan_state", None),
+        "artifacts": list(getattr(agent, "artifacts", None) or []),
         "telemetry": _telemetry_dump(agent, snapshot_path),
     }
     if include_archived:
@@ -1021,6 +1022,9 @@ def restore_into(agent: "AgentLoop", snapshot: dict[str, Any]) -> None:
     if hasattr(agent, "plan_state"):
         from .plans import normalize_plan_state
         agent.plan_state = normalize_plan_state(snapshot.get("plan"))
+    if hasattr(agent, "artifacts"):
+        from .artifacts import normalize_artifacts
+        agent.artifacts = normalize_artifacts(snapshot.get("artifacts"))
 
 
 # ---------- helpers ----------

@@ -31,6 +31,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
 import sys
 import uuid
 from datetime import datetime, timezone
@@ -39,7 +40,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from .. import __version__, workspace as _ws
@@ -1495,6 +1496,12 @@ class Connection:
             self._clear_plan()
         elif kind == "export_plan_workspace":
             self._export_plan_workspace(frame.get("filename"))
+        elif kind == "pin_artifact":
+            self._pin_artifact(frame.get("path"), title=frame.get("title"))
+        elif kind == "remove_artifact":
+            self._remove_artifact(str(frame.get("id") or ""))
+        elif kind == "clear_artifacts":
+            self._clear_artifacts()
 
     def _todos_frame(self, agent: Any = None, *, just_completed: int = 0) -> dict[str, Any]:
         a = agent or self.agent
@@ -1592,6 +1599,47 @@ class Connection:
             self.send({"type": "error", "message": f"export plan failed: {exc}"})
             return
         self.send({"type": "notice", "message": f"Plan exported to {dest}", "level": "info"})
+
+    def _pin_artifact(self, raw_path: Any, *, title: Any = None) -> None:
+        from ..persistence.artifacts import upsert_artifact
+        path_str = str(raw_path or "").strip()
+        if not path_str:
+            return
+        updated, entry = upsert_artifact(
+            getattr(self.agent, "artifacts", None),
+            path=path_str,
+            workspace=Path(self.workspace),
+            title=str(title) if isinstance(title, str) and title.strip() else None,
+            source="manual",
+        )
+        if entry is None:
+            return
+        self.agent.artifacts = updated
+        if self.store is not None and self.agent.context.messages:
+            with contextlib.suppress(Exception):
+                self.store.record(self.agent)
+        self.send({"type": "artifacts", "artifacts": self.agent.artifacts, "latest_id": entry["id"], "auto_wake": False})
+
+    def _remove_artifact(self, artifact_id: str) -> None:
+        aid = artifact_id.strip()
+        if not aid:
+            return
+        cur = list(getattr(self.agent, "artifacts", None) or [])
+        nxt = [a for a in cur if str(a.get("id") or "") != aid]
+        if len(nxt) == len(cur):
+            return
+        self.agent.artifacts = nxt
+        if self.store is not None and self.agent.context.messages:
+            with contextlib.suppress(Exception):
+                self.store.record(self.agent)
+        self.send({"type": "artifacts", "artifacts": self.agent.artifacts, "auto_wake": False})
+
+    def _clear_artifacts(self) -> None:
+        self.agent.artifacts = []
+        if self.store is not None and self.agent.context.messages:
+            with contextlib.suppress(Exception):
+                self.store.record(self.agent)
+        self.send({"type": "artifacts", "artifacts": [], "auto_wake": False})
 
     def _rename_session(self, sid: str, title: str) -> None:
         clean = title.strip()
@@ -1962,6 +2010,24 @@ class Connection:
                     )
                     plan_updated = True
             just_completed_todos = run_agent.todo_store.archive_completed()
+            # Auto-capture deliverable files (.md reports, .html pages, .svg, images, .csv)
+            # created or edited during this turn into the session's Artifacts list.
+            artifacts_updated = False
+            latest_artifact_id: str | None = None
+            from ..persistence.artifacts import is_auto_capturable_artifact, upsert_artifact
+            for edited_path in list(getattr(run_agent, "last_edited_files", None) or []):
+                if not is_auto_capturable_artifact(edited_path, workspace=run_agent.workspace):
+                    continue
+                next_arts, entry = upsert_artifact(
+                    getattr(run_agent, "artifacts", None),
+                    path=edited_path,
+                    workspace=run_agent.workspace,
+                    source="auto",
+                )
+                if entry is not None:
+                    run_agent.artifacts = next_arts
+                    artifacts_updated = True
+                    latest_artifact_id = entry["id"]
             if run_store is not None:
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(run_store.record, run_agent)
@@ -1969,6 +2035,13 @@ class Connection:
                 for v in viewers:
                     if plan_updated:
                         v.send({"type": "plan", "plan": run_agent.plan_state})
+                    if artifacts_updated:
+                        v.send({
+                            "type": "artifacts",
+                            "artifacts": list(getattr(run_agent, "artifacts", None) or []),
+                            "latest_id": latest_artifact_id,
+                            "auto_wake": True,
+                        })
                     if just_completed_todos > 0:
                         v.send(v._todos_frame(run_agent, just_completed=just_completed_todos))
                     v.send({"type": "telemetry", **run_agent.telemetry.snapshot()})
@@ -2222,6 +2295,7 @@ class Connection:
             "running_sessions": self._running_session_ids(),
             "managed": ms.info(),
             "plan": getattr(self.agent, "plan_state", None),
+            "artifacts": list(getattr(self.agent, "artifacts", None) or []),
             "last_compaction": self._recent_compaction_banner(),
         })
         ms.attach(self.outbound)                      # re-sends any approval waiting for an answer
@@ -3390,6 +3464,7 @@ class Connection:
                 "latest_seq": getattr(self.sink, "latest_seq", 0),
                 "running_sessions": self._running_session_ids(),
                 "plan": getattr(self.agent, "plan_state", None),
+                "artifacts": list(getattr(self.agent, "artifacts", None) or []),
                 "last_compaction": self._recent_compaction_banner(),
             })
             if ws_changed:
@@ -3475,6 +3550,7 @@ class Connection:
                 "latest_seq": getattr(self.sink, "latest_seq", 0),
                 "running_sessions": self._running_session_ids(),
                 "plan": getattr(self.agent, "plan_state", None),
+                "artifacts": list(getattr(self.agent, "artifacts", None) or []),
                 "last_compaction": self._recent_compaction_banner(),
             })
             if ws_changed:
@@ -3552,6 +3628,7 @@ class Connection:
             "latest_seq": getattr(self.sink, "latest_seq", 0),
             "running_sessions": self._running_session_ids(),
             "plan": getattr(self.agent, "plan_state", None),
+            "artifacts": list(getattr(self.agent, "artifacts", None) or []),
             "last_compaction": self._recent_compaction_banner(),
             "interrupted_turn": interrupted_turn,
         })
@@ -6619,6 +6696,147 @@ def create_app(
                 _ws_files_cache.clear()
             _ws_files_cache[key] = (now, files, dirs, mtimes_out)
         return files, dirs, mtimes_out
+
+    @app.get("/api/artifacts/content")
+    def api_artifact_content(
+        request: Request,
+        path: str = "",
+        workspace: str | None = None,
+    ) -> Any:
+        from ..persistence.artifacts import MAX_PREVIEW_BYTES, classify_artifact_path, extract_artifact_title
+        from ..workspace import check_path_access
+
+        raw_path = (path or "").strip()
+        if not raw_path:
+            return JSONResponse({"ok": False, "error": "Missing path parameter"}, status_code=400)
+        ws = _resolve_api_workspace(request, workspace)
+        ws_root = Path(ws).expanduser().resolve()
+        cfg_sbx = _build_sandbox_config(ws) if "_build_sandbox_config" in locals() else None
+        resolved, denial = check_path_access(raw_path, mode="read", sandbox=cfg_sbx, workspace=ws_root)
+        if denial is not None:
+            return JSONResponse({"ok": False, "error": denial}, status_code=403)
+        if not resolved.is_file():
+            return JSONResponse({"ok": False, "error": f"File not found: {raw_path}"}, status_code=404)
+
+        kind = classify_artifact_path(resolved) or "text"
+        try:
+            st = resolved.stat()
+        except OSError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+        try:
+            rel_path = resolved.relative_to(ws_root).as_posix()
+        except ValueError:
+            rel_path = str(resolved)
+        title = extract_artifact_title(resolved, kind, fallback=resolved.name)
+
+        if kind == "image":
+            return {
+                "ok": True,
+                "path": str(resolved),
+                "rel_path": rel_path,
+                "kind": "image",
+                "title": title,
+                "size": st.st_size,
+                "mtime": st.st_mtime,
+                "content": "",
+                "raw_url": f"/api/artifacts/raw?path={urllib.parse.quote(str(resolved))}&workspace={urllib.parse.quote(str(ws_root))}",
+            }
+
+        truncated = False
+        try:
+            with resolved.open("rb") as fh:
+                raw_bytes = fh.read(MAX_PREVIEW_BYTES + 1)
+            if len(raw_bytes) > MAX_PREVIEW_BYTES:
+                raw_bytes = raw_bytes[:MAX_PREVIEW_BYTES]
+                truncated = True
+            text_content = raw_bytes.decode("utf-8", errors="replace")
+        except OSError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+        return {
+            "ok": True,
+            "path": str(resolved),
+            "rel_path": rel_path,
+            "kind": kind,
+            "title": title,
+            "size": st.st_size,
+            "mtime": st.st_mtime,
+            "truncated": truncated,
+            "content": text_content,
+        }
+
+    @app.get("/api/artifacts/raw")
+    def api_artifact_raw(
+        request: Request,
+        path: str = "",
+        workspace: str | None = None,
+    ) -> Any:
+        from ..persistence.artifacts import classify_artifact_path
+        from ..workspace import check_path_access
+
+        raw_path = (path or "").strip()
+        if not raw_path:
+            return JSONResponse({"ok": False, "error": "Missing path"}, status_code=400)
+        ws = _resolve_api_workspace(request, workspace)
+        ws_root = Path(ws).expanduser().resolve()
+        resolved, denial = check_path_access(raw_path, mode="read", workspace=ws_root)
+        if denial is not None:
+            return JSONResponse({"ok": False, "error": denial}, status_code=403)
+        if not resolved.is_file():
+            return JSONResponse({"ok": False, "error": "File not found"}, status_code=404)
+        kind = classify_artifact_path(resolved)
+        if kind != "image":
+            return JSONResponse({"ok": False, "error": "Raw preview only supports image files"}, status_code=400)
+        media_map = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+            ".gif": "image/gif",
+        }
+        media_type = media_map.get(resolved.suffix.lower(), "application/octet-stream")
+        try:
+            data = resolved.read_bytes()
+        except OSError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+        return Response(
+            content=data,
+            media_type=media_type,
+            headers={
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    @app.post("/api/artifacts/open-external")
+    async def api_artifact_open_external(request: Request) -> Any:
+        from ..workspace import check_path_access
+
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        raw_path = str((body or {}).get("path") or "").strip()
+        if not raw_path:
+            return JSONResponse({"ok": False, "error": "Missing path"}, status_code=400)
+        ws = _resolve_api_workspace(request, (body or {}).get("workspace"))
+        ws_root = Path(ws).expanduser().resolve()
+        resolved, denial = check_path_access(raw_path, mode="read", workspace=ws_root)
+        if denial is not None:
+            return JSONResponse({"ok": False, "error": denial}, status_code=403)
+        if not resolved.is_file():
+            return JSONResponse({"ok": False, "error": "File not found"}, status_code=404)
+        try:
+            if sys.platform == "win32":
+                os.startfile(str(resolved))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(resolved)])
+            else:
+                subprocess.Popen(["xdg-open", str(resolved)])
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+        return {"ok": True, "path": str(resolved)}
 
     @app.get("/api/workspace/files")
     def api_workspace_files(
