@@ -1909,6 +1909,107 @@ function _compactTrailingReadOnlyTools(a) {
   _updateReadOnlyGroupLabel(grp);
 }
 
+function _parseSubagentMeta(output) {
+  const txt = String(output || "");
+  const idx = txt.lastIndexOf("[subagent metadata]");
+  if (idx < 0) return null;
+  const line = txt.slice(idx);
+  const pick = (re) => {
+    const m = line.match(re);
+    return m ? m[1] : "";
+  };
+  return {
+    agent_type: pick(/\bagent_type=([a-zA-Z0-9_-]+)/),
+    agent_id: pick(/\bagent_id=(sub_[a-zA-Z0-9]+)/),
+    turns: Number(pick(/\bturns=(\d+)/) || 0),
+    resumed: /\bresumed=True\b/.test(line),
+    worktree_path: pick(/\bworktree='([^']+)'/) || pick(/\bworktree="([^"]+)"/),
+    timed_out: /\btimed_out=True\b/.test(line),
+    max_turns_hit: /\bmax_turns_hit=True\b/.test(line),
+  };
+}
+
+function _applySubagentHeaderChip(card, meta) {
+  if (!card || !meta) return;
+  const head = card.querySelector(":scope > .head");
+  if (!head) return;
+  let chip = head.querySelector(":scope > .tsub-chip");
+  const parts = [];
+  if (meta.agent_type) parts.push(meta.agent_type);
+  if (meta.resumed) parts.push(currentLang === "en" ? "resumed" : "续接");
+  if (meta.isolation === "worktree" || meta.worktree_path) parts.push("worktree");
+  if (!parts.length) return;
+  if (!chip) {
+    chip = el("span", "tsub-chip mono");
+    const anchor = head.querySelector(":scope > .ttime") || head.querySelector(":scope > .badge");
+    if (anchor) head.insertBefore(chip, anchor);
+    else head.appendChild(chip);
+  }
+  chip.textContent = parts.join(" · ");
+  if (meta.agent_id) chip.title = `agent_id: ${meta.agent_id}`;
+}
+
+function _renderSubagentTrace(card) {
+  if (!card || !card._tbody) return;
+  const steps = Array.isArray(card._subTrace) ? card._subTrace : [];
+  const meta = card._subMeta || {};
+  if (!steps.length) return;
+
+  let det = card._tbody.querySelector(":scope > .tsubtrace");
+  if (!det) {
+    det = el("details", "tsubtrace");
+    const sum = el("summary", "tsubtrace-sum");
+    sum.innerHTML = SVG_CHEV_R;
+    sum.appendChild(el("span", "tsubtrace-lbl", ""));
+    det.appendChild(sum);
+    det.appendChild(el("div", "tsubtrace-list mono"));
+    const outAnchor = card._tbody.querySelector(":scope > .t-sec-head");
+    if (outAnchor) card._tbody.insertBefore(det, outAnchor);
+    else card._tbody.appendChild(det);
+  }
+
+  const totalSteps = Number(meta.total_steps || steps.length);
+  const lbl = det.querySelector(".tsubtrace-lbl");
+  if (lbl) {
+    const base = currentLang === "en"
+      ? `SubAgent trace · ${totalSteps} step${totalSteps === 1 ? "" : "s"}`
+      : `子代理执行轨迹 · ${totalSteps} 步`;
+    const extras = [];
+    if (meta.agent_id) extras.push(meta.agent_id);
+    if (meta.worktree_path) extras.push("worktree");
+    if (meta.timed_out) extras.push(currentLang === "en" ? "timeout" : "超时");
+    else if (meta.max_turns_hit) extras.push(currentLang === "en" ? "step cap" : "步数上限");
+    lbl.textContent = extras.length ? `${base} · ${extras.join(" · ")}` : base;
+  }
+
+  const list = det.querySelector(".tsubtrace-list");
+  if (!list) return;
+  list.innerHTML = "";
+  for (const s of steps) {
+    const row = el("div", `tsubtrace-row st-${s.status || "ok"}`);
+    row.appendChild(el("span", "tsubtrace-num", `#${s.step || ""}`));
+    row.appendChild(el("span", "tsubtrace-tool", String(s.tool || "?")));
+    row.appendChild(el("span", "tsubtrace-prev", String(s.preview || "")));
+    const durTxt = s.duration_ms != null && Number.isFinite(Number(s.duration_ms))
+      ? fmtDurationMs(Number(s.duration_ms))
+      : (s.status === "running" ? "…" : "");
+    row.appendChild(el("span", "tsubtrace-dur", durTxt));
+    const glyph = s.status === "error" ? "✕" : (s.status === "running" ? "…" : "✓");
+    row.appendChild(el("span", `tsubtrace-st st-${s.status || "ok"}`, glyph));
+    list.appendChild(row);
+  }
+  if (meta.truncated_steps) {
+    const more = el(
+      "div",
+      "tsubtrace-more",
+      currentLang === "en"
+        ? `Showing first ${steps.length} of ${totalSteps} steps`
+        : `仅展示前 ${steps.length} / ${totalSteps} 步`,
+    );
+    list.appendChild(more);
+  }
+}
+
 function updateSubagentCardProgress(a, ev) {
   if (!a || !ev) return;
   const tid = String(ev.tool_use_id || "");
@@ -1922,6 +2023,26 @@ function updateSubagentCardProgress(a, ev) {
     }
   }
   if (!card) return;
+
+  card._subMeta = Object.assign(card._subMeta || {}, {
+    agent_id: ev.agent_id || card._subMeta?.agent_id || "",
+    agent_type: ev.agent_type || card._subMeta?.agent_type || "",
+    resumed: Boolean(ev.resumed ?? card._subMeta?.resumed),
+    isolation: ev.isolation || card._subMeta?.isolation || "shared",
+    total_steps: ev.total_steps != null ? Number(ev.total_steps) : (ev.step != null ? Number(ev.step) : card._subMeta?.total_steps),
+    truncated_steps: Boolean(ev.truncated_steps ?? card._subMeta?.truncated_steps),
+    worktree_path: ev.worktree_path || card._subMeta?.worktree_path || "",
+    timed_out: Boolean(ev.timed_out ?? card._subMeta?.timed_out),
+    max_turns_hit: Boolean(ev.max_turns_hit ?? card._subMeta?.max_turns_hit),
+  });
+  _applySubagentHeaderChip(card, card._subMeta);
+
+  if (ev.final && Array.isArray(ev.steps)) {
+    card._subTrace = ev.steps.slice();
+    _renderSubagentTrace(card);
+    return;
+  }
+
   let bar = card.querySelector(":scope > .tsubprog");
   if (!bar) {
     bar = el("div", "tsubprog mono");
@@ -1931,10 +2052,25 @@ function updateSubagentCardProgress(a, ev) {
   }
   const step = Number(ev.step || 0);
   const maxT = Number(ev.max_turns || 0);
-  const roleTag = ev.agent_type ? `[${ev.agent_type}] ` : "";
+  const roleTag = ev.agent_type ? `[${ev.agent_type}${ev.resumed ? " ↺" : ""}] ` : "";
   const stepTag = maxT > 0 ? `${step}/${maxT}` : `#${step}`;
   const toolPart = ev.tool ? `${ev.tool}${ev.preview ? ` ${ev.preview}` : ""}` : "";
   bar.textContent = `${roleTag}Step ${stepTag}${toolPart ? ` · ${toolPart}` : ""}`;
+
+  if (step > 0 && ev.tool) {
+    if (!Array.isArray(card._subTrace)) card._subTrace = [];
+    const idx = card._subTrace.findIndex((s) => Number(s.step) === step);
+    const entry = {
+      step,
+      tool: String(ev.tool || "?"),
+      preview: String(ev.preview || ""),
+      status: String(ev.status || "running"),
+      duration_ms: ev.duration_ms != null ? Number(ev.duration_ms) : null,
+    };
+    if (idx >= 0) card._subTrace[idx] = Object.assign(card._subTrace[idx], entry);
+    else if (card._subTrace.length < 40) card._subTrace.push(entry);
+    _renderSubagentTrace(card);
+  }
 }
 
 function appendToolCard(a, { name, input, tool_use_id = "", output = "", is_error = false, status = "running", startedAt = 0, durationMs = null }) {
@@ -2002,6 +2138,14 @@ function appendToolCard(a, { name, input, tool_use_id = "", output = "", is_erro
   card._tbody = tbody;
   card._startedMs = startedMs;
   card._ttime = ttime;
+  if (name === "task") {
+    const parsedMeta = _parseSubagentMeta(output) || (input && typeof input === "object" ? {
+      agent_type: input.agent_type || "",
+      resumed: Boolean(input.resume),
+      isolation: input.isolation || "shared",
+    } : null);
+    if (parsedMeta) _applySubagentHeaderChip(card, parsedMeta);
+  }
   if (is_error) card.classList.add("open");
   a.traceSteps.appendChild(card);
   a.toolCount += 1;
@@ -2296,6 +2440,20 @@ function render(ev) {
         badge.textContent = toolBadge(false, ev.is_error);
         badge.classList.add("just-done");
         if (ev.output) {
+          if (ev.name === "task") {
+            const parsedMeta = _parseSubagentMeta(ev.output);
+            if (parsedMeta) {
+              card._subMeta = Object.assign(card._subMeta || {}, parsedMeta);
+              _applySubagentHeaderChip(card, card._subMeta);
+            }
+            if (Array.isArray(card._subTrace) && card._subTrace.length) {
+              _renderSubagentTrace(card);
+              if (ev.is_error) {
+                const det = card._tbody.querySelector(":scope > .tsubtrace");
+                if (det) det.open = true;
+              }
+            }
+          }
           const outHead = el("div", "t-sec-head");
           outHead.appendChild(el("div", "t-sec-lbl", currentLang === "en" ? "Output" : "输出"));
           const outCopy = el("button", "t-copy-btn", currentLang === "en" ? "Copy" : "复制");
