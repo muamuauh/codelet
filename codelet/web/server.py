@@ -323,6 +323,7 @@ _BUILTIN_SLASH_COMMANDS: list[dict[str, str]] = [
     {"name": "btw", "description": "Ask a quick side question in the Side panel (isolated context)", "source": "builtin"},
     {"name": "compact", "description": "Manually compact conversation context (optional focus note)", "source": "builtin"},
     {"name": "dream", "description": "Consolidate memory & experience, archive stale zero-hit cards & draft skills (`/dream` | `/dream apply`)", "source": "builtin"},
+    {"name": "persona", "description": "Inspect or initialize `~/.codelet/SOUL.md` and `USER.md` (`/persona` | `/persona init`)", "source": "builtin"},
     {"name": "clear", "description": "Clear conversation and start a fresh chat", "source": "builtin"},
     {"name": "plan", "description": "Switch to read-only plan mode (optionally plan a task)", "source": "builtin"},
     {"name": "mode", "description": "Show or switch permission mode (normal|ask|plan|auto)", "source": "builtin"},
@@ -2719,6 +2720,28 @@ class Connection:
                 "level": "info",
                 "format": "markdown",
             })
+            self.send({"type": "turn_done"})
+            return
+        if name == "persona":
+            from ..persona import format_persona_status, init_persona_templates
+
+            sub = rest.strip().lower()
+            if sub in ("init", "create"):
+                res = init_persona_templates(force=False)
+                created_s = "、".join(res["created"]) if res["created"] else "无（均已存在，未覆盖）"
+                msg = (
+                    f"已初始化人格/档案模板：\n- 新建：{created_s}\n\n"
+                    + format_persona_status(
+                        risk_tier=getattr(self.agent.config, "risk_tier", "standard"),
+                        permission_mode=self.agent.config.permission_mode.value,
+                    )
+                )
+            else:
+                msg = format_persona_status(
+                    risk_tier=getattr(self.agent.config, "risk_tier", "standard"),
+                    permission_mode=self.agent.config.permission_mode.value,
+                )
+            self.send({"type": "notice", "message": msg, "level": "info", "format": "markdown"})
             self.send({"type": "turn_done"})
             return
         if name == "help":

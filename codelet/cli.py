@@ -644,6 +644,18 @@ def _handle_slash(
             console.print(f"[red]/btw failed:[/red] {exc}")
         return True, None
 
+    if cmd == "/persona":
+        from .persona import format_persona_status, init_persona_templates
+
+        if rest.strip().lower() in ("init", "create"):
+            res = init_persona_templates(force=False)
+            console.print(f"[green]Persona templates initialized:[/green] created={len(res['created'])}, skipped={len(res['skipped'])}")
+        console.print(format_persona_status(
+            risk_tier=getattr(agent.config, "risk_tier", "standard"),
+            permission_mode=agent.config.permission_mode.value,
+        ))
+        return True, None
+
     if cmd == "/dream":
         from .dream import format_dream_markdown, run_dream
 

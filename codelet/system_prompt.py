@@ -175,6 +175,7 @@ def build_system_prompt(
     sections: list[str] | None = None,
     disabled_skills: "set[str] | None" = None,
     sandbox_summary: str | None = None,
+    persona_section: str | None = None,
 ) -> str:
     all_sorted = sorted(registry.all_tools(), key=lambda t: t.name)
     active_tools = [t for t in all_sorted if not getattr(t, "deferred", False)]
@@ -208,6 +209,9 @@ def build_system_prompt(
     if instructions:
         project_section = f"\n## Project Instructions (CLAUDE.md)\n\n{instructions}"
 
+    # Optional frozen-snapshot persona / user profile (`~/.codelet/SOUL.md` + `USER.md`)
+    persona_block = f"\n\n{persona_section.strip()}" if (persona_section and persona_section.strip()) else ""
+
     # Plugin-contributed sections (e.g. a sandbox notice, RAG capabilities).
     plugin_section = ""
     for text in sections or []:
@@ -226,4 +230,4 @@ def build_system_prompt(
         environment_section=env_sec,
         skill_section=skill_section,
         project_instructions=project_section,
-    ).strip() + plugin_section
+    ).strip() + persona_block + plugin_section

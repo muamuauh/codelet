@@ -1774,7 +1774,13 @@ class AgentLoop:
     def rebuild_system_prompt(self) -> None:
         """(Re)build the system prompt from the current registry/mode/model, plus
         any plugin-contributed sections. Callers use this after a runtime switch."""
+        from .persona import build_persona_section
+
         self._prompt_mode = self.config.permission_mode.value
+        persona_sec = build_persona_section(
+            risk_tier=getattr(self.config, "risk_tier", "standard"),
+            permission_mode=self.config.permission_mode.value,
+        )
         self.context.set_system_prompt(build_system_prompt(
             self.registry,
             permission_mode=self.config.permission_mode.value,
@@ -1783,6 +1789,7 @@ class AgentLoop:
             sections=self._prompt_sections,
             disabled_skills=self._disabled_skills,
             sandbox_summary=self.sandbox_summary(),
+            persona_section=persona_sec,
         ))
 
     # ---------- runtime tool/skill toggles (GUI hot-plug) ----------
