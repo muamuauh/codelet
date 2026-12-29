@@ -644,6 +644,14 @@ def _handle_slash(
             console.print(f"[red]/btw failed:[/red] {exc}")
         return True, None
 
+    if cmd == "/dream":
+        from .dream import format_dream_markdown, run_dream
+
+        do_apply = rest.strip().lower() in ("apply", "--apply")
+        report = run_dream(workspace=agent.workspace, apply=do_apply)
+        console.print(format_dream_markdown(report))
+        return True, None
+
     if cmd == "/compact":
         import asyncio
         try:

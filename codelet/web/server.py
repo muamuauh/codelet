@@ -322,6 +322,7 @@ class WebSocketSink(TurnEventSink):
 _BUILTIN_SLASH_COMMANDS: list[dict[str, str]] = [
     {"name": "btw", "description": "Ask a quick side question in the Side panel (isolated context)", "source": "builtin"},
     {"name": "compact", "description": "Manually compact conversation context (optional focus note)", "source": "builtin"},
+    {"name": "dream", "description": "Consolidate memory & experience, archive stale zero-hit cards & draft skills (`/dream` | `/dream apply`)", "source": "builtin"},
     {"name": "clear", "description": "Clear conversation and start a fresh chat", "source": "builtin"},
     {"name": "plan", "description": "Switch to read-only plan mode (optionally plan a task)", "source": "builtin"},
     {"name": "mode", "description": "Show or switch permission mode (normal|ask|plan|auto)", "source": "builtin"},
@@ -2707,6 +2708,19 @@ class Connection:
             self.send({"type": "notice", "message": f"Exported codelet-{stamp}.md", "level": "info"})
             self.send({"type": "turn_done"})
             return
+        if name == "dream":
+            from ..dream import format_dream_markdown, run_dream
+
+            do_apply = rest.strip().lower() in ("apply", "--apply")
+            report = await asyncio.to_thread(run_dream, workspace=self.workspace, apply=do_apply)
+            self.send({
+                "type": "notice",
+                "message": format_dream_markdown(report),
+                "level": "info",
+                "format": "markdown",
+            })
+            self.send({"type": "turn_done"})
+            return
         if name == "help":
             lines = [f"/{c['name']} — {c['description']}" for c in self._commands_data()]
             self.send({"type": "notice", "message": "\n".join(lines), "level": "info"})
@@ -4902,6 +4916,20 @@ def create_app(
                 c.send({"type": "sandbox_status", **c._sandbox_status_data()})
                 c.send({"type": "tools", "tools": c.agent.tools_state()})
         return {"ok": True, "workspace": ws, "profile": prof}
+
+    @app.post("/api/dream")
+    async def api_dream(request: Request) -> dict[str, Any]:
+        from ..dream import format_dream_markdown, run_dream
+
+        body: dict[str, Any] = {}
+        with contextlib.suppress(Exception):
+            parsed = await request.json()
+            if isinstance(parsed, dict):
+                body = parsed
+        ws = _resolve_api_workspace(request, str(body.get("workspace") or ""))
+        do_apply = bool(body.get("apply", False))
+        report = await asyncio.to_thread(run_dream, workspace=ws, apply=do_apply)
+        return {"ok": True, "report": report, "markdown": format_dream_markdown(report)}
 
     @app.get("/api/autonomy/audit")
     def api_get_autonomy_audit(request: Request) -> dict[str, Any]:
