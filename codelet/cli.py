@@ -150,6 +150,34 @@ def _build_config(args: argparse.Namespace, settings: dict[str, Any]) -> Config:
     if "autonomy" in settings and isinstance(settings["autonomy"], dict):
         from .config import AutonomyConfig
         cfg.autonomy = AutonomyConfig.from_dict(settings["autonomy"])
+    if isinstance(settings.get("allowed_commands"), list):
+        for item in settings["allowed_commands"]:
+            s = str(item or "").strip()
+            if s and s not in cfg.allowed_commands:
+                cfg.allowed_commands.append(s)
+    if isinstance(settings.get("denied_patterns"), list):
+        for item in settings["denied_patterns"]:
+            s = str(item or "").strip()
+            if s and s not in cfg.denied_patterns:
+                cfg.denied_patterns.append(s)
+    if isinstance(settings.get("protected_paths"), list):
+        for item in settings["protected_paths"]:
+            s = str(item or "").strip()
+            if s and s not in cfg.protected_paths:
+                cfg.protected_paths.append(s)
+    if isinstance(settings.get("confirm_patterns"), list):
+        for item in settings["confirm_patterns"]:
+            s = str(item or "").strip()
+            if s and s not in cfg.confirm_patterns:
+                cfg.confirm_patterns.append(s)
+    if "risk_tier" in settings:
+        from .config import normalize_risk_tier
+        cfg.risk_tier = normalize_risk_tier(settings.get("risk_tier"))
+    if "permission_mode_cap" in settings:
+        from .config import PERMISSION_MODE_ORDER
+        cap_val = str(settings.get("permission_mode_cap") or "").strip().lower()
+        if cap_val in PERMISSION_MODE_ORDER:
+            cfg.permission_mode_cap = cap_val
 
     # ---- profile layer (provider, model, base_url, api_key) ----
     profile = resolve_profile(settings, args.profile)
@@ -181,6 +209,12 @@ def _build_config(args: argparse.Namespace, settings: dict[str, Any]) -> Config:
         cfg.api_key = args.api_key
     if args.mode is not None:
         cfg.permission_mode = PermissionMode(args.mode)
+    from .config import clamp_permission_mode
+    cfg.permission_mode, _ = clamp_permission_mode(
+        cfg.permission_mode,
+        cfg.risk_tier,
+        cfg.permission_mode_cap,
+    )
     if getattr(args, "effort", None) is not None:
         eff_arg = str(args.effort).strip().lower()
         if eff_arg in ("auto", "off", "low", "medium", "high"):

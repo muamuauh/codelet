@@ -201,39 +201,113 @@ def _default_user_settings_path() -> Path:
     return Path.home() / ".codelet" / "settings.json"
 
 
-def load_settings(
+_RISK_TIER_STRICTER_ORDER: dict[str, int] = {"standard": 0, "elevated": 1, "high-stakes": 2}
+_PERM_CAP_STRICTER_ORDER: dict[str, int] = {"auto": 0, "normal": 1, "ask": 2, "plan": 3}
+_SANDBOX_MODE_STRICTER_ORDER: dict[str, int] = {"off": 0, "workspace-write": 1, "read-only": 2}
+_SANDBOX_NET_STRICTER_ORDER: dict[str, int] = {"allow": 0, "allowlist": 1, "off": 2}
+
+
+def _union_str_list(base: Any, extra: Any) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for src in (base, extra):
+        if not isinstance(src, (list, tuple)):
+            continue
+        for item in src:
+            s = str(item or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                out.append(s)
+    return out
+
+
+def merge_project_settings(
+    user_cfg: dict[str, Any],
     project_dir: str | Path | None = None,
-    user_path: str | Path | None = None,
+    *,
+    trust_project: bool = True,
 ) -> dict[str, Any]:
-    """Load and merge user + project settings.json. Missing files are silently ignored."""
-    if user_path is None:
-        user_path = _default_user_settings_path()
-    else:
-        user_path = Path(user_path)
+    """Merge `<project_dir>/.codelet/settings.json` onto `user_cfg`.
 
-    if project_dir is None:
-        project_dir = Path.cwd()
-    else:
-        project_dir = Path(project_dir)
-    project_path = project_dir / ".codelet" / "settings.json"
+    When `trust_project=False` (untrusted repository), ONLY defensive/tightening
+    settings are accepted from the project (`denied_patterns`, `protected_paths`,
+    `confirm_patterns`, stricter `risk_tier`, stricter `permission_mode_cap`, and
+    stricter `sandbox.mode`/`sandbox.network`). Permissive settings (`allowed_commands`,
+    `hooks`, `plugins`, `sandbox.mode='off'`, `extra_writable_dirs`, etc.) are
+    ignored to prevent untrusted repos from self-granting execution privileges.
+    """
+    base_cfg = dict(user_cfg) if isinstance(user_cfg, dict) else {}
+    proj_dir = Path(project_dir) if project_dir is not None else Path.cwd()
+    project_cfg = _read_json(proj_dir / ".codelet" / "settings.json")
 
-    user_cfg = _read_json(user_path)
-    project_cfg = _read_json(project_path)
+    merged: dict[str, Any] = dict(base_cfg)
+    if not project_cfg:
+        merged.setdefault("hooks", _merge_hooks(base_cfg.get("hooks") or {}, {}))
+        return merged
 
-    merged: dict[str, Any] = dict(user_cfg)
+    if not trust_project:
+        # Defensive tightening only: union hard redlines & take strictest risk/sandbox levels.
+        for list_key in ("denied_patterns", "protected_paths", "confirm_patterns"):
+            if isinstance(project_cfg.get(list_key), list):
+                merged[list_key] = _union_str_list(base_cfg.get(list_key), project_cfg.get(list_key))
+        p_tier = str(project_cfg.get("risk_tier") or "").strip().lower()
+        u_tier = str(base_cfg.get("risk_tier") or "standard").strip().lower()
+        if p_tier in _RISK_TIER_STRICTER_ORDER and _RISK_TIER_STRICTER_ORDER[p_tier] > _RISK_TIER_STRICTER_ORDER.get(u_tier, 0):
+            merged["risk_tier"] = p_tier
+        p_cap = str(project_cfg.get("permission_mode_cap") or "").strip().lower()
+        u_cap = str(base_cfg.get("permission_mode_cap") or "").strip().lower()
+        if p_cap in _PERM_CAP_STRICTER_ORDER and _PERM_CAP_STRICTER_ORDER[p_cap] > _PERM_CAP_STRICTER_ORDER.get(u_cap, -1):
+            merged["permission_mode_cap"] = p_cap
+        if isinstance(project_cfg.get("sandbox"), dict):
+            u_sbx = dict(base_cfg.get("sandbox") or {}) if isinstance(base_cfg.get("sandbox"), dict) else {}
+            p_sbx = project_cfg["sandbox"]
+            pm = str(p_sbx.get("mode") or "").strip().lower()
+            um = str(u_sbx.get("mode") or "workspace-write").strip().lower()
+            if pm in _SANDBOX_MODE_STRICTER_ORDER and _SANDBOX_MODE_STRICTER_ORDER[pm] > _SANDBOX_MODE_STRICTER_ORDER.get(um, 1):
+                u_sbx["mode"] = pm
+            pn = str(p_sbx.get("network") or "").strip().lower()
+            un = str(u_sbx.get("network") or "allowlist").strip().lower()
+            if pn in _SANDBOX_NET_STRICTER_ORDER and _SANDBOX_NET_STRICTER_ORDER[pn] > _SANDBOX_NET_STRICTER_ORDER.get(un, 1):
+                u_sbx["network"] = pn
+            if p_sbx.get("auto_allow_in_sandbox") is False:
+                u_sbx["auto_allow_in_sandbox"] = False
+            if u_sbx:
+                merged["sandbox"] = u_sbx
+        merged.setdefault("hooks", _merge_hooks(base_cfg.get("hooks") or {}, {}))
+        return merged
+
     for key, value in project_cfg.items():
         if key == "hooks":
-            merged["hooks"] = _merge_hooks(user_cfg.get("hooks") or {}, value or {})
+            merged["hooks"] = _merge_hooks(base_cfg.get("hooks") or {}, value or {})
+        elif key in ("denied_patterns", "protected_paths", "confirm_patterns") and isinstance(value, list):
+            # Defensive lists are always unioned so a project cannot wipe user redlines.
+            merged[key] = _union_str_list(base_cfg.get(key), value)
+        elif key == "allowed_commands" and isinstance(value, list):
+            merged[key] = _union_str_list(base_cfg.get(key), value)
+        elif key == "risk_tier":
+            p_tier = str(value or "").strip().lower()
+            u_tier = str(base_cfg.get("risk_tier") or "standard").strip().lower()
+            if p_tier in _RISK_TIER_STRICTER_ORDER:
+                merged["risk_tier"] = (
+                    p_tier if _RISK_TIER_STRICTER_ORDER[p_tier] >= _RISK_TIER_STRICTER_ORDER.get(u_tier, 0) else u_tier
+                )
+        elif key == "permission_mode_cap":
+            p_cap = str(value or "").strip().lower()
+            u_cap = str(base_cfg.get("permission_mode_cap") or "").strip().lower()
+            if p_cap in _PERM_CAP_STRICTER_ORDER:
+                merged["permission_mode_cap"] = (
+                    p_cap if _PERM_CAP_STRICTER_ORDER[p_cap] >= _PERM_CAP_STRICTER_ORDER.get(u_cap, -1) else u_cap
+                )
         elif key == "pricing" and isinstance(value, dict):
-            base = dict(user_cfg.get("pricing") or {})
+            base = dict(base_cfg.get("pricing") or {})
             base.update(value)
             merged["pricing"] = base
         elif key == "profiles" and isinstance(value, dict):
-            base = dict(user_cfg.get("profiles") or {})
+            base = dict(base_cfg.get("profiles") or {})
             base.update(value)  # project profile entries replace user ones with same name
             merged["profiles"] = base
         elif key == "plugins" and isinstance(value, dict):
-            u_pl = user_cfg.get("plugins") if isinstance(user_cfg.get("plugins"), dict) else {}
+            u_pl = base_cfg.get("plugins") if isinstance(base_cfg.get("plugins"), dict) else {}
             m_pl = dict(u_pl)
             m_pl.update(value)
             # Deep-merge per-plugin config maps so project overrides don't wipe user plugin settings.
@@ -255,7 +329,7 @@ def load_settings(
                 m_pl["config"] = merged_cfg_map
             merged["plugins"] = m_pl
         elif key in ("sandbox", "autonomy", "web_search", "decision_model", "input_prediction") and isinstance(value, dict):
-            base = dict(user_cfg.get(key) or {}) if isinstance(user_cfg.get(key), dict) else {}
+            base = dict(base_cfg.get(key) or {}) if isinstance(base_cfg.get(key), dict) else {}
             for sk, sv in value.items():
                 if isinstance(sv, dict) and isinstance(base.get(sk), dict):
                     sub = dict(base[sk])
@@ -268,8 +342,24 @@ def load_settings(
             merged[key] = value
 
     # Ensure hooks is always a dict so callers can index without checks.
-    merged.setdefault("hooks", _merge_hooks(user_cfg.get("hooks") or {}, project_cfg.get("hooks") or {}))
+    merged.setdefault("hooks", _merge_hooks(base_cfg.get("hooks") or {}, project_cfg.get("hooks") or {}))
     return merged
+
+
+def load_settings(
+    project_dir: str | Path | None = None,
+    user_path: str | Path | None = None,
+    *,
+    trust_project: bool = True,
+) -> dict[str, Any]:
+    """Load and merge user + project settings.json. Missing files are silently ignored."""
+    if user_path is None:
+        user_path = _default_user_settings_path()
+    else:
+        user_path = Path(user_path)
+
+    user_cfg = _read_json(user_path)
+    return merge_project_settings(user_cfg, project_dir=project_dir, trust_project=trust_project)
 
 
 # ---------- profile resolution ----------

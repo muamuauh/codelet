@@ -136,8 +136,8 @@ def test_permission_gate_normal_mode_safe_readonly_with_jev():
     bash = BashTool()
     cfg = Config(permission_mode=PermissionMode.NORMAL)
 
-    # Without Jev: PowerShell pipeline command not in allowed_commands asks for confirmation.
-    cmd = "Get-ChildItem -Recurse | Select-Object -First 20"
+    # Without Jev: arbitrary python one-liner (not statically whitelisted) asks for confirmation.
+    cmd = "python -c \"import pathlib; print(len(list(pathlib.Path('.').glob('*.py'))))\""
     gate_plain = PermissionGate(cfg)
     assert gate_plain.needs_bash_confirmation(bash, {"command": cmd}) is True
 

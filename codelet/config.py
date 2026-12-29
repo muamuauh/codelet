@@ -27,6 +27,52 @@ REASONING_EFFORTS = ("auto", "off", "low", "medium", "high")
 SANDBOX_MODES = ("workspace-write", "read-only", "off")
 SANDBOX_BACKENDS = ("auto", "native", "wsl_bwrap", "docker", "off")
 SANDBOX_NETWORK_MODES = ("allowlist", "off", "allow")
+RISK_TIERS = ("standard", "elevated", "high-stakes")
+PERMISSION_MODE_ORDER: dict[str, int] = {"plan": 0, "ask": 1, "normal": 2, "auto": 3}
+
+
+def normalize_risk_tier(raw: str | None) -> str:
+    val = str(raw or "").strip().lower()
+    return val if val in RISK_TIERS else "standard"
+
+
+def effective_permission_cap(risk_tier: str | None = "standard", explicit_cap: str | None = "") -> str:
+    """Return the strictest effective permission mode ceiling (`plan`/`ask`/`normal`/`auto` or `""`).
+
+    - `high-stakes` defaults to `ask` and can NEVER exceed `normal` (physically blocks `auto`).
+    - `elevated` defaults to `normal` and can NEVER exceed `normal` (physically blocks `auto`).
+    - `standard` has no default cap unless `explicit_cap` is set.
+    """
+    tier = normalize_risk_tier(risk_tier)
+    cap = str(explicit_cap or "").strip().lower()
+    if cap not in PERMISSION_MODE_ORDER:
+        cap = ""
+
+    if tier == "high-stakes":
+        tier_cap = "ask" if not cap else (cap if PERMISSION_MODE_ORDER[cap] <= PERMISSION_MODE_ORDER["normal"] else "normal")
+        return tier_cap
+    if tier == "elevated":
+        tier_cap = "normal" if not cap else (cap if PERMISSION_MODE_ORDER[cap] <= PERMISSION_MODE_ORDER["normal"] else "normal")
+        return tier_cap
+    return cap
+
+
+def clamp_permission_mode(
+    mode: "PermissionMode | str",
+    risk_tier: str | None = "standard",
+    explicit_cap: str | None = "",
+) -> tuple["PermissionMode", bool]:
+    """Clamp `mode` to the effective ceiling for `(risk_tier, explicit_cap)`.
+
+    Returns `(clamped_mode, was_clamped)`.
+    """
+    cur = mode if isinstance(mode, PermissionMode) else PermissionMode(str(mode).strip().lower())
+    cap = effective_permission_cap(risk_tier, explicit_cap)
+    if not cap:
+        return cur, False
+    if PERMISSION_MODE_ORDER[cur.value] > PERMISSION_MODE_ORDER[cap]:
+        return PermissionMode(cap), True
+    return cur, False
 SUPERVISOR_LEVELS = ("conservative", "balanced", "autonomous")
 
 DEFAULT_SANDBOX_ALLOWED_DOMAINS: tuple[str, ...] = (
@@ -64,6 +110,7 @@ class SandboxConfig:
     mode: str = "workspace-write"         # workspace-write | read-only | off
     backend: str = "auto"                 # auto | native | wsl_bwrap | docker | off
     network: str = "allowlist"            # allowlist | off | allow
+    auto_allow_in_sandbox: bool = True    # standard workspaces: skip diff-confirm on bounded workspace edits in NORMAL mode
     allowed_domains: list[str] = field(default_factory=lambda: list(DEFAULT_SANDBOX_ALLOWED_DOMAINS))
     extra_writable_dirs: list[str] = field(default_factory=list)
     extra_readable_dirs: list[str] = field(default_factory=list)
@@ -82,6 +129,7 @@ class SandboxConfig:
             mode=mode,
             backend=backend,
             network=network,
+            auto_allow_in_sandbox=bool(self.auto_allow_in_sandbox),
             allowed_domains=[str(d).strip().lower() for d in (self.allowed_domains or []) if str(d).strip()],
             extra_writable_dirs=[str(p).strip() for p in (self.extra_writable_dirs or []) if str(p).strip()],
             extra_readable_dirs=[str(p).strip() for p in (self.extra_readable_dirs or []) if str(p).strip()],
@@ -99,6 +147,7 @@ class SandboxConfig:
             "mode": c.mode,
             "backend": c.backend,
             "network": c.network,
+            "auto_allow_in_sandbox": c.auto_allow_in_sandbox,
             "allowed_domains": list(c.allowed_domains),
             "extra_writable_dirs": list(c.extra_writable_dirs),
             "extra_readable_dirs": list(c.extra_readable_dirs),
@@ -121,6 +170,8 @@ class SandboxConfig:
             d.backend = str(raw["backend"]).strip().lower()
         if "network" in raw and raw["network"] is not None:
             d.network = str(raw["network"]).strip().lower()
+        if "auto_allow_in_sandbox" in raw and raw["auto_allow_in_sandbox"] is not None:
+            d.auto_allow_in_sandbox = bool(raw["auto_allow_in_sandbox"])
         if isinstance(raw.get("allowed_domains"), list):
             d.allowed_domains = [str(x) for x in raw["allowed_domains"] if str(x).strip()]
         if isinstance(raw.get("extra_writable_dirs"), list):
@@ -392,13 +443,28 @@ class Config:
     # Autonomy & Proactivity (all independently togglable in Settings -> Autonomy)
     autonomy: AutonomyConfig = field(default_factory=AutonomyConfig)
 
-    # Permissions
+    # Permissions & Workspace Risk Policy
     permission_mode: PermissionMode = PermissionMode.ASK
+    risk_tier: str = "standard"               # standard | elevated | high-stakes
+    permission_mode_cap: str = ""             # "" | plan | ask | normal | auto
+    protected_paths: list[str] = field(default_factory=list)
+    confirm_patterns: list[str] = field(default_factory=list)
     allowed_commands: list[str] = field(default_factory=lambda: [
         "ls", "dir", "cat", "head", "tail", "wc", "find", "grep", "rg",
-        "git status", "git diff", "git log", "git branch",
-        "python -m pytest", "pytest", "node --test",
-        "echo", "pwd", "which", "where", "date",
+        "echo", "pwd", "which", "where", "date", "tree", "diff",
+        "git status", "git diff", "git log", "git branch", "git show",
+        "git blame", "git rev-parse", "git tag", "git remote -v",
+        "git ls-files", "git describe", "git shortlog", "git check-ignore",
+        "git stash list", "git config --get", "git config --list",
+        "python -m pytest", "pytest", "python -m unittest", "python -m py_compile",
+        "python --version", "python -V", "python -m pip list", "python -m pip show",
+        "pip list", "pip show", "pip --version",
+        "conda info", "conda env list", "conda list",
+        "uv --version", "uv pip list",
+        "node --test", "node --check", "node -v", "node --version",
+        "npm test", "npm run test", "npm run lint", "npm run typecheck", "npm run check", "npm list",
+        "pnpm test", "pnpm list",
+        "ruff check", "mypy", "flake8", "cargo test", "cargo check", "go test", "go vet",
     ])
     denied_patterns: list[str] = field(default_factory=lambda: [
         "rm -rf /", "rm -rf ~", "sudo rm",
