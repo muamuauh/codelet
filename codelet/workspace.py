@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import sys
 import tempfile
 from contextvars import ContextVar, Token
 from pathlib import Path
@@ -61,7 +62,8 @@ def _is_within(child: Path, parent: Path) -> bool:
 
 def _implicit_read_roots() -> list[Path]:
     """Read-only system locations codelet itself needs to read (spilled tool outputs,
-    installed skills/plans, and codelet's own package files)."""
+    installed skills/plans, codelet's own package files, and active Python/Conda
+    stdlib + site-packages so debugging library tracebacks never hits read denials)."""
     roots: list[Path] = [
         Path(tempfile.gettempdir()) / "codelet-tool-outputs",
         Path(__file__).resolve().parent,
@@ -69,6 +71,20 @@ def _implicit_read_roots() -> list[Path]:
     home = Path.home()
     for sub in ("skills", "plans", "plugins", "plugin-data", "experience", "memory"):
         roots.append(home / ".codelet" / sub)
+    # Active Python / Conda library paths (read-only inspection only; writes stay locked to workspace).
+    for py_root in (Path(sys.prefix), Path(sys.base_prefix)):
+        for sub in ("Lib", "lib"):
+            cand = py_root / sub
+            if cand.is_dir():
+                roots.append(cand)
+    for conda_envs in (
+        home / ".conda" / "envs",
+        home / "miniconda3" / "envs",
+        home / "anaconda3" / "envs",
+        Path("C:/ProgramData/miniconda3/envs"),
+    ):
+        if conda_envs.is_dir():
+            roots.append(conda_envs)
     return roots
 
 

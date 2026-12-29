@@ -836,6 +836,34 @@ class WindowsNativeSandboxBackend(SandboxBackend):
         child_env["TMP"] = str(sbx_temp)
         child_env["CODELET_SANDBOX"] = f"{self.name}:{cfg.mode}"
 
+        # Redirect common Python/Node/ML/linter caches into the writable sandbox
+        # temp tree so `pip`, `uv`, `npm`, `ruff`, `mypy`, `matplotlib`, `pytest`,
+        # etc. never fail with WinError 5 trying to write under %LOCALAPPDATA%.
+        if not read_only:
+            cache_root = sbx_temp / "cache"
+            cache_root.mkdir(parents=True, exist_ok=True)
+            passthrough_upper = {k.upper() for k in (cfg.env_passthrough or ())}
+            for env_key, sub in (
+                ("PIP_CACHE_DIR", "pip"),
+                ("UV_CACHE_DIR", "uv"),
+                ("NPM_CONFIG_CACHE", "npm"),
+                ("YARN_CACHE_FOLDER", "yarn"),
+                ("RUFF_CACHE_DIR", "ruff"),
+                ("MYPY_CACHE_DIR", "mypy"),
+                ("XDG_CACHE_HOME", "xdg"),
+                ("MPLCONFIGDIR", "matplotlib"),
+                ("HF_HOME", "huggingface"),
+                ("TORCH_HOME", "torch"),
+                ("IPYTHONDIR", "ipython"),
+                ("PRE_COMMIT_HOME", "pre-commit"),
+                ("PYTHONPYCACHEPREFIX", "pycache"),
+            ):
+                if env_key in passthrough_upper:
+                    continue
+                target_dir = cache_root / sub
+                target_dir.mkdir(parents=True, exist_ok=True)
+                child_env[env_key] = str(target_dir)
+
         if argv:
             cmdline = subprocess.list2cmdline(argv)
         else:

@@ -38,6 +38,7 @@ _PYTEST_ATEXIT_NOISE_RE = re.compile(
     r"Exception ignored in atexit callback:.*?cleanup_numbered_dir[\s\S]*?(?:PermissionError|WinError 5)[^\n]*",
     re.IGNORECASE,
 )
+_ASSERTION_LINE_RE = re.compile(r"^\s*(?:E\s+|>\s+assert\b|AssertionError:)", re.IGNORECASE)
 
 
 def detect_sandbox_block(
@@ -54,8 +55,14 @@ def detect_sandbox_block(
     if returncode == 0:
         return False, ""
     cleaned = _PYTEST_ATEXIT_NOISE_RE.sub("", output or "")
+    # Ignore pytest assertion lines (e.g. `assert "Permission denied" in r.output`)
+    # so expected permission-test failures never trigger spurious sandbox retry popups.
+    filtered = "\n".join(
+        ln for ln in cleaned.splitlines()
+        if not _ASSERTION_LINE_RE.match(ln)
+    )
     for rx, label in _SANDBOX_BLOCK_PATTERNS:
-        if rx.search(cleaned):
+        if rx.search(filtered):
             return True, label
     return False, ""
 
