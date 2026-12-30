@@ -1,5 +1,8 @@
 "use strict";
 
+const fs = require("fs");
+const path = require("path");
+
 let shell = null;
 try {
   ({ shell } = require("electron"));
@@ -10,6 +13,14 @@ try {
 const RELEASES_URL = "https://github.com/muamuauh/codelet/releases";
 const INITIAL_CHECK_DELAY_MS = 8000;
 const PERIODIC_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000; // 4 hours
+const MAX_LOG_BYTES = 256 * 1024;
+const DEFAULT_UPDATE_CONFIG_YML = [
+  "owner: muamuauh",
+  "repo: codelet",
+  "provider: github",
+  "updaterCacheDirName: codelet-desktop-updater",
+  "",
+].join("\n");
 
 let updater = null;
 let initialized = false;
@@ -19,6 +30,9 @@ let isDownloading = false;
 let downloadedVersion = "";
 let targetVersion = "";
 let lastStatus = { state: "idle", version: "", percent: 0 };
+let lastError = "";
+let lastCheckedAt = "";
+let logFilePath = "";
 let initialTimer = null;
 let periodicTimer = null;
 let boundApp = null;
@@ -26,6 +40,60 @@ let getParentWindow = () => null;
 let getAppTray = () => null;
 let emitStatus = () => {};
 let requestAppQuitForInstall = null;
+
+function _appendLog(level, msg) {
+  if (!logFilePath) return;
+  try {
+    fs.mkdirSync(path.dirname(logFilePath), { recursive: true });
+    try {
+      const st = fs.statSync(logFilePath);
+      if (st.size > MAX_LOG_BYTES) {
+        const tail = fs.readFileSync(logFilePath, "utf8").slice(-Math.floor(MAX_LOG_BYTES / 2));
+        fs.writeFileSync(logFilePath, tail, "utf8");
+      }
+    } catch (_) {}
+    const line = `[${new Date().toISOString()}] [${level}] ${String(msg || "")}\n`;
+    fs.appendFileSync(logFilePath, line, "utf8");
+  } catch (_) {}
+}
+
+function _createUpdaterLogger() {
+  const fmt = (args) => args.map((a) => {
+    if (a instanceof Error) return a.stack || a.message;
+    if (typeof a === "object" && a !== null) {
+      try { return JSON.stringify(a); } catch (_) { return String(a); }
+    }
+    return String(a);
+  }).join(" ");
+  return {
+    info: (...args) => _appendLog("INFO", fmt(args)),
+    warn: (...args) => _appendLog("WARN", fmt(args)),
+    error: (...args) => _appendLog("ERROR", fmt(args)),
+    debug: (...args) => _appendLog("DEBUG", fmt(args)),
+  };
+}
+
+function _ensureUpdateConfig(app, au, resourcesPathOverride = null) {
+  const resPath = resourcesPathOverride !== null ? resourcesPathOverride : process.resourcesPath;
+  const bundledPath = resPath ? path.join(resPath, "app-update.yml") : "";
+  if (bundledPath && fs.existsSync(bundledPath)) {
+    return bundledPath;
+  }
+  if (!app || typeof app.getPath !== "function") return "";
+  try {
+    const userData = app.getPath("userData");
+    if (!userData) return "";
+    const fallbackPath = path.join(userData, "app-update.fallback.yml");
+    fs.mkdirSync(userData, { recursive: true });
+    fs.writeFileSync(fallbackPath, DEFAULT_UPDATE_CONFIG_YML, "utf8");
+    au.updateConfigPath = fallbackPath;
+    _appendLog("WARN", `Bundled app-update.yml missing (${bundledPath || "unknown"}); using fallback config at ${fallbackPath}`);
+    return fallbackPath;
+  } catch (err) {
+    _appendLog("ERROR", `Failed to write fallback app-update.yml: ${err && err.message ? err.message : String(err)}`);
+    return "";
+  }
+}
 
 function _loadUpdater() {
   if (updater !== null) return updater;
@@ -58,7 +126,13 @@ function _publishStatus(status) {
 }
 
 function getUpdateStatus() {
-  return { ...lastStatus, autoUpdate: autoUpdateEnabled };
+  return {
+    ...lastStatus,
+    autoUpdate: autoUpdateEnabled,
+    lastError,
+    lastCheckedAt,
+    logPath: logFilePath,
+  };
 }
 
 function _clearTimers() {
@@ -78,13 +152,25 @@ function _scheduleBackgroundChecks(au) {
   initialTimer = setTimeout(() => {
     initialTimer = null;
     if (!autoUpdateEnabled || isDownloading || downloadedVersion) return;
-    au.checkForUpdates().catch(() => {});
+    lastCheckedAt = new Date().toISOString();
+    _appendLog("INFO", "Triggering initial silent update check");
+    au.checkForUpdates().catch((err) => {
+      const msg = err && err.message ? err.message : String(err);
+      lastError = msg;
+      _appendLog("ERROR", `Initial silent checkForUpdates rejected: ${msg}`);
+    });
   }, INITIAL_CHECK_DELAY_MS);
   if (typeof initialTimer.unref === "function") initialTimer.unref();
 
   periodicTimer = setInterval(() => {
     if (!autoUpdateEnabled || isDownloading || downloadedVersion) return;
-    au.checkForUpdates().catch(() => {});
+    lastCheckedAt = new Date().toISOString();
+    _appendLog("INFO", "Triggering periodic silent update check");
+    au.checkForUpdates().catch((err) => {
+      const msg = err && err.message ? err.message : String(err);
+      lastError = msg;
+      _appendLog("ERROR", `Periodic silent checkForUpdates rejected: ${msg}`);
+    });
   }, PERIODIC_CHECK_INTERVAL_MS);
   if (typeof periodicTimer.unref === "function") periodicTimer.unref();
 }
@@ -110,6 +196,7 @@ function setAutoUpdateEnabled(enabled) {
 async function installDownloadedUpdate() {
   const au = _loadUpdater();
   if (!au || !downloadedVersion) return { ok: false, reason: "not-downloaded" };
+  _appendLog("INFO", `Installing downloaded update ${downloadedVersion} via quitAndInstall(true, true)`);
   _setProgress(-1);
   if (typeof requestAppQuitForInstall === "function") {
     await requestAppQuitForInstall();
@@ -127,6 +214,7 @@ function setupAutoUpdater({
   beforeQuitAndInstall,
   autoUpdate = true,
   updaterOverride = null,
+  resourcesPathOverride = null,
 }) {
   boundApp = app;
   getParentWindow = getMainWindow;
@@ -134,6 +222,13 @@ function setupAutoUpdater({
   emitStatus = typeof onStatus === "function" ? onStatus : () => {};
   requestAppQuitForInstall = beforeQuitAndInstall;
   autoUpdateEnabled = autoUpdate !== false;
+  logFilePath = "";
+  if (app && typeof app.getPath === "function") {
+    try {
+      const userData = app.getPath("userData");
+      if (userData) logFilePath = path.join(userData, "updater.log");
+    } catch (_) {}
+  }
 
   if (updaterOverride !== null) {
     updater = updaterOverride;
@@ -142,6 +237,8 @@ function setupAutoUpdater({
     manualCheckPending = false;
     downloadedVersion = "";
     targetVersion = "";
+    lastError = "";
+    lastCheckedAt = "";
     lastStatus = { state: "idle", version: "", percent: 0 };
   }
 
@@ -150,15 +247,22 @@ function setupAutoUpdater({
   if (!au || initialized) return;
   initialized = true;
 
+  au.logger = _createUpdaterLogger();
+  _ensureUpdateConfig(app, au, resourcesPathOverride);
+
   au.autoDownload = autoUpdateEnabled;
   au.autoInstallOnAppQuit = true;
   au.allowPrerelease = false;
+  const curVer = typeof app.getVersion === "function" ? app.getVersion() : "";
+  _appendLog("INFO", `AutoUpdater initialized (version=${curVer}, autoUpdate=${autoUpdateEnabled})`);
 
   au.on("update-available", (info) => {
     const wasManual = manualCheckPending;
     manualCheckPending = false;
+    lastError = "";
     const ver = info && info.version ? `v${info.version}` : "新版本";
     targetVersion = ver;
+    _appendLog("INFO", `Update available: ${ver} (manual=${wasManual})`);
     if (downloadedVersion === ver) {
       _publishStatus({ state: "downloaded", version: ver, percent: 100, manual: wasManual });
       return;
@@ -209,7 +313,9 @@ function setupAutoUpdater({
   au.on("update-not-available", () => {
     const wasManual = manualCheckPending;
     manualCheckPending = false;
+    lastError = "";
     const curVer = boundApp && typeof boundApp.getVersion === "function" ? `v${boundApp.getVersion()}` : "";
+    _appendLog("INFO", `Up to date (${curVer}, manual=${wasManual})`);
     if (wasManual) {
       _publishStatus({ state: "up-to-date", version: curVer, percent: 0, manual: true });
     }
@@ -217,8 +323,10 @@ function setupAutoUpdater({
 
   au.on("update-downloaded", (info) => {
     isDownloading = false;
+    lastError = "";
     const ver = info && info.version ? `v${info.version}` : (targetVersion || "新版本");
     downloadedVersion = ver;
+    _appendLog("INFO", `Update downloaded and ready: ${ver}`);
     _setProgress(-1, `codelet — ${ver} 已就绪，重启以自动更新`);
     // No intrusive OS modal popup — renderer displays top-right "重启以更新" pill.
     _publishStatus({ state: "downloaded", version: ver, percent: 100 });
@@ -230,6 +338,8 @@ function setupAutoUpdater({
     isDownloading = false;
     _setProgress(-1);
     const msg = err && err.message ? err.message : String(err);
+    lastError = msg;
+    _appendLog("ERROR", `AutoUpdater error (manual=${wasManual}): ${msg}`);
     if (wasManual) {
       _publishStatus({ state: "error", version: targetVersion, message: msg, manual: true });
     }
@@ -267,6 +377,8 @@ async function checkForUpdates(app, { manual = true } = {}) {
     return { ok: true, state: "downloading", version: targetVersion };
   }
   manualCheckPending = Boolean(manual);
+  lastCheckedAt = new Date().toISOString();
+  _appendLog("INFO", `Checking for updates (manual=${manualCheckPending})`);
   if (manual) {
     _publishStatus({ state: "checking", version: "", percent: 0, manual: true });
   }
@@ -275,6 +387,8 @@ async function checkForUpdates(app, { manual = true } = {}) {
     return { ok: true };
   } catch (err) {
     const msg = err && err.message ? err.message : String(err);
+    lastError = msg;
+    _appendLog("ERROR", `checkForUpdates threw (manual=${manualCheckPending}): ${msg}`);
     if (manualCheckPending) {
       manualCheckPending = false;
       _publishStatus({ state: "error", version: targetVersion, message: msg, manual: true });
@@ -292,6 +406,9 @@ function _resetUpdaterForTests() {
   isDownloading = false;
   downloadedVersion = "";
   targetVersion = "";
+  lastError = "";
+  lastCheckedAt = "";
+  logFilePath = "";
   lastStatus = { state: "idle", version: "", percent: 0 };
   boundApp = null;
 }

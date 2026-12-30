@@ -162,6 +162,76 @@ test("Silent background auto-updater downloads without modals, exposes status, a
   }
 });
 
+test("Auto-updater writes fallback app-update.yml when bundled config is missing and logs silent errors", () => {
+  updaterMod._resetUpdaterForTests();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "codelet-updater-test-"));
+  const emptyResDir = path.join(tmpDir, "resources-empty");
+  const fullResDir = path.join(tmpDir, "resources-full");
+  const userDataDir = path.join(tmpDir, "userData");
+  fs.mkdirSync(emptyResDir, { recursive: true });
+  fs.mkdirSync(fullResDir, { recursive: true });
+  fs.writeFileSync(path.join(fullResDir, "app-update.yml"), "provider: github\nowner: muamuauh\nrepo: codelet\n", "utf8");
+
+  try {
+    // 1. Missing bundled app-update.yml -> writes fallback in userData and assigns updateConfigPath
+    const fakeAu = new EventEmitter();
+    fakeAu.checkForUpdates = async () => {};
+    fakeAu.updateConfigPath = null;
+    const statuses = [];
+    const fakeApp = {
+      isPackaged: true,
+      getVersion: () => "0.1.35",
+      getPath: (name) => (name === "userData" ? userDataDir : tmpDir),
+    };
+
+    updaterMod.setupAutoUpdater({
+      app: fakeApp,
+      getMainWindow: () => null,
+      getTray: () => null,
+      autoUpdate: true,
+      updaterOverride: fakeAu,
+      resourcesPathOverride: emptyResDir,
+      onStatus: (st) => statuses.push(st),
+    });
+
+    assert.ok(fakeAu.updateConfigPath && fs.existsSync(fakeAu.updateConfigPath));
+    const yml = fs.readFileSync(fakeAu.updateConfigPath, "utf8");
+    assert.ok(yml.includes("provider: github"));
+    assert.ok(yml.includes("owner: muamuauh"));
+    assert.ok(yml.includes("repo: codelet"));
+    assert.ok(yml.includes("updaterCacheDirName: codelet-desktop-updater"));
+    assert.ok(fakeAu.logger && typeof fakeAu.logger.error === "function");
+
+    // Silent background error is logged and stored in lastError without emitting UI error toast
+    fakeAu.emit("error", new Error("net::ERR_CONNECTION_TIMED_OUT"));
+    assert.equal(statuses.length, 0);
+    const st = updaterMod.getUpdateStatus();
+    assert.equal(st.lastError, "net::ERR_CONNECTION_TIMED_OUT");
+    assert.ok(st.logPath && fs.existsSync(st.logPath));
+    const logText = fs.readFileSync(st.logPath, "utf8");
+    assert.ok(logText.includes("Bundled app-update.yml missing"));
+    assert.ok(logText.includes("ERR_CONNECTION_TIMED_OUT"));
+
+    // 2. Existing bundled app-update.yml -> does NOT override updateConfigPath
+    updaterMod._resetUpdaterForTests();
+    const fakeAu2 = new EventEmitter();
+    fakeAu2.checkForUpdates = async () => {};
+    fakeAu2.updateConfigPath = null;
+    updaterMod.setupAutoUpdater({
+      app: fakeApp,
+      getMainWindow: () => null,
+      getTray: () => null,
+      autoUpdate: false,
+      updaterOverride: fakeAu2,
+      resourcesPathOverride: fullResDir,
+    });
+    assert.equal(fakeAu2.updateConfigPath, null);
+  } finally {
+    updaterMod._resetUpdaterForTests();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test("Renderer and Electron IPC wire top-right update pill and autoUpdate setting", () => {
   const repoRoot = path.resolve(__dirname, "..");
   const html = fs.readFileSync(path.join(repoRoot, "codelet", "web", "static", "index.html"), "utf8");
