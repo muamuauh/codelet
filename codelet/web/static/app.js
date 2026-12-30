@@ -1583,15 +1583,46 @@ function _updateTraceScrollCue(a) {
 function _syncTraceAutoScroll(a) {
   if (!a || !a.traceSteps || !a.traceEl) return;
   if (!a.traceEl.classList.contains("running") || !a.traceEl.open) return;
-  const run = () => {
+  const scrollToEnd = () => {
     if (!a.traceSteps) return;
     if (!a._traceUserScrolledUp) {
+      a._traceProgScrollUntil = Date.now() + 180;
       a.traceSteps.scrollTop = a.traceSteps.scrollHeight;
+      a._traceLastScrollTop = a.traceSteps.scrollTop;
     }
     _updateTraceScrollCue(a);
   };
-  if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
-  else run();
+  scrollToEnd();
+  if (typeof requestAnimationFrame === "function") {
+    if (a._traceScrollRaf && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(a._traceScrollRaf);
+    }
+    a._traceScrollRaf = requestAnimationFrame(() => {
+      a._traceScrollRaf = 0;
+      scrollToEnd();
+    });
+  }
+}
+
+function _handleTraceScroll(a) {
+  if (!a || !a.traceSteps) return;
+  const steps = a.traceSteps;
+  const curTop = Number(steps.scrollTop || 0);
+  const prevTop = Number(a._traceLastScrollTop || 0);
+  const nearBottom = (steps.scrollHeight - curTop - steps.clientHeight) < 24;
+  if (nearBottom) {
+    a._traceUserScrolledUp = false;
+  } else {
+    const movedUp = curTop < prevTop - 2;
+    const inProgWindow = Date.now() < Number(a._traceProgScrollUntil || 0);
+    // Only pause auto-follow when the viewport actually moved upward (user scroll / drag),
+    // never when new rows append at the bottom and increase scrollHeight while scrollTop stays put.
+    if (movedUp && !inProgWindow) {
+      a._traceUserScrolledUp = true;
+    }
+  }
+  a._traceLastScrollTop = curTop;
+  _updateTraceScrollCue(a);
 }
 
 function ensureTrace(a, { open = true, running = true } = {}) {
@@ -1614,14 +1645,19 @@ function ensureTrace(a, { open = true, running = true } = {}) {
   jumpBtn.addEventListener("click", (ev) => {
     ev.stopPropagation();
     a._traceUserScrolledUp = false;
+    a._traceProgScrollUntil = Date.now() + 180;
     steps.scrollTop = steps.scrollHeight;
+    a._traceLastScrollTop = steps.scrollTop;
     _updateTraceScrollCue(a);
   });
-  steps.addEventListener("scroll", () => {
-    const nearBottom = (steps.scrollHeight - steps.scrollTop - steps.clientHeight) < 24;
-    a._traceUserScrolledUp = !nearBottom;
-    _updateTraceScrollCue(a);
+  steps.addEventListener("wheel", (ev) => {
+    if (ev && ev.deltaY < 0 && steps.scrollHeight > steps.clientHeight + 4) {
+      a._traceUserScrolledUp = true;
+      a._traceProgScrollUntil = 0;
+      _updateTraceScrollCue(a);
+    }
   }, { passive: true });
+  steps.addEventListener("scroll", () => _handleTraceScroll(a), { passive: true });
   wrap.appendChild(fadeTop);
   wrap.appendChild(steps);
   wrap.appendChild(jumpBtn);
@@ -1773,6 +1809,7 @@ function flushTraceThinking(a) {
       }
     }
     if (stickBody) body.scrollTop = body.scrollHeight;
+    if (typeof _syncTraceAutoScroll === "function" && !a._traceUserScrolledUp) _syncTraceAutoScroll(a);
     updateTraceSummary(a, { done: false });
     if (atBottom()) scroll();
   }
@@ -2574,6 +2611,19 @@ function render(ev) {
       const m = String(ev.mode || "").trim().toLowerCase();
       if (m && MODE_ICONS[m]) {
         updateModeUI(m);
+        if (m !== "plan" && current && current.body) {
+          current.body.querySelectorAll(':scope > .pa-card.is-resolved[data-inferred="1"]').forEach((c) => {
+            const b = c.querySelector(":scope > .pa-head > .pa-badge");
+            const ver = c.dataset.version || "1";
+            if (b) {
+              b.className = "pa-badge is-approved";
+              b.textContent = currentLang === "en"
+                ? `✓ Plan v${ver} approved · ${m.toUpperCase()}`
+                : `✓ 方案 v${ver} 已批准 · 切至 ${m.toUpperCase()} 执行`;
+            }
+            delete c.dataset.inferred;
+          });
+        }
         const chip = $("mode-chip");
         if (chip) {
           chip.classList.remove("is-pulsing");
@@ -3116,8 +3166,14 @@ async function downloadMarkdown(filename, content) {
   if (api && typeof api.saveMarkdown === "function") {
     try {
       const res = await api.saveMarkdown(filename, content);
-      if (res && res.ok && res.path) pushNotice(`Exported conversation to ${res.path}`, "info");
-      else if (res && !res.canceled && res.error) pushNotice(`Export failed: ${res.error}`, "error");
+      if (res && res.ok && res.path) {
+        const msg = currentLang === "en" ? `Exported to ${res.path}` : `已导出到 ${res.path}`;
+        const onClick = typeof api.revealPath === "function" ? () => api.revealPath(res.path) : null;
+        showToast(msg, { level: "ok", duration: 5000, onClick });
+      } else if (res && !res.canceled && res.error) {
+        const errMsg = currentLang === "en" ? `Export failed: ${res.error}` : `导出失败: ${res.error}`;
+        showToast(errMsg, { level: "err", duration: 7000 });
+      }
       return;
     } catch (_) {}
   }
@@ -12731,7 +12787,7 @@ function showUserQuestion(ev) {
     head.appendChild(badge);
     card.appendChild(head);
 
-    if (!skipped && answersObj && typeof answersObj === "object") {
+    if (!skipped && answersObj && typeof answersObj === "object" && Object.keys(answersObj).length) {
       const list = el("div", "uq-res-list");
       questions.forEach((q) => {
         const ans = answersObj[q.id] || {};
@@ -12919,17 +12975,22 @@ function showUserQuestion(ev) {
 
   activeQuestionCards.set(reqId, {
     card,
-    resolveUI: () => { if (!submitted) renderResolved(true, {}); },
+    resolveUI: (rev) => {
+      if (submitted) return;
+      const hasAnswers = Boolean(rev && rev.answers && typeof rev.answers === "object" && Object.keys(rev.answers).length);
+      const skipped = rev && typeof rev.skipped === "boolean" ? rev.skipped : false;
+      renderResolved(skipped, hasAnswers ? rev.answers : {});
+    },
   });
   renderBody();
   scroll(true);
 }
 
 function onUserQuestionResolved(ev) {
-  const entry = activeQuestionCards.get(String(ev.id || ""));
+  const entry = activeQuestionCards.get(String((ev && ev.id) || ""));
   if (entry) {
-    entry.resolveUI();
-    activeQuestionCards.delete(String(ev.id || ""));
+    entry.resolveUI(ev || {});
+    activeQuestionCards.delete(String((ev && ev.id) || ""));
   }
 }
 
@@ -12973,6 +13034,9 @@ function showPlanApprovalCard(ev) {
   const card = el("div", "pa-card");
   card.dataset.reqId = reqId;
   if (current && current.body) {
+    // Supersede earlier resolved plan cards in the same turn so v3/v4/v5 don't pile up
+    // (full version history remains browsable in the right-hand Artifacts/Plan drawer).
+    current.body.querySelectorAll(":scope > .pa-card.is-resolved").forEach((old) => old.remove());
     current.body.appendChild(card);
   } else {
     appendTransientNote(card);
@@ -12992,14 +13056,19 @@ function showPlanApprovalCard(ev) {
   function renderResolved(decision, fb, modeUsed) {
     submitted = true;
     card.classList.add("is-resolved");
+    card.dataset.version = String(version);
     card.innerHTML = "";
     const head = el("div", "pa-head");
-    const badgeCls = decision === "approve" ? "pa-badge is-approved" : (decision === "revise" ? "pa-badge is-revise" : "pa-badge");
+    const badgeCls = decision === "approve"
+      ? "pa-badge is-approved"
+      : (decision === "revise" ? "pa-badge is-revise" : (decision === "reject" ? "pa-badge" : "pa-badge is-approved"));
     const badgeTxt = decision === "approve"
       ? (isEn ? `✓ Plan v${version} approved · ${modeUsed.toUpperCase()}` : `✓ 方案 v${version} 已批准 · 切至 ${modeUsed.toUpperCase()} 执行`)
       : decision === "revise"
         ? (isEn ? `✎ Revision requested (v${version})` : `✎ 已退回修订方案（v${version}）`)
-        : (isEn ? `Staying in PLAN mode (v${version})` : `暂不执行，留在 Plan 模式（v${version}）`);
+        : decision === "reject"
+          ? (isEn ? `Staying in PLAN mode (v${version})` : `暂不执行，留在 Plan 模式（v${version}）`)
+          : (isEn ? `✓ Plan v${version} resolved` : `✓ 方案 v${version} 已处理`);
     head.appendChild(el("span", badgeCls, badgeTxt));
     head.appendChild(el("span", "pa-title-sm", title));
     if (planMd.trim()) {
@@ -13010,12 +13079,14 @@ function showPlanApprovalCard(ev) {
         let preview = card.querySelector(":scope > .pa-body");
         if (preview) {
           preview.remove();
+          card.classList.remove("is-expanded");
           viewBtn.textContent = isEn ? "View Plan" : "查看方案";
         } else {
           preview = el("div", "pa-body md");
           preview.innerHTML = renderMarkdown(planMd);
           wireCodeCopies(preview);
           card.appendChild(preview);
+          card.classList.add("is-expanded");
           viewBtn.textContent = isEn ? "Hide Plan" : "收起方案";
         }
       };
@@ -13147,17 +13218,33 @@ function showPlanApprovalCard(ev) {
 
   activePlanApprovalCards.set(reqId, {
     card,
-    resolveUI: () => { if (!submitted) renderResolved("reject", "", chosenTarget); },
+    resolveUI: (rev) => {
+      if (submitted) return;
+      const dec = rev && rev.decision ? String(rev.decision) : "";
+      const mode = rev && rev.target_mode ? String(rev.target_mode) : chosenTarget;
+      const fb = rev && rev.feedback ? String(rev.feedback) : "";
+      if (!dec) {
+        if (activeMode && activeMode !== "plan") {
+          renderResolved("approve", fb, activeMode);
+        } else {
+          card.dataset.inferred = "1";
+          renderResolved("", fb, mode);
+        }
+      } else {
+        delete card.dataset.inferred;
+        renderResolved(dec, fb, mode);
+      }
+    },
   });
   renderBody();
   scroll(true);
 }
 
 function onPlanApprovalResolved(ev) {
-  const entry = activePlanApprovalCards.get(String(ev.id || ""));
+  const entry = activePlanApprovalCards.get(String((ev && ev.id) || ""));
   if (entry) {
-    entry.resolveUI();
-    activePlanApprovalCards.delete(String(ev.id || ""));
+    entry.resolveUI(ev || {});
+    activePlanApprovalCards.delete(String((ev && ev.id) || ""));
   }
 }
 

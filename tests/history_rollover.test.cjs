@@ -432,7 +432,8 @@ test('Plan A center-pane typography stack and live trace 260px auto-scroll contr
   assert.match(css, /\.msg \.body > \*\s*\{\s*order:\s*2;\s*\}/);
   assert.match(css, /\.msg \.turn-trace\s*\{\s*order:\s*1;\s*\}/);
   assert.match(css, /\.msg \.uq-card\s*\{\s*order:\s*2;\s*\}/);
-  assert.match(css, /\.msg \.pa-card,\s*\.msg \.plan-review-box,\s*\.msg \.msg-cp-btn,\s*\.msg \.att\s*\{\s*order:\s*4;\s*\}/);
+  assert.match(css, /\.msg \.pa-card:not\(\.is-resolved\),\s*\.msg \.plan-review-box,\s*\.msg \.msg-cp-btn,\s*\.msg \.att\s*\{\s*order:\s*4;\s*\}/);
+  assert.match(css, /\.msg \.pa-card\.is-resolved\s*\{\s*order:\s*2;\s*\}/);
   assert.match(css, /\.hist-bucket\s*\{\s*border:\s*0;/);
   assert.match(css, /\.turn-trace\.running \.trace-steps\s*\{[^}]*max-height:\s*260px;/);
   assert.match(css, /\.turn-trace \.trace-steps > \*\s*\{\s*flex-shrink:\s*0;/);
@@ -485,9 +486,22 @@ test('Plan A center-pane typography stack and live trace 260px auto-scroll contr
   assert.equal(a.traceWrap.classList.contains('has-top-fade'), true);
   assert.equal(a.traceJumpBtn.classList.contains('hidden'), true);
 
-  // User scrolls up -> auto-scroll pauses and jump button appears
-  a._traceUserScrolledUp = true;
+  // Regression guard: a new step increasing scrollHeight before an async scroll event fires
+  // must NOT falsely latch _traceUserScrolledUp = true when scrollTop never moved upward.
+  a.traceSteps.scrollTop = 260; // clamped real max scrollTop (520 - 260)
+  a._traceLastScrollTop = 260;
+  a.traceSteps.scrollHeight = 580; // new step added (+60px) before async scroll fires
+  a._traceProgScrollUntil = 0;
+  ctx._handleTraceScroll(a);
+  assert.equal(a._traceUserScrolledUp, false);
+  ctx._syncTraceAutoScroll(a);
+  assert.equal(a.traceSteps.scrollTop, 580);
+
+  // Genuine upward scroll by user (scrollTop decreases outside programmatic window) pauses auto-follow
   a.traceSteps.scrollTop = 100;
+  a._traceProgScrollUntil = 0;
+  ctx._handleTraceScroll(a);
+  assert.equal(a._traceUserScrolledUp, true);
   ctx._syncTraceAutoScroll(a);
   assert.equal(a.traceSteps.scrollTop, 100);
   assert.equal(a.traceJumpBtn.classList.contains('hidden'), false);

@@ -715,10 +715,11 @@ details.nav[open] > summary .chev { transform: rotate(180deg); }
 .msg .uq-card { order: 2; }
 .msg .bubble { order: 3; }
 .msg .thinking { order: 3; }
-.msg .pa-card,
+.msg .pa-card:not(.is-resolved),
 .msg .plan-review-box,
 .msg .msg-cp-btn,
 .msg .att { order: 4; }
+.msg .pa-card.is-resolved { order: 2; }
 .msg .msg-head {
   order: 5;
   display: flex; align-items: center; gap: 8px;
@@ -2618,13 +2619,39 @@ sup.plan-hl-tag.submitted {
   animation: plan-fade-in .15s ease;
 }
 .pa-card.is-resolved {
-  padding: 10px 14px;
+  margin: 6px 0 8px;
+  padding: 8px 12px;
   border-color: var(--border);
   box-shadow: none;
-  opacity: .92;
-  max-height: 180px;
+  opacity: .9;
+  gap: 6px;
+  max-height: 120px;
   overflow: hidden;
   transition: opacity .35s ease, max-height .35s ease, margin .35s ease, padding .35s ease, border-width .35s ease;
+}
+.pa-card.is-resolved.is-expanded {
+  max-height: 560px;
+}
+.pa-card.is-resolved > .pa-head {
+  flex-wrap: nowrap;
+}
+.pa-card.is-resolved .pa-badge {
+  flex: none;
+}
+.pa-card.is-resolved .pa-title-sm {
+  flex: 1; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.pa-card.is-resolved .plan-btn {
+  flex: none;
+}
+.pa-card.is-resolved .pa-dismiss {
+  margin-left: 0; flex: none;
+}
+.pa-resolved-note {
+  font-size: 12px; color: var(--muted); line-height: 1.45;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 .pa-card.is-fading {
   opacity: 0;
