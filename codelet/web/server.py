@@ -1085,14 +1085,21 @@ class Connection:
             "id": req_id,
             "questions": questions,
         })
+        result: dict[str, Any] | None = None
         try:
-            return await fut
+            result = await fut
+            return result
         finally:
             target_sink.pending_questions.pop(req_id, None)
-            target_sink._emit({
+            resolved_ev: dict[str, Any] = {
                 "type": "user_question_resolved",
                 "id": req_id,
-            })
+            }
+            if isinstance(result, dict):
+                resolved_ev["skipped"] = bool(result.get("skipped", False))
+                if isinstance(result.get("answers"), dict):
+                    resolved_ev["answers"] = result["answers"]
+            target_sink._emit(resolved_ev)
 
     def _resolve_question(self, req_id: str, answer: dict[str, Any]) -> bool:
         """Resolve a pending `ask_user_question` across this connection, sibling
@@ -1139,14 +1146,24 @@ class Connection:
             "version": int(payload.get("version") or 1),
             "target_mode": str(payload.get("target_mode") or "auto"),
         })
+        result: dict[str, Any] | None = None
         try:
-            return await fut
+            result = await fut
+            return result
         finally:
             target_sink.pending_plan_approvals.pop(req_id, None)
-            target_sink._emit({
+            resolved_ev: dict[str, Any] = {
                 "type": "plan_approval_resolved",
                 "id": req_id,
-            })
+            }
+            if isinstance(result, dict):
+                if result.get("decision"):
+                    resolved_ev["decision"] = str(result["decision"])
+                if result.get("target_mode"):
+                    resolved_ev["target_mode"] = str(result["target_mode"])
+                if result.get("feedback"):
+                    resolved_ev["feedback"] = str(result["feedback"])
+            target_sink._emit(resolved_ev)
 
     def _resolve_plan_approval(self, req_id: str, response: dict[str, Any]) -> bool:
         """Resolve a pending `exit_plan_mode` approval across this connection,

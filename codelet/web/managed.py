@@ -379,8 +379,10 @@ class ManagedSession:
             "summary": str(frame.get("diff") or frame.get("title") or frame.get("summary") or "")[:300],
         })
         self.manager.changed(attention_for=self)
+        result: Any = None
         try:
-            return await fut
+            result = await fut
+            return result
         finally:
             self.pending.pop(req_id, None)
             if not self.pending and not self._cancel_requested:
@@ -388,9 +390,22 @@ class ManagedSession:
             if frame["type"] == "permission_request":
                 self.sink.emit({"type": "permission_resolved", "id": req_id}, record=False)
             elif frame["type"] == "user_question":
-                self.sink.emit({"type": "user_question_resolved", "id": req_id}, record=False)
+                resolved_ev: dict[str, Any] = {"type": "user_question_resolved", "id": req_id}
+                if isinstance(result, dict):
+                    resolved_ev["skipped"] = bool(result.get("skipped", False))
+                    if isinstance(result.get("answers"), dict):
+                        resolved_ev["answers"] = result["answers"]
+                self.sink.emit(resolved_ev, record=False)
             elif frame["type"] == "plan_approval_request":
-                self.sink.emit({"type": "plan_approval_resolved", "id": req_id}, record=False)
+                resolved_ev = {"type": "plan_approval_resolved", "id": req_id}
+                if isinstance(result, dict):
+                    if result.get("decision"):
+                        resolved_ev["decision"] = str(result["decision"])
+                    if result.get("target_mode"):
+                        resolved_ev["target_mode"] = str(result["target_mode"])
+                    if result.get("feedback"):
+                        resolved_ev["feedback"] = str(result["feedback"])
+                self.sink.emit(resolved_ev, record=False)
             self.manager.changed()
 
     def resolve(self, req_id: str, value: Any) -> bool:
