@@ -5449,6 +5449,17 @@ function openInChatTodos() {
   setTodoSheetOpen(true);
 }
 
+function formatActiveTodoSummary(t) {
+  if (!t) return "";
+  const content = String(t.content || "").trim();
+  const active = String(t.activeForm || t.active_form || "").trim();
+  if (!active) return content;
+  if (!content) return active;
+  if (content.startsWith(active) && content.length > active.length) return content;
+  if (active.length < content.length * 0.65 && content.length - active.length >= 6) return content;
+  return active;
+}
+
 function renderTodos(todos, completedBatches = undefined, justCompleted = 0) {
   const list = Array.isArray(todos) ? todos : [];
   currentTodos = list;
@@ -5496,7 +5507,7 @@ function renderTodos(todos, completedBatches = undefined, justCompleted = 0) {
   } else {
     bar.classList.remove("hidden");
     bar.classList.toggle("all-done", allDone);
-    $("tb-text").textContent = active ? (active.activeForm || active.content) : (allDone ? (currentLang === "en" ? "All tasks completed" : "全部任务已完成") : list[0].content);
+    $("tb-text").textContent = active ? formatActiveTodoSummary(active) : (allDone ? (currentLang === "en" ? "All tasks completed" : "全部任务已完成") : list[0].content);
     $("tb-count").textContent = `${done}/${list.length}`;
     if (allDone) {
       setTodoSheetOpen(false);
@@ -5520,7 +5531,7 @@ function renderTodos(todos, completedBatches = undefined, justCompleted = 0) {
       else if (t.status === "in_progress") ic.textContent = "●";
       else ic.textContent = "○";
       li.appendChild(ic);
-      li.appendChild(el("span", null, t.status === "in_progress" && t.activeForm ? t.activeForm : t.content));
+      li.appendChild(el("span", null, t.content || t.activeForm || ""));
       li.addEventListener("click", () => {
         const next = currentTodos.map((item, i) => (
           i === idx

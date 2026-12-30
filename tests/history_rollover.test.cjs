@@ -540,6 +540,25 @@ test('Plan 2A right-sidebar switcher and in-chat expandable Tasks contract', () 
     ctx.formatThinkingPreview('**Identifying Tool Call** check `quant-ops` guard'),
     'Identifying Tool Call check quant-ops guard'
   );
+
+  // Active todo summary prefers full content when activeForm is a terse stub (e.g. "Phase 4")
+  const todoCtx = vm.createContext({});
+  vm.runInContext(
+    app.slice(app.indexOf('function formatActiveTodoSummary('), app.indexOf('function renderTodos(')),
+    todoCtx
+  );
+  assert.equal(
+    todoCtx.formatActiveTodoSummary({ content: 'Phase 4：脚本/邮件/调参层支持 live profile', activeForm: 'Phase 4' }),
+    'Phase 4：脚本/邮件/调参层支持 live profile'
+  );
+  assert.equal(
+    todoCtx.formatActiveTodoSummary({ content: 'Phase 4：脚本/邮件/调参层支持 live profile', activeForm: '实现 Phase 4' }),
+    'Phase 4：脚本/邮件/调参层支持 live profile'
+  );
+  assert.equal(
+    todoCtx.formatActiveTodoSummary({ content: 'Fix auth bug', activeForm: 'Fixing auth bug' }),
+    'Fixing auth bug'
+  );
 });
 
 
