@@ -181,3 +181,32 @@ def test_ws_pin_remove_and_resume_artifacts_and_ui_sandbox_contract(tmp_path, mo
     assert 'iframe.setAttribute("sandbox", "allow-scripts")' in app_js
     assert "allow-same-origin" not in app_js
     assert ".art-html-frame" in css
+
+
+def test_should_capture_turn_as_plan_blocks_soft_plan_and_edited_turns():
+    from codelet.persistence.plans import should_capture_turn_as_plan
+    from codelet.plugins.base import TurnPolicy
+
+    # 1. Soft-routed plan (read_only=False) in AUTO mode must NOT overwrite plan_state
+    a_soft = AgentLoop(config=Config(permission_mode=PermissionMode.AUTO), registry=ToolRegistry(), client=_NoopClient())
+    a_soft._turn = TurnPolicy("plan", read_only=False, note="soft")
+    assert should_capture_turn_as_plan(a_soft) is False
+
+    # 2. Strict read-only plan turn with no edits -> capture
+    a_ro = AgentLoop(config=Config(permission_mode=PermissionMode.AUTO), registry=ToolRegistry(), client=_NoopClient())
+    a_ro._turn = TurnPolicy("plan", read_only=True, note="strict")
+    assert should_capture_turn_as_plan(a_ro) is True
+
+    # 3. PLAN permission mode with no edits -> capture
+    a_plan = AgentLoop(config=Config(permission_mode=PermissionMode.PLAN), registry=ToolRegistry(), client=_NoopClient())
+    assert should_capture_turn_as_plan(a_plan) is True
+
+    # 4. Any turn that edited workspace files -> never capture as draft plan
+    a_plan.last_edited_files = ["src/qtf/analysis/attribution.py"]
+    assert should_capture_turn_as_plan(a_plan) is False
+    a_ro.last_edited_files = ["src/qtf/analysis/attribution.py"]
+    assert should_capture_turn_as_plan(a_ro) is False
+
+    # 5. Approving a plan clears soft `plan` turn policy so post-approval execution never re-captures
+    a_soft._apply_plan_decision("T", "# Plan", {"decision": "approve", "target_mode": "auto"}, PermissionMode.AUTO)
+    assert a_soft._turn is not None and a_soft._turn.label == "edit"

@@ -3095,7 +3095,7 @@ class AgentLoop:
             prev_val = self.config.permission_mode.value
             self.set_permission_mode(target)
             self._pre_plan_mode = None
-            if self._turn is not None and self._turn.read_only:
+            if self._turn is not None and (self._turn.read_only or self._turn.label == "plan"):
                 self._turn = TurnPolicy("edit", read_only=False, note="")
                 emit_fn = getattr(self._sink, "_emit", None)
                 if callable(emit_fn):

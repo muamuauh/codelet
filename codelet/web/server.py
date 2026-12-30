@@ -60,6 +60,7 @@ from ..persistence.plans import (
     delete_plan_file,
     export_plan_to_workspace,
     set_plan_status as apply_plan_status,
+    should_capture_turn_as_plan,
     update_plan_state,
 )
 from ..persistence.session import (
@@ -1996,11 +1997,7 @@ class Connection:
             finally:
                 run_agent._on_step_checkpoint = None
             plan_updated = False
-            is_plan_turn = (
-                run_agent.config.permission_mode == PermissionMode.PLAN
-                or getattr(getattr(run_agent, "_turn", None), "label", "") == "plan"
-            )
-            if is_plan_turn and isinstance(final_text, str) and final_text.strip():
+            if should_capture_turn_as_plan(run_agent) and isinstance(final_text, str) and final_text.strip():
                 with contextlib.suppress(Exception):
                     run_agent.plan_state = update_plan_state(
                         getattr(run_agent, "plan_state", None),

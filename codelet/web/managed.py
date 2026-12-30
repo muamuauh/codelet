@@ -32,7 +32,7 @@ from ..config import PermissionMode
 from .outbound import FrameSink
 from ..llm.failures import error_frame
 from .turn_events import TurnEventSink, turn_done
-from ..persistence.plans import update_plan_state
+from ..persistence.plans import should_capture_turn_as_plan, update_plan_state
 from ..persistence.session import (
     SessionStore,
     _replace_with_retry,
@@ -251,6 +251,8 @@ class ManagedSession:
             failure: dict[str, Any] | None = None
             cancelled = False
             plan_updated = False
+            artifacts_updated = False
+            latest_artifact_id: str | None = None
             try:
                 images = self.manager.images_for(attachments)
                 final_text = await self.agent.run_async(
@@ -259,11 +261,7 @@ class ManagedSession:
                     turn_source=source,
                     turn_origin=origin,
                 )
-                is_plan_turn = (
-                    self.agent.config.permission_mode == PermissionMode.PLAN
-                    or getattr(getattr(self.agent, "_turn", None), "label", "") == "plan"
-                )
-                if is_plan_turn and isinstance(final_text, str) and final_text.strip():
+                if should_capture_turn_as_plan(self.agent) and isinstance(final_text, str) and final_text.strip():
                     with contextlib.suppress(Exception):
                         self.agent.plan_state = update_plan_state(
                             getattr(self.agent, "plan_state", None),
@@ -272,6 +270,20 @@ class ManagedSession:
                             status="draft",
                         )
                         plan_updated = True
+                from ..persistence.artifacts import is_auto_capturable_artifact, upsert_artifact
+                for edited_path in list(getattr(self.agent, "last_edited_files", None) or []):
+                    if not is_auto_capturable_artifact(edited_path, workspace=self.agent.workspace):
+                        continue
+                    next_arts, entry = upsert_artifact(
+                        getattr(self.agent, "artifacts", None),
+                        path=edited_path,
+                        workspace=self.agent.workspace,
+                        source="auto",
+                    )
+                    if entry is not None:
+                        self.agent.artifacts = next_arts
+                        artifacts_updated = True
+                        latest_artifact_id = entry["id"]
             except asyncio.CancelledError:
                 cancelled = True
                 self.cancelled_last_turn = True
@@ -293,6 +305,13 @@ class ManagedSession:
                 self.busy = False
                 if plan_updated:
                     self.sink.emit({"type": "plan", "plan": self.agent.plan_state}, record=False)
+                if artifacts_updated:
+                    self.sink.emit({
+                        "type": "artifacts",
+                        "artifacts": list(getattr(self.agent, "artifacts", None) or []),
+                        "latest_id": latest_artifact_id,
+                        "auto_wake": True,
+                    }, record=False)
                 if just_completed_todos > 0:
                     self.sink.emit({
                         "type": "todos",

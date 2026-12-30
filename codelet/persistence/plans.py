@@ -218,3 +218,24 @@ def export_plan_to_workspace(
     except ValueError as exc:
         raise ValueError("export filename must stay inside the workspace") from exc
     return _write_text_atomic(target, content)
+
+
+def should_capture_turn_as_plan(agent: Any) -> bool:
+    """Return True only when a completed turn was genuinely a read-only planning
+    turn that did not mutate workspace files.
+
+    Prevents soft-routed `plan` turns (`read_only=False`) that actually executed
+    code edits from overwriting the session's `plan_state` with a post-fix report.
+    """
+    if getattr(agent, "last_edited_files", None):
+        return False
+    from ..config import PermissionMode
+    cfg = getattr(agent, "config", None)
+    if getattr(cfg, "permission_mode", None) == PermissionMode.PLAN:
+        return True
+    turn = getattr(agent, "_turn", None)
+    return bool(
+        turn is not None
+        and getattr(turn, "label", "") == "plan"
+        and getattr(turn, "read_only", False)
+    )
