@@ -428,6 +428,11 @@ test('Plan A center-pane typography stack and live trace 260px auto-scroll contr
   assert.match(css, /--body-fs:\s*15px;/);
   assert.match(css, /--measure-w:\s*clamp\(780px,\s*88cqw,\s*1180px\);/);
   assert.match(css, /\.msg\.user \.body\s*\{\s*align-items:\s*flex-end;/);
+  // Regression guard: interactive cards (.uq-card, .pa-card, .plan-review-box, .msg-cp-btn, .att) must never default to order:0 above .turn-trace
+  assert.match(css, /\.msg \.body > \*\s*\{\s*order:\s*2;\s*\}/);
+  assert.match(css, /\.msg \.turn-trace\s*\{\s*order:\s*1;\s*\}/);
+  assert.match(css, /\.msg \.uq-card\s*\{\s*order:\s*2;\s*\}/);
+  assert.match(css, /\.msg \.pa-card,\s*\.msg \.plan-review-box,\s*\.msg \.msg-cp-btn,\s*\.msg \.att\s*\{\s*order:\s*4;\s*\}/);
   assert.match(css, /\.hist-bucket\s*\{\s*border:\s*0;/);
   assert.match(css, /\.turn-trace\.running \.trace-steps\s*\{[^}]*max-height:\s*260px;/);
   assert.match(css, /\.turn-trace \.trace-steps > \*\s*\{\s*flex-shrink:\s*0;/);
