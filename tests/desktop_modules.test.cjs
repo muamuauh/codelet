@@ -254,6 +254,23 @@ test("Renderer and Electron IPC wire top-right update pill and autoUpdate settin
   assert.ok(pkg.build.files.includes("wake_check.js"));
 });
 
+test("All HTML data-i18n* and JS t() keys exist in both I18N.zh and I18N.en", () => {
+  const repoRoot = path.resolve(__dirname, "..");
+  const html = fs.readFileSync(path.join(repoRoot, "codelet", "web", "static", "index.html"), "utf8");
+  const js = fs.readFileSync(path.join(repoRoot, "codelet", "web", "static", "app.js"), "utf8");
+  const m = js.match(/const I18N = (\{[\s\S]*?\n\});/);
+  assert.ok(m, "I18N table not found in app.js");
+  // eslint-disable-next-line no-new-func
+  const I18N = new Function(`return (${m[1]});`)();
+  const keys = new Set();
+  for (const hit of html.matchAll(/data-i18n(?:-[a-z]+)?="([^"]+)"/g)) keys.add(hit[1]);
+  for (const hit of js.matchAll(/\bt\(\s*["']([^"']+)["']\s*[,)]/g)) keys.add(hit[1]);
+  const missingZh = [...keys].filter((k) => !Object.prototype.hasOwnProperty.call(I18N.zh, k));
+  const missingEn = [...keys].filter((k) => !Object.prototype.hasOwnProperty.call(I18N.en, k));
+  assert.deepEqual(missingZh, [], `Missing zh i18n keys: ${missingZh.join(", ")}`);
+  assert.deepEqual(missingEn, [], `Missing en i18n keys: ${missingEn.join(", ")}`);
+});
+
 test("shouldProceedWake gates --wake-check launches on due user or plugin targets", () => {
   const { shouldProceedWake } = require("../desktop/wake_check.js");
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "codelet-wake-"));

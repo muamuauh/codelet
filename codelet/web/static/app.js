@@ -339,6 +339,7 @@ const I18N = {
     "turn.continue_prompt": "继续",
     "turn.open_settings": "调整上限",
     "turn.resumed": "已继续执行",
+    "ms.auto.title": "自动化工作台",
   },
   en: {
     "side.activity": "Activity",
@@ -556,6 +557,7 @@ const I18N = {
     "turn.continue_prompt": "Continue",
     "turn.open_settings": "Adjust limit",
     "turn.resumed": "Resumed",
+    "ms.auto.title": "Automations",
   },
 };
 
@@ -574,6 +576,15 @@ function brandText(s) {
 }
 function assistantName() { return brand.assistant_name || brand.app_name || "codelet"; }
 
+function hasI18nKey(key) {
+  return Boolean(
+    key && (
+      (I18N[currentLang] && Object.prototype.hasOwnProperty.call(I18N[currentLang], key)) ||
+      (I18N.zh && Object.prototype.hasOwnProperty.call(I18N.zh, key))
+    )
+  );
+}
+
 function t(key) {
   const raw = (I18N[currentLang] && I18N[currentLang][key]) || (I18N.zh && I18N.zh[key]) || key;
   return brandText(raw);
@@ -587,15 +598,15 @@ function applyLanguage(lang) {
 
   document.querySelectorAll("[data-i18n]").forEach((node) => {
     const key = node.getAttribute("data-i18n");
-    if (key) node.textContent = t(key);
+    if (key && hasI18nKey(key)) node.textContent = t(key);
   });
   document.querySelectorAll("[data-i18n-ph]").forEach((node) => {
     const key = node.getAttribute("data-i18n-ph");
-    if (key) node.placeholder = t(key);
+    if (key && hasI18nKey(key)) node.placeholder = t(key);
   });
   document.querySelectorAll("[data-i18n-prompt]").forEach((node) => {
     const key = node.getAttribute("data-i18n-prompt");
-    if (key) node.dataset.prompt = t(key);
+    if (key && hasI18nKey(key)) node.dataset.prompt = t(key);
   });
   applyBrandCopy();
 
