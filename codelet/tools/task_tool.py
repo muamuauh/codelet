@@ -61,8 +61,7 @@ class TaskTool(Tool):
         worker_turns = int(getattr(self._parent.config, "subagent_max_turns", PER_SUBAGENT_TURN_CAP))
         explore_turns = min(worker_turns, EXPLORE_DEFAULT_TURN_CAP)
         return (
-            "Spawn a SubAgent in an isolated context (multiple calls run in parallel) and return a concise summary. "
-            f"Use 'effort' (quick/standard/thorough) or 'max_turns' to size the step budget to task difficulty. "
+            "Spawn a SubAgent in an isolated context (parallel-capable) and return a summary. "
             f"Defaults: explore={explore_turns}, worker={worker_turns} steps, max depth {max_depth}."
         )
 
@@ -72,46 +71,25 @@ class TaskTool(Tool):
             "type": "object",
             "properties": {
                 "description": {"type": "string", "description": "Short task label (3-7 words)."},
-                "prompt": {"type": "string", "description": "Self-contained task prompt (no parent context)."},
+                "prompt": {"type": "string", "description": "Self-contained prompt (no parent context)."},
                 "agent_type": {
                     "type": "string",
                     "enum": ["explore", "worker"],
-                    "description": (
-                        "Role preset: always pick 'explore' for read-only codebase search, audits, log triage, "
-                        "or web/doc research (fast, slim prefix, parallel-safe); pick 'worker' for tasks that "
-                        "edit files or run shell/tests."
-                    ),
+                    "description": "'explore' (read-only search/audit/research) or 'worker' (edits/shell/tests).",
                 },
                 "effort": {
                     "type": "string",
                     "enum": ["quick", "standard", "thorough"],
-                    "description": (
-                        "Task difficulty / step-budget tier: 'quick' (12 explore / 18 worker steps for targeted lookups), "
-                        "'standard' (default: 20 explore / 35 worker steps for routine audits or single-module edits), "
-                        "'thorough' (35 explore / 60 worker steps with extended timeout for multi-file refactors or deep audits)."
-                    ),
+                    "description": "Budget tier: quick (12/18), standard (20/35), thorough (35/60 steps).",
                 },
-                "allowed_tools": {"type": "array", "items": {"type": "string"}, "description": "Tool name whitelist."},
-                "max_turns": {
-                    "type": "integer",
-                    "description": "Optional exact step cap override (1-100); takes precedence over 'effort' when specified.",
-                },
-                "timeout_seconds": {"type": "number", "description": "Soft timeout in seconds (0 = unlimited)."},
-                "resume": {
-                    "type": "string",
-                    "description": (
-                        "Optional agent_id from a prior task's metadata to continue that subagent's warm "
-                        "context and KV cache instead of starting from scratch."
-                    ),
-                },
+                "allowed_tools": {"type": "array", "items": {"type": "string"}, "description": "Tool whitelist."},
+                "max_turns": {"type": "integer", "description": "Exact step cap override (1-100)."},
+                "timeout_seconds": {"type": "number", "description": "Soft timeout in seconds (0=unlimited)."},
+                "resume": {"type": "string", "description": "Prior agent_id to continue warm context."},
                 "isolation": {
                     "type": "string",
                     "enum": ["shared", "worktree"],
-                    "description": (
-                        "Workspace isolation for 'worker' subagents: 'shared' (default) edits the active "
-                        "workspace with per-file serialization; 'worktree' runs in a temporary detached git "
-                        "worktree so parallel workers never conflict."
-                    ),
+                    "description": "'shared' (default) or 'worktree' (isolated git worktree for parallel workers).",
                 },
             },
             "required": ["description", "prompt"],
