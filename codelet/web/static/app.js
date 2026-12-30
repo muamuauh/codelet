@@ -3142,6 +3142,13 @@ const BUILTIN_INSPECTOR_TABS = [
 ];
 const _PLUGIN_PANEL_SVG = '<svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>';
 const _inspectorBadges = { changes: 0, schedules: 0, planStatus: "", artifacts: 0 };
+let activeMainView = "chat"; // "chat" | "automations" | "plugin:<id>"
+let _mountedPluginPaneId = null;
+const _sandboxedAppFrames = new Map(); // HTMLIFrameElement -> { panelId }
+const _loadedAppPanels = new Set();
+let _msSchedCache = { jobs: [], pluginJobs: [] };
+let _msSelectedSchedId = null; // job.id or "__new__"
+let _msFreqPreset = "weekdays";
 let openInspectorTabs = ["changes", "plan", "btw", "cockpit", "schedules"];
 let autoOpenInspectorEnabled = (() => {
   try { return localStorage.getItem("codelet_insp_auto_open") !== "0"; } catch (_) { return true; }
@@ -15687,10 +15694,7 @@ async function loadGoalsBoard() {
 }
 
 // ---------- Main Stage View Router, Wide Automations Workspace & Sandboxed Plugin App Bridge ----------
-let activeMainView = "chat"; // "chat" | "automations" | "plugin:<id>"
-let _mountedPluginPaneId = null;
-const _sandboxedAppFrames = new Map(); // HTMLIFrameElement -> { panelId }
-const _loadedAppPanels = new Set();
+// (State vars declared near top of inspector section so bootstrap/applyTheme never hit TDZ.)
 
 function _collectHostThemeTokens() {
   const root = document.documentElement;
@@ -15937,9 +15941,6 @@ $("ms-auto-refresh")?.addEventListener("click", () => {
 });
 
 // --- Wide Automations Master-Detail Controller ---
-let _msSchedCache = { jobs: [], pluginJobs: [] };
-let _msSelectedSchedId = null; // job.id or "__new__"
-let _msFreqPreset = "weekdays";
 
 function _msBuildCronFromVisual(freq, timeVal) {
   const [hh, mm] = String(timeVal || "09:00").split(":").map((n) => Math.max(0, parseInt(n, 10) || 0));
