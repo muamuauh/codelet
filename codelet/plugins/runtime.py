@@ -27,7 +27,7 @@ from typing import Any, Callable
 
 # Bumped whenever the PluginContext surface grows. Plugins can feature-detect
 # with `ctx.api_version >= 2` or, more precisely, `ctx.has("background")`.
-PLUGIN_API_VERSION = 5
+PLUGIN_API_VERSION = 6
 
 CAPABILITIES: frozenset[str] = frozenset({
     # v1
@@ -53,6 +53,9 @@ CAPABILITIES: frozenset[str] = frozenset({
     "confirm",         # await ctx.confirm(title, preview) -> bool (interactive approval modal)
     # v5
     "gateway",         # app.open_ws_channel / proxy_http / subscribe_events / start_session_prompt
+    # v6
+    "main_stage_panels",  # register_panel(..., placement="inspector|main|both", nav_entry=..., layout=...)
+    "plugin_apps",        # ctx.register_app(id, title, html, on_rpc=...) -> sandboxed HTML/JS micro-frontend
 })
 
 

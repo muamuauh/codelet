@@ -7087,6 +7087,66 @@ def create_app(
                 return res
         return {"id": panel_id, "error": "panel not found"}
 
+    @app.get("/api/panels/{panel_id}/app")
+    def api_panel_app_html(panel_id: str, request: Request) -> Any:
+        for conn in _viewers(request):
+            html, err = conn.agent.render_app_html(panel_id)
+            if html is not None:
+                bridge = (
+                    "<script>(function(){"
+                    "var seq=0,pending={},themeCbs=[],curTheme={};"
+                    f"var pid={json.dumps(panel_id)};"
+                    "function applyTheme(t){if(!t||typeof t!=='object')return;curTheme=t;"
+                    "var r=document.documentElement;if(t.mode)r.dataset.theme=t.mode;"
+                    "Object.keys(t).forEach(function(k){if(k.indexOf('--')===0)r.style.setProperty(k,t[k]);});"
+                    "themeCbs.forEach(function(fn){try{fn(t);}catch(_){}});}"
+                    "window.addEventListener('message',function(e){var d=e.data;if(!d||typeof d!=='object')return;"
+                    "if(d.type==='codelet_theme'){applyTheme(d.tokens);return;}"
+                    "if(d.type==='codelet_rpc_result'&&d.id&&pending[d.id]){"
+                    "var p=pending[d.id];delete pending[d.id];"
+                    "if(d.payload&&d.payload.ok===false)p.reject(new Error(d.payload.error||'RPC failed'));"
+                    "else p.resolve(d.payload);}});"
+                    "function rpc(method,params){return new Promise(function(resolve,reject){"
+                    "var id='rpc_'+(++seq)+'_'+Date.now().toString(36);"
+                    "pending[id]={resolve:resolve,reject:reject};"
+                    "window.parent.postMessage({type:'codelet_rpc',id:id,panelId:pid,method:String(method||''),params:params||{}},'*');});}"
+                    "window.codeletApp={panelId:pid,rpc:rpc,"
+                    "notify:function(message,level){return rpc('host/notify',{message:message,level:level||'info'});},"
+                    "submitPrompt:function(text,opts){return rpc('host/submit_prompt',Object.assign({text:text},opts||{}));},"
+                    "openChat:function(){return rpc('host/open_chat',{});},"
+                    "onTheme:function(fn){if(typeof fn==='function'){themeCbs.push(fn);if(Object.keys(curTheme).length)fn(curTheme);}},"
+                    "getTheme:function(){return curTheme;}};"
+                    "window.parent.postMessage({type:'codelet_app_ready',panelId:pid},'*');"
+                    "})();</script>"
+                )
+                lower = html.lower()
+                head_idx = lower.find("<head>")
+                if head_idx >= 0:
+                    injected = html[: head_idx + 6] + bridge + html[head_idx + 6 :]
+                else:
+                    injected = bridge + html
+                return {"ok": True, "id": panel_id, "html": injected}
+            if err and err != "panel not found":
+                return JSONResponse({"ok": False, "id": panel_id, "error": err}, status_code=400)
+        return JSONResponse({"ok": False, "id": panel_id, "error": "panel not found"}, status_code=404)
+
+    @app.post("/api/panels/{panel_id}/rpc")
+    async def api_panel_rpc(panel_id: str, request: Request) -> Any:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "Body must be an object"}, status_code=400)
+        method = str(body.get("method") or "").strip()
+        params = body.get("params") if isinstance(body.get("params"), dict) else {}
+        for conn in _viewers(request):
+            panel = conn.agent._applied_plugins.panels.get(panel_id)
+            if panel is not None:
+                res = await conn.agent.invoke_panel_rpc(panel_id, method, params)
+                return res
+        return JSONResponse({"ok": False, "error": f"panel '{panel_id}' not found"}, status_code=404)
+
     @app.post("/api/permissions/{req_id}/respond")
     async def api_respond_permission(req_id: str, request: Request) -> Any:
         try:

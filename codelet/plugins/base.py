@@ -59,14 +59,20 @@ class TurnPolicy:
     note: str = ""
 
 
+VALID_PANEL_PLACEMENTS = frozenset({"inspector", "main", "both"})
+VALID_PANEL_LAYOUTS = frozenset({"auto", "single", "grid", "master-detail"})
+
+
 @dataclass
 class PluginPanel:
-    """Dynamic UI panel registered by a plugin for the Web Inspector drawer.
+    """Dynamic UI panel or full-page sandboxed App registered by a plugin.
 
-    `render()` returns a JSON-serializable dict (either `{"markdown": "..."}`,
-    `{"sections": [{"title": ..., "items": [{"label": ..., "value": ..., "badge": ...}]}]}`,
-    or plain text/key-values) rendered generically by the Web UI without hardcoding
-    plugin-specific HTML.
+    Declarative panels return a JSON-serializable dict from `render()` and can
+    display in the right Inspector (`placement="inspector"`), take over the
+    center Main Stage (`placement="main"`), or switch freely (`placement="both"`).
+    Custom HTML/JS micro-frontends registered via `ctx.register_app(...)` set
+    `app_html` and optional `on_rpc(method, params)` and run inside a sandboxed
+    iframe with host theme tokens + JSON-RPC `postMessage` bridge.
     """
     id: str
     title: str
@@ -74,6 +80,12 @@ class PluginPanel:
     plugin: str = ""
     description: str = ""
     auto_refresh_seconds: int | None = None
+    placement: str = "inspector"
+    nav_entry: bool = False
+    icon: str = ""
+    layout: str = "auto"
+    app_html: str | Callable[[], str] | None = None
+    on_rpc: Callable[[str, dict[str, Any]], Any] | None = None
 
 
 PromptMiddleware = Callable[[str], str]
@@ -330,11 +342,16 @@ class PluginContext:
         *,
         description: str = "",
         auto_refresh_seconds: int | None = None,
+        placement: str = "inspector",
+        nav_entry: bool = False,
+        icon: str = "",
+        layout: str = "auto",
     ) -> None:
-        """Register a dynamic Inspector panel for the Web workbench.
+        """Register a dynamic UI panel for the Web workbench (Inspector and/or Main Stage).
 
-        A positive auto_refresh_seconds opts into visible-only, user-adjustable
-        polling instead of plugin-driven pushes. Keep ordinary renders read-only.
+        `placement`: `"inspector"` (default right drawer), `"main"` (full-width
+        center Main Stage), or `"both"` (supports one-click pop-out/dock toggle).
+        `nav_entry=True` adds a first-class shortcut in the left sidebar.
         """
         if auto_refresh_seconds is not None and (
             type(auto_refresh_seconds) is not int or auto_refresh_seconds < 1
@@ -343,6 +360,12 @@ class PluginContext:
         pid = panel_id.strip()
         if not pid:
             raise ValueError("panel_id must not be empty")
+        norm_place = str(placement or "inspector").strip().lower()
+        if norm_place not in VALID_PANEL_PLACEMENTS:
+            raise ValueError(f"placement must be one of {sorted(VALID_PANEL_PLACEMENTS)}")
+        norm_layout = str(layout or "auto").strip().lower()
+        if norm_layout not in VALID_PANEL_LAYOUTS:
+            norm_layout = "auto"
         self.panels.append(
             PluginPanel(
                 id=pid,
@@ -351,6 +374,53 @@ class PluginContext:
                 plugin=self.plugin_name,
                 description=description.strip(),
                 auto_refresh_seconds=auto_refresh_seconds,
+                placement=norm_place,
+                nav_entry=bool(nav_entry or norm_place == "main"),
+                icon=str(icon or "").strip()[:16],
+                layout=norm_layout,
+            )
+        )
+
+    def register_app(
+        self,
+        app_id: str,
+        title: str,
+        html: str | Callable[[], str],
+        *,
+        on_rpc: Callable[[str, dict[str, Any]], Any] | None = None,
+        placement: str = "main",
+        nav_entry: bool = True,
+        icon: str = "",
+        description: str = "",
+    ) -> None:
+        """Register a sandboxed custom HTML/JS micro-frontend plugin view.
+
+        Rendered inside `<iframe sandbox="allow-scripts">` with host CSS theme
+        variables auto-injected and a `window.codeletApp.rpc(method, params)`
+        JSON-RPC bridge backed by `on_rpc`.
+        """
+        pid = app_id.strip()
+        if not pid:
+            raise ValueError("app_id must not be empty")
+        if not (isinstance(html, str) or callable(html)):
+            raise ValueError("html must be a string or zero-arg callable returning HTML")
+        norm_place = str(placement or "main").strip().lower()
+        if norm_place not in VALID_PANEL_PLACEMENTS:
+            raise ValueError(f"placement must be one of {sorted(VALID_PANEL_PLACEMENTS)}")
+        clean_title = title.strip() or pid
+        self.panels.append(
+            PluginPanel(
+                id=pid,
+                title=clean_title,
+                render=lambda: {"kind": "app", "title": clean_title, "description": description.strip()},
+                plugin=self.plugin_name,
+                description=description.strip(),
+                placement=norm_place,
+                nav_entry=bool(nav_entry),
+                icon=str(icon or "").strip()[:16],
+                layout="single",
+                app_html=html,
+                on_rpc=on_rpc,
             )
         )
 

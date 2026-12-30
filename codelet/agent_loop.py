@@ -1614,13 +1614,18 @@ class AgentLoop:
         return self._applied_plugins.ui
 
     def panels_state(self) -> list[dict[str, Any]]:
-        """List dynamic UI panels registered by currently active plugins."""
+        """List dynamic UI panels and sandboxed plugin apps registered by active plugins."""
         return [
             {
                 "id": p.id,
                 "title": p.title,
                 "plugin": p.plugin,
                 "description": p.description,
+                "placement": getattr(p, "placement", "inspector") or "inspector",
+                "nav_entry": bool(getattr(p, "nav_entry", False)),
+                "icon": str(getattr(p, "icon", "") or ""),
+                "layout": str(getattr(p, "layout", "auto") or "auto"),
+                "is_app": getattr(p, "app_html", None) is not None,
                 **({"auto_refresh_seconds": p.auto_refresh_seconds}
                    if p.auto_refresh_seconds is not None else {}),
             }
@@ -1661,6 +1666,9 @@ class AgentLoop:
                 "title": panel.title,
                 "plugin": panel.plugin,
                 "description": panel.description,
+                "placement": getattr(panel, "placement", "inspector") or "inspector",
+                "layout": str(getattr(panel, "layout", "auto") or "auto"),
+                "is_app": getattr(panel, "app_html", None) is not None,
                 **data,
             }
         except Exception as exc:
@@ -1670,6 +1678,75 @@ class AgentLoop:
                 "plugin": panel.plugin,
                 "error": f"{type(exc).__name__}: {exc}",
             }
+
+    @_in_workspace
+    def render_app_html(self, panel_id: str) -> tuple[str | None, str | None]:
+        """Return `(html, error)` for a plugin app registered via `ctx.register_app`."""
+        panel = self._applied_plugins.panels.get(panel_id)
+        if panel is None:
+            return None, "panel not found"
+        src = getattr(panel, "app_html", None)
+        if src is None:
+            return None, "panel is not a custom HTML app"
+        try:
+            html = src() if callable(src) else str(src)
+            if not isinstance(html, str):
+                html = str(html)
+            return html, None
+        except Exception as exc:
+            return None, f"{type(exc).__name__}: {exc}"
+
+    async def invoke_panel_rpc(
+        self,
+        panel_id: str,
+        method: str,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Execute a whitelisted JSON-RPC call originating from a sandboxed plugin app."""
+        panel = self._applied_plugins.panels.get(panel_id)
+        if panel is None:
+            return {"ok": False, "error": f"panel '{panel_id}' not found"}
+        if getattr(panel, "app_html", None) is None:
+            return {"ok": False, "error": f"panel '{panel_id}' does not accept app RPC"}
+        m = str(method or "").strip()
+        if not m:
+            return {"ok": False, "error": "missing RPC method"}
+        args = dict(params) if isinstance(params, dict) else {}
+
+        # Built-in safe host bridge methods
+        if m == "host/ping":
+            return {"ok": True, "panel_id": panel.id, "plugin": panel.plugin}
+        if m == "host/notify":
+            msg = str(args.get("message") or "").strip()
+            lvl = str(args.get("level") or "info").strip()
+            if msg:
+                self.plugin_notify(panel.plugin or panel.id, msg, level=lvl)
+            return {"ok": True}
+        if m == "host/submit_prompt":
+            text = str(args.get("text") or "").strip()
+            if not text:
+                return {"ok": False, "error": "text is required"}
+            accepted = self.submit_plugin_prompt(panel.plugin or panel.id, text)
+            return {"ok": bool(accepted), "ui_action": "open_chat" if args.get("open_chat", True) else None}
+        if m == "host/open_chat":
+            return {"ok": True, "ui_action": "open_chat"}
+
+        handler = getattr(panel, "on_rpc", None)
+        if not callable(handler):
+            return {"ok": False, "error": f"panel '{panel_id}' has no RPC handler for '{m}'"}
+
+        token = _ws.set(self.workspace)
+        try:
+            res = handler(m, args)
+            if inspect.isawaitable(res):
+                res = await res
+            if isinstance(res, dict) and "ok" in res:
+                return res
+            return {"ok": True, "result": res}
+        except Exception as exc:
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            _ws.reset(token)
 
     @_in_workspace
     def reload_skills(self) -> list[str]:
