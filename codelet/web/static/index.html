@@ -49,6 +49,7 @@
             <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18V6m0 12h18M6 14l4-5 4 3 6-8"/></svg>
             <span data-i18n="side.activity">工作台记录</span>
           </button>
+          <div id="side-plugin-nav" class="side-plugin-nav hidden" aria-label="Plugin workspace views"></div>
         </nav>
       </div>
 
@@ -136,6 +137,167 @@
         <span id="conn-banner-msg">与本地后端连接已断开，正在尝试重连…</span>
         <button id="conn-retry-btn" class="btn ghost sm" type="button">立即重试</button>
       </div>
+
+      <!-- Full-width Main Stage View Host (Automations workspace & Plugin Main Views; hides chat without destroying DOM) -->
+      <section id="main-stage-host" class="main-stage-host hidden" aria-label="Main stage view">
+        <!-- Built-in Main View 1: Full-width Automations Master-Detail Workspace -->
+        <div id="stage-automations" class="ms-view hidden">
+          <div class="ms-head">
+            <div class="ms-head-left">
+              <span class="ms-head-ic" aria-hidden="true">🕒</span>
+              <div class="ms-head-titles">
+                <h2 class="ms-title" data-i18n="ms.auto.title">自动化工作台</h2>
+                <span id="ms-auto-stats" class="ms-sub mono">定时任务与后台自主目标</span>
+              </div>
+            </div>
+            <div class="ms-head-acts">
+              <button id="ms-auto-refresh" class="btn ghost sm" type="button" title="刷新任务列表">刷新</button>
+              <button id="ms-auto-new" class="btn primary sm" type="button">＋ 新建自动化</button>
+              <button id="ms-auto-back" class="btn ghost sm" type="button">← 返回对话</button>
+            </div>
+          </div>
+
+          <div class="ms-subbar">
+            <div class="ms-subtabs" role="tablist">
+              <button id="ms-atab-sched" class="ms-subtab active" type="button" role="tab" aria-selected="true">定时任务 <span id="ms-sched-cnt" class="pl-tab-badge">0</span></button>
+              <button id="ms-atab-goals" class="ms-subtab" type="button" role="tab" aria-selected="false">后台目标 Goals <span id="ms-goals-cnt" class="pl-tab-badge hidden">0</span></button>
+            </div>
+            <span id="ms-next-run-lbl" class="ms-subbar-meta mono"></span>
+          </div>
+
+          <!-- Subview A: Master-Detail Schedules -->
+          <div id="ms-auto-sched-panel" class="ms-auto-grid">
+            <div class="ms-auto-master">
+              <div class="ms-list-head">
+                <span>全部任务</span>
+                <span id="ms-master-summary" class="mono">0 启用</span>
+              </div>
+              <div id="ms-sched-list" class="ms-sched-list"></div>
+            </div>
+            <div class="ms-auto-detail">
+              <div id="ms-ed-empty" class="ms-ed-empty">
+                <div class="btw-empty-ic">🕒</div>
+                <div class="btw-empty-t">选择一个定时任务查看详情，或点击「＋ 新建自动化」</div>
+                <p class="muted">支持可视化选择执行频率（工作日 / 每天 / 每周 / 固定间隔 / 自定义 Cron），无需手敲复杂表达式。</p>
+                <button id="ms-ed-empty-new" class="btn primary sm" type="button">＋ 创建第一个自动化</button>
+              </div>
+              <div id="ms-ed-card" class="ms-ed-card hidden">
+                <div class="ms-ed-head">
+                  <div class="ms-ed-title-wrap">
+                    <h3 id="ms-ed-heading" class="ms-ed-heading">新建自动化</h3>
+                    <span id="ms-ed-source" class="ms-ed-source mono">user</span>
+                  </div>
+                  <div class="ms-ed-acts">
+                    <button id="ms-ed-run" class="btn ghost sm hidden" type="button">▶ 立即试跑</button>
+                    <button id="ms-ed-toggle" class="btn ghost sm hidden" type="button">暂停</button>
+                    <button id="ms-ed-del" class="btn ghost sm danger hidden" type="button">删除</button>
+                    <button id="ms-ed-save" class="btn primary sm" type="button">创建任务</button>
+                  </div>
+                </div>
+
+                <div id="ms-ed-plugin-note" class="ms-ed-notice hidden">
+                  此定时任务由插件托管（只读展示），可在对应插件面板或插件设置中调整。
+                </div>
+
+                <div class="ms-ed-form" id="ms-ed-form">
+                  <div class="ms-form-row2">
+                    <label class="ms-field">
+                      <span>任务名称</span>
+                      <input id="ms-ed-name" class="st-input" type="text" placeholder="如：美股盘前预检 / 每日早报汇总" />
+                    </label>
+                    <label class="ms-field">
+                      <span>权限模式 & 错点补跑宽限（分钟）</span>
+                      <div class="ms-inline-2">
+                        <select id="ms-ed-mode" class="st-input">
+                          <option value="auto">AUTO（自动执行）</option>
+                          <option value="plan">PLAN（只读分析）</option>
+                          <option value="normal">NORMAL</option>
+                        </select>
+                        <input id="ms-ed-grace" class="st-input mono" type="number" min="0" max="1440" value="60" title="错点补跑宽限（分钟）" />
+                      </div>
+                    </label>
+                  </div>
+
+                  <div class="ms-field">
+                    <div class="ms-field-head">
+                      <span>触发周期（可视化配置）</span>
+                      <span id="ms-ed-cron-badge" class="ms-cron-badge mono">0 9 * * 1-5</span>
+                    </div>
+                    <div class="ms-freq-bar" id="ms-freq-bar">
+                      <button type="button" class="ms-freq-btn active" data-freq="weekdays">每个工作日</button>
+                      <button type="button" class="ms-freq-btn" data-freq="daily">每天</button>
+                      <button type="button" class="ms-freq-btn" data-freq="weekly">每周日</button>
+                      <button type="button" class="ms-freq-btn" data-freq="interval">固定间隔</button>
+                      <button type="button" class="ms-freq-btn" data-freq="once">一次性</button>
+                      <button type="button" class="ms-freq-btn" data-freq="custom">自定义 Cron</button>
+                    </div>
+                    <div class="ms-inline-2" style="margin-top:6px;">
+                      <input id="ms-ed-time" class="st-input mono" type="time" value="09:00" title="执行时间" />
+                      <select id="ms-ed-kind" class="st-input">
+                        <option value="cron">cron</option>
+                        <option value="interval">interval (秒)</option>
+                        <option value="once">once (ISO 时间)</option>
+                      </select>
+                      <input id="ms-ed-expr" class="st-input mono" type="text" placeholder="0 9 * * 1-5" />
+                    </div>
+                  </div>
+
+                  <label class="ms-field">
+                    <span>执行指令（Prompt）</span>
+                    <textarea id="ms-ed-prompt" class="st-input mono" rows="5" placeholder="到点时自动发送给 codelet 的执行指令…"></textarea>
+                  </label>
+                  <div id="ms-ed-err" class="st-feedback err hidden"></div>
+                </div>
+
+                <div id="ms-ed-status-card" class="ms-ed-status-card hidden"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Subview B: Wide Background Goals -->
+          <div id="ms-auto-goals-panel" class="ms-auto-goals hidden">
+            <div class="ms-goal-create-card">
+              <div class="ms-goal-create-head">
+                <strong>启动后台自主目标 (Goal Run)</strong>
+                <span class="muted">适合长时间无人值守的多步骤编码、调研或全量回归任务</span>
+              </div>
+              <div class="ms-form-row2">
+                <input id="ms-goal-title" class="st-input" type="text" placeholder="目标标题（可选）" />
+                <div class="ms-inline-2">
+                  <input id="ms-goal-budget" class="st-input mono" type="number" min="0" max="100" step="0.5" value="2.0" title="费用上限 (USD)" />
+                  <input id="ms-goal-turns" class="st-input mono" type="number" min="5" max="200" step="5" value="40" title="最大轮次" />
+                  <button id="ms-goal-start" class="btn primary sm" type="button">启动目标</button>
+                </div>
+              </div>
+              <textarea id="ms-goal-prompt" class="st-input" rows="3" placeholder="描述希望 Agent 在后台自主完成的完整目标…"></textarea>
+              <div id="ms-goal-err" class="st-feedback err hidden"></div>
+            </div>
+            <div id="ms-goals-list" class="ms-goals-grid"></div>
+          </div>
+        </div>
+
+        <!-- Plugin Full-Width Main Stage View (supports Declarative Schema & Sandboxed HTML/JS Apps) -->
+        <div id="stage-plugin" class="ms-view hidden">
+          <div class="ms-head">
+            <div class="ms-head-left">
+              <span id="ms-pl-icon" class="ms-head-ic" aria-hidden="true">🧩</span>
+              <div class="ms-head-titles">
+                <div class="ms-title-row">
+                  <h2 id="ms-pl-title" class="ms-title">插件视图</h2>
+                  <span id="ms-pl-badge" class="ms-pl-badge mono hidden"></span>
+                </div>
+                <span id="ms-pl-desc" class="ms-sub"></span>
+              </div>
+            </div>
+            <div class="ms-head-acts">
+              <button id="ms-pl-refresh" class="btn ghost sm" type="button">刷新</button>
+              <button id="ms-pl-dock" class="btn ghost sm" type="button" title="停靠到右侧伴随栏，边看边聊">⤡ 缩回右侧栏</button>
+              <button id="ms-pl-back" class="btn ghost sm" type="button">← 返回对话</button>
+            </div>
+          </div>
+          <div id="ms-pl-mount" class="ms-pl-mount"></div>
+        </div>
+      </section>
 
       <div id="scroller">
         <div id="transcript"></div>

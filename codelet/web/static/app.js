@@ -2347,7 +2347,7 @@ function render(ev) {
     case "panel_refresh": {
       const pid = String(ev.id || "").trim();
       if (!pid || pluginPanelRefreshDefault(pid)) return;
-      if (!document.hidden && isInspectorTabVisible("plugin:" + pid)) {
+      if (!document.hidden && isPluginPanelVisible(pid)) {
         requestPluginPanel(pid);
       } else {
         // Sleep while tab is closed/backgrounded; hydrate lazily on next view.
@@ -3287,10 +3287,11 @@ function renderInspectorSwitcherMenu() {
     currentLang === "en" ? "Monitor & Automation" : "监控与自动化",
     BUILTIN_INSPECTOR_TABS.filter((t) => t.group === "system")
   );
-  if (pluginPanelsMeta.length) {
+  const inspPlugins = pluginPanelsMeta.filter((p) => p && p.placement !== "main");
+  if (inspPlugins.length) {
     addSection(
       currentLang === "en" ? "Plugin Panels" : "插件面板",
-      pluginPanelsMeta.map((p) => ({
+      inspPlugins.map((p) => ({
         id: "plugin:" + p.id,
         label: p.title || p.id,
         labelZh: p.title || p.id,
@@ -3466,8 +3467,18 @@ document.addEventListener("visibilitychange", () => {
 window.addEventListener("pagehide", stopPluginPanelRefresh);
 window.addEventListener("pageshow", schedulePluginPanelRefresh);
 
-function requestPluginPanel(panelId, paramsPatch = null, { ephemeral = false } = {}) {
-  if (!panelId || document.hidden || !isInspectorTabVisible("plugin:" + panelId)) return false;
+function isPluginPanelVisible(pid) {
+  if (!pid) return false;
+  return isInspectorTabVisible("plugin:" + pid) || activeMainView === "plugin:" + pid;
+}
+
+function requestPluginPanel(panelId, paramsPatch = null, { ephemeral = false, forceVisible = false } = {}) {
+  if (!panelId || document.hidden || (!forceVisible && !isPluginPanelVisible(panelId))) return false;
+  const meta = pluginPanelsMeta.find((x) => x.id === panelId);
+  if (meta && meta.is_app) {
+    loadSandboxedPluginApp(panelId, { force: Boolean(forceVisible) });
+    return true;
+  }
   let cur = pluginPanelParams.get(panelId) || {};
   let sendParams = cur;
   if (paramsPatch && typeof paramsPatch === "object") {
@@ -3505,7 +3516,7 @@ function syncPluginPanels(panels) {
   const keepIds = new Set(pluginPanelsMeta.map((p) => "plugin:" + p.id));
 
   // Remove panes belonging to unmounted plugins.
-  insp.querySelectorAll(".insp-pane[data-dynamic='1']").forEach((pane) => {
+  document.querySelectorAll(".insp-pane[data-dynamic='1']").forEach((pane) => {
     if (!keepIds.has(pane.dataset.pane)) pane.remove();
   });
   openInspectorTabs = openInspectorTabs.filter((id) => !id.startsWith("plugin:") || keepIds.has(id));
@@ -3513,10 +3524,13 @@ function syncPluginPanels(panels) {
   if (activeInspectorTab.startsWith("plugin:") && !keepIds.has(activeInspectorTab)) {
     switchInspectorTab("changes");
   }
+  if (activeMainView.startsWith("plugin:") && !keepIds.has(activeMainView)) {
+    setMainView("chat");
+  }
 
   pluginPanelsMeta.forEach((p) => {
     const key = "plugin:" + p.id;
-    let pane = insp.querySelector(`.insp-pane[data-pane="${CSS.escape(key)}"]`);
+    let pane = document.querySelector(`.insp-pane[data-pane="${CSS.escape(key)}"]`);
     if (!pane) {
       pane = el("section", "insp-pane plugin-pane");
       pane.dataset.pane = key;
@@ -3527,6 +3541,13 @@ function syncPluginPanels(panels) {
       bar.appendChild(titleEl);
       bar.appendChild(el("div", "pl-tabs-slot"));
       const right = el("div", "pl-head-right");
+      const popBtn = el("button", "ck-tb-btn pl-popout-btn");
+      popBtn.type = "button";
+      popBtn.title = currentLang === "en" ? "Open full-width in main pane" : "在主栏全宽打开";
+      popBtn.setAttribute("aria-label", popBtn.title);
+      popBtn.innerHTML = `<svg class="ic" viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>`;
+      popBtn.onclick = () => openPluginInMainStage(p.id);
+      right.appendChild(popBtn);
       const refBtn = el("button", "ck-tb-btn pl-refresh-btn");
       refBtn.type = "button";
       refBtn.title = currentLang === "en" ? "Refresh" : "刷新";
@@ -3534,7 +3555,7 @@ function syncPluginPanels(panels) {
       refBtn.innerHTML = `<svg class="ic" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>`;
       refBtn.onclick = () => {
         refBtn.classList.add("spinning");
-        if (!requestPluginPanel(p.id)) refBtn.classList.remove("spinning");
+        if (!requestPluginPanel(p.id, null, { forceVisible: true })) refBtn.classList.remove("spinning");
       };
       right.appendChild(refBtn);
       bar.appendChild(right);
@@ -3542,12 +3563,15 @@ function syncPluginPanels(panels) {
       pane.appendChild(el("div", "plugin-pane-body"));
       insp.appendChild(pane);
     }
+    pane.dataset.layout = p.layout || "auto";
+    pane.dataset.isApp = p.is_app ? "1" : "0";
     renderPluginPanelRefreshControl(p.id, pane.querySelector(".changes-bar"));
-    if (isInspectorTabVisible(key)) {
+    if (isPluginPanelVisible(p.id)) {
       pane.classList.add("active");
       requestPluginPanel(p.id);
     }
   });
+  renderSidePluginNav();
   syncInspectorTabsDOM();
   schedulePluginPanelRefresh();
 }
@@ -7448,8 +7472,14 @@ function send(o) {
     }
     ws.send(JSON.stringify(o));
     if (["resume", "new_conversation", "set_workspace"].includes(o.type) && compactLeft) dismissDrawer();
-    if (o.type === "resume") resumingId = o.id;
-    if (o.type === "new_conversation" || o.type === "set_workspace") resumingId = "__switch__";
+    if (o.type === "resume") {
+      resumingId = o.id;
+      if (typeof setMainView === "function" && activeMainView !== "chat") setMainView("chat");
+    }
+    if (o.type === "new_conversation" || o.type === "set_workspace") {
+      resumingId = "__switch__";
+      if (typeof setMainView === "function" && activeMainView !== "chat") setMainView("chat");
+    }
     return true;
   }
   return false;
@@ -7603,6 +7633,7 @@ function applyTheme(theme) {
   const genTheme = $("st-gen-theme");
   if (genTheme) genTheme.value = (theme === "dark" || theme === "light") ? theme : "system";
   syncDesktopTheme();
+  if (typeof broadcastThemeToPluginApps === "function") broadcastThemeToPluginApps();
 }
 function toggleLightDarkTheme() {
   const cur = document.documentElement.getAttribute("data-theme");
@@ -10180,6 +10211,7 @@ function applyPalette(pal) {
     c.setAttribute("aria-pressed", on ? "true" : "false");
   });
   syncDesktopTheme();
+  if (typeof broadcastThemeToPluginApps === "function") broadcastThemeToPluginApps();
 }
 
 const FONT_SIZE_MAP = { compact: "13.5px", standard: "14.5px", comfortable: "15.5px", large: "16.5px" };
@@ -11208,7 +11240,7 @@ async function openSettingsModal(initialTab = null, pluginName = null) {
 
 $("open-settings")?.addEventListener("click", () => openSettingsModal());
 $("open-extensions")?.addEventListener("click", () => openSettingsModal("plugins"));
-$("open-automations")?.addEventListener("click", () => openInspector("schedules"));
+$("open-automations")?.addEventListener("click", () => setMainView("automations"));
 $("st-close-x")?.addEventListener("click", () => { requestCloseSettingsModal(); });
 $("st-cancel")?.addEventListener("click", closeProviderEditor);
 $("settings-modal").addEventListener("click", (e) => { if (e.target === $("settings-modal")) requestCloseSettingsModal(); });
@@ -14174,6 +14206,9 @@ async function loadSchedules() {
   const jobs = (data && Array.isArray(data.jobs)) ? data.jobs : [];
   const pluginJobs = (data && Array.isArray(data.plugin_jobs)) ? data.plugin_jobs : [];
   renderSchedulesList(jobs, pluginJobs);
+  if (typeof renderMainAutomationsSchedules === "function") {
+    renderMainAutomationsSchedules(jobs, pluginJobs);
+  }
 }
 
 function renderSchedulesList(jobs, pluginJobs = []) {
@@ -15645,8 +15680,653 @@ async function loadGoalsBoard() {
       card.appendChild(acts);
       box.appendChild(card);
     });
+    if (typeof renderMainAutomationsGoals === "function") {
+      renderMainAutomationsGoals(goals, Boolean(r?.enabled));
+    }
   } catch (_) {}
 }
+
+// ---------- Main Stage View Router, Wide Automations Workspace & Sandboxed Plugin App Bridge ----------
+let activeMainView = "chat"; // "chat" | "automations" | "plugin:<id>"
+let _mountedPluginPaneId = null;
+const _sandboxedAppFrames = new Map(); // HTMLIFrameElement -> { panelId }
+const _loadedAppPanels = new Set();
+
+function _collectHostThemeTokens() {
+  const root = document.documentElement;
+  const cs = getComputedStyle(root);
+  const mode = root.getAttribute("data-theme")
+    || (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+  const vars = ["--bg", "--panel", "--panel-2", "--text", "--muted", "--faint", "--border", "--accent", "--ok", "--warn", "--err"];
+  const tokens = { mode };
+  vars.forEach((k) => {
+    const v = cs.getPropertyValue(k).trim();
+    if (v) tokens[k] = v;
+  });
+  return tokens;
+}
+
+function broadcastThemeToPluginApps() {
+  const tokens = _collectHostThemeTokens();
+  for (const [iframe] of _sandboxedAppFrames.entries()) {
+    if (!iframe.isConnected) {
+      _sandboxedAppFrames.delete(iframe);
+      continue;
+    }
+    try {
+      iframe.contentWindow?.postMessage({ type: "codelet_theme", tokens }, "*");
+    } catch (_) {}
+  }
+}
+
+window.addEventListener("message", async (e) => {
+  const d = e.data;
+  if (!d || typeof d !== "object") return;
+  let matchedFrame = null;
+  let matchedMeta = null;
+  for (const [iframe, meta] of _sandboxedAppFrames.entries()) {
+    if (!iframe.isConnected) {
+      _sandboxedAppFrames.delete(iframe);
+      continue;
+    }
+    if (iframe.contentWindow && e.source === iframe.contentWindow) {
+      matchedFrame = iframe;
+      matchedMeta = meta;
+      break;
+    }
+  }
+  if (!matchedFrame || !matchedMeta) return;
+
+  if (d.type === "codelet_app_ready") {
+    try {
+      matchedFrame.contentWindow?.postMessage({ type: "codelet_theme", tokens: _collectHostThemeTokens() }, "*");
+    } catch (_) {}
+    return;
+  }
+  if (d.type === "codelet_rpc" && d.id) {
+    const pid = matchedMeta.panelId;
+    let payload = { ok: false, error: "RPC failed" };
+    try {
+      const resp = await workspaceFetch(`/api/panels/${encodeURIComponent(pid)}/rpc`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          method: String(d.method || ""),
+          params: d.params && typeof d.params === "object" ? d.params : {},
+        }),
+      });
+      payload = await resp.json();
+    } catch (err) {
+      payload = { ok: false, error: String(err) };
+    }
+    try {
+      matchedFrame.contentWindow?.postMessage({ type: "codelet_rpc_result", id: d.id, payload }, "*");
+    } catch (_) {}
+    if (payload && payload.ui_action === "open_chat") {
+      setMainView("chat");
+    }
+  }
+});
+
+async function loadSandboxedPluginApp(panelId, { force = false } = {}) {
+  const key = "plugin:" + panelId;
+  const pane = document.querySelector(`.insp-pane[data-pane="${CSS.escape(key)}"]`);
+  const body = pane?.querySelector(".plugin-pane-body");
+  if (!body) return;
+  if (!force && _loadedAppPanels.has(panelId) && body.querySelector("iframe.pl-app-frame")) {
+    broadcastThemeToPluginApps();
+    return;
+  }
+  pane?.querySelector(".pl-refresh-btn")?.classList.add("spinning");
+  try {
+    const r = await workspaceFetch(`/api/panels/${encodeURIComponent(panelId)}/app`);
+    const data = await r.json();
+    if (!data || !data.ok || !data.html) {
+      body.innerHTML = "";
+      body.appendChild(el("div", "note error", (data && data.error) || "Failed to load plugin app."));
+      return;
+    }
+    body.innerHTML = "";
+    body.classList.add("is-app-host");
+    const iframe = document.createElement("iframe");
+    iframe.className = "pl-app-frame";
+    iframe.setAttribute("sandbox", "allow-scripts");
+    iframe.setAttribute("referrerpolicy", "no-referrer");
+    iframe.title = panelId;
+    iframe.srcdoc = String(data.html);
+    _sandboxedAppFrames.set(iframe, { panelId });
+    _loadedAppPanels.add(panelId);
+    body.appendChild(iframe);
+  } catch (err) {
+    body.innerHTML = "";
+    body.appendChild(el("div", "note error", String(err)));
+  } finally {
+    pane?.querySelector(".pl-refresh-btn")?.classList.remove("spinning");
+  }
+}
+
+function _restoreMountedPluginPaneToInspector() {
+  if (!_mountedPluginPaneId) return;
+  const key = "plugin:" + _mountedPluginPaneId;
+  const pane = $("ms-pl-mount")?.querySelector(`.insp-pane[data-pane="${CSS.escape(key)}"]`);
+  const insp = $("inspector");
+  if (pane && insp) {
+    pane.classList.remove("is-main-stage");
+    pane.classList.toggle("active", activeInspectorTab === key);
+    insp.appendChild(pane);
+  }
+  _mountedPluginPaneId = null;
+}
+
+function renderSidePluginNav() {
+  const host = $("side-plugin-nav");
+  if (!host) return;
+  const entries = (pluginPanelsMeta || []).filter((p) => p && (p.nav_entry || p.placement === "main"));
+  host.innerHTML = "";
+  if (!entries.length) {
+    host.classList.add("hidden");
+    return;
+  }
+  host.classList.remove("hidden");
+  entries.forEach((p) => {
+    const viewKey = "plugin:" + p.id;
+    const btn = el("button", "side-nav-btn side-plugin-btn" + (activeMainView === viewKey ? " is-active" : ""));
+    btn.type = "button";
+    btn.dataset.mainView = viewKey;
+    btn.title = p.description || p.title || p.id;
+    if (p.icon) {
+      btn.appendChild(el("span", "side-pl-ic", p.icon));
+    } else {
+      const svgWrap = document.createElement("span");
+      svgWrap.className = "side-pl-ic";
+      svgWrap.innerHTML = _PLUGIN_PANEL_SVG;
+      btn.appendChild(svgWrap);
+    }
+    btn.appendChild(el("span", "side-pl-lbl", p.title || p.id));
+    if (p.is_app) btn.appendChild(el("span", "nav-cnt mono", "App"));
+    btn.onclick = () => openPluginInMainStage(p.id);
+    host.appendChild(btn);
+  });
+}
+
+function openPluginInMainStage(pid) {
+  if (!pid) return;
+  setMainView("plugin:" + pid);
+}
+
+function dockPluginToInspector(pid) {
+  if (!pid) return;
+  setMainView("chat");
+  openInspector("plugin:" + pid);
+}
+
+function setMainView(view) {
+  const target = String(view || "chat");
+  const mainEl = $("main");
+  const hostEl = $("main-stage-host");
+  const autoView = $("stage-automations");
+  const plView = $("stage-plugin");
+  if (!mainEl || !hostEl) return;
+
+  if (_mountedPluginPaneId && target !== "plugin:" + _mountedPluginPaneId) {
+    _restoreMountedPluginPaneToInspector();
+  }
+  activeMainView = target;
+
+  const isChat = target === "chat";
+  mainEl.classList.toggle("is-stage-view", !isChat);
+  hostEl.classList.toggle("hidden", isChat);
+  autoView?.classList.toggle("hidden", target !== "automations");
+  plView?.classList.toggle("hidden", !target.startsWith("plugin:"));
+
+  // Highlight active left sidebar nav button
+  $("open-automations")?.classList.toggle("is-active", target === "automations");
+  document.querySelectorAll("#side-plugin-nav .side-plugin-btn").forEach((b) => {
+    b.classList.toggle("is-active", b.dataset.mainView === target);
+  });
+
+  if (target === "automations") {
+    if (isInspectorOpen() && activeInspectorTab === "schedules") closeInspector();
+    if (typeof loadSchedules === "function") loadSchedules();
+    if (typeof loadGoalsBoard === "function") loadGoalsBoard();
+  } else if (target.startsWith("plugin:")) {
+    const pid = target.slice(7);
+    const meta = (pluginPanelsMeta || []).find((p) => p.id === pid);
+    if (!meta) {
+      setMainView("chat");
+      return;
+    }
+    if (isInspectorOpen() && activeInspectorTab === target) closeInspector();
+    if ($("ms-pl-icon")) $("ms-pl-icon").textContent = meta.icon || (meta.is_app ? "⚡" : "🧩");
+    if ($("ms-pl-title")) $("ms-pl-title").textContent = meta.title || meta.id;
+    if ($("ms-pl-desc")) $("ms-pl-desc").textContent = meta.description || (meta.plugin ? `插件 · ${meta.plugin}` : "");
+    const badge = $("ms-pl-badge");
+    if (badge) {
+      badge.textContent = meta.is_app
+        ? (currentLang === "en" ? "Sandboxed App" : "沙盒 App")
+        : (currentLang === "en" ? "Declarative" : "声明式主栏");
+      badge.classList.remove("hidden");
+    }
+    const dockBtn = $("ms-pl-dock");
+    if (dockBtn) {
+      dockBtn.classList.toggle("hidden", meta.placement === "main");
+      dockBtn.onclick = () => dockPluginToInspector(pid);
+    }
+    const refBtn = $("ms-pl-refresh");
+    if (refBtn) {
+      refBtn.onclick = () => requestPluginPanel(pid, null, { forceVisible: true });
+    }
+    const pane = document.querySelector(`.insp-pane[data-pane="${CSS.escape(target)}"]`);
+    const mount = $("ms-pl-mount");
+    if (pane && mount) {
+      pane.classList.add("is-main-stage", "active");
+      mount.innerHTML = "";
+      mount.appendChild(pane);
+      _mountedPluginPaneId = pid;
+      requestPluginPanel(pid, null, { forceVisible: true });
+    }
+  }
+  if (compactLeft && !isChat) dismissDrawer();
+}
+
+$("ms-auto-back")?.addEventListener("click", () => setMainView("chat"));
+$("ms-pl-back")?.addEventListener("click", () => setMainView("chat"));
+$("ms-auto-refresh")?.addEventListener("click", () => {
+  if (typeof loadSchedules === "function") loadSchedules();
+  if (typeof loadGoalsBoard === "function") loadGoalsBoard();
+});
+
+// --- Wide Automations Master-Detail Controller ---
+let _msSchedCache = { jobs: [], pluginJobs: [] };
+let _msSelectedSchedId = null; // job.id or "__new__"
+let _msFreqPreset = "weekdays";
+
+function _msBuildCronFromVisual(freq, timeVal) {
+  const [hh, mm] = String(timeVal || "09:00").split(":").map((n) => Math.max(0, parseInt(n, 10) || 0));
+  if (freq === "weekdays") return { kind: "cron", expr: `${mm} ${hh} * * 1-5` };
+  if (freq === "daily") return { kind: "cron", expr: `${mm} ${hh} * * *` };
+  if (freq === "weekly") return { kind: "cron", expr: `${mm} ${hh} * * 0` };
+  if (freq === "interval") return { kind: "interval", expr: "14400" };
+  if (freq === "once") {
+    const dt = new Date(Date.now() + 3600 * 1000);
+    const pad = (x) => String(x).padStart(2, "0");
+    return { kind: "once", expr: `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}T${pad(hh)}:${pad(mm)}:00` };
+  }
+  return null;
+}
+
+function _msDetectFreq(kind, expr) {
+  if (kind === "interval") return "interval";
+  if (kind === "once") return "once";
+  const parts = String(expr || "").trim().split(/\s+/);
+  if (parts.length === 5 && /^\d+$/.test(parts[0]) && /^\d+$/.test(parts[1])) {
+    if (parts[2] === "*" && parts[3] === "*" && parts[4] === "1-5") return "weekdays";
+    if (parts[2] === "*" && parts[3] === "*" && parts[4] === "*") return "daily";
+    if (parts[2] === "*" && parts[3] === "*" && parts[4] === "0") return "weekly";
+  }
+  return "custom";
+}
+
+function _msSyncFreqButtons(freq) {
+  _msFreqPreset = freq;
+  document.querySelectorAll("#ms-freq-bar .ms-freq-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.freq === freq);
+  });
+  const timeEl = $("ms-ed-time");
+  if (timeEl) timeEl.classList.toggle("hidden", freq === "interval" || freq === "custom");
+}
+
+function _msSyncCronBadge() {
+  const b = $("ms-ed-cron-badge");
+  const kind = $("ms-ed-kind")?.value || "cron";
+  const expr = ($("ms-ed-expr")?.value || "").trim();
+  if (b) b.textContent = kind === "cron" ? (expr || "0 9 * * 1-5") : `${kind}: ${expr}`;
+}
+
+document.querySelectorAll("#ms-freq-bar .ms-freq-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const f = btn.dataset.freq || "custom";
+    _msSyncFreqButtons(f);
+    const built = _msBuildCronFromVisual(f, $("ms-ed-time")?.value || "09:00");
+    if (built) {
+      if ($("ms-ed-kind")) $("ms-ed-kind").value = built.kind;
+      if ($("ms-ed-expr")) $("ms-ed-expr").value = built.expr;
+    }
+    _msSyncCronBadge();
+  });
+});
+$("ms-ed-time")?.addEventListener("change", () => {
+  const built = _msBuildCronFromVisual(_msFreqPreset, $("ms-ed-time").value);
+  if (built) {
+    if ($("ms-ed-kind")) $("ms-ed-kind").value = built.kind;
+    if ($("ms-ed-expr")) $("ms-ed-expr").value = built.expr;
+    _msSyncCronBadge();
+  }
+});
+$("ms-ed-expr")?.addEventListener("input", () => _msSyncCronBadge());
+$("ms-ed-kind")?.addEventListener("change", () => _msSyncCronBadge());
+
+function _msSetAutoSubtab(tab) {
+  const isSched = tab !== "goals";
+  $("ms-atab-sched")?.classList.toggle("active", isSched);
+  $("ms-atab-sched")?.setAttribute("aria-selected", String(isSched));
+  $("ms-atab-goals")?.classList.toggle("active", !isSched);
+  $("ms-atab-goals")?.setAttribute("aria-selected", String(!isSched));
+  $("ms-auto-sched-panel")?.classList.toggle("hidden", !isSched);
+  $("ms-auto-goals-panel")?.classList.toggle("hidden", isSched);
+  if (!isSched && typeof loadGoalsBoard === "function") loadGoalsBoard();
+}
+$("ms-atab-sched")?.addEventListener("click", () => _msSetAutoSubtab("sched"));
+$("ms-atab-goals")?.addEventListener("click", () => _msSetAutoSubtab("goals"));
+
+function _msOpenNewScheduleForm() {
+  _msSetAutoSubtab("sched");
+  _msSelectedSchedId = "__new__";
+  renderMainAutomationsSchedules(_msSchedCache.jobs, _msSchedCache.pluginJobs);
+  $("ms-ed-name")?.focus();
+}
+$("ms-auto-new")?.addEventListener("click", _msOpenNewScheduleForm);
+$("ms-ed-empty-new")?.addEventListener("click", _msOpenNewScheduleForm);
+
+function _msLoadEditorForSelection() {
+  const emptyEl = $("ms-ed-empty");
+  const cardEl = $("ms-ed-card");
+  if (!emptyEl || !cardEl) return;
+
+  const all = [
+    ..._msSchedCache.jobs.map((j) => ({ ...j, _plugin: false })),
+    ..._msSchedCache.pluginJobs.map((j) => ({ ...j, _plugin: true })),
+  ];
+  const isNew = _msSelectedSchedId === "__new__";
+  const cur = isNew ? null : all.find((x) => x.id === _msSelectedSchedId);
+  if (!isNew && !cur) {
+    emptyEl.classList.remove("hidden");
+    cardEl.classList.add("hidden");
+    return;
+  }
+
+  emptyEl.classList.add("hidden");
+  cardEl.classList.remove("hidden");
+  $("ms-ed-err")?.classList.add("hidden");
+
+  const isPlugin = Boolean(cur && cur._plugin);
+  $("ms-ed-plugin-note")?.classList.toggle("hidden", !isPlugin);
+  $("ms-ed-run")?.classList.toggle("hidden", isNew || isPlugin);
+  $("ms-ed-toggle")?.classList.toggle("hidden", isNew || isPlugin);
+  $("ms-ed-del")?.classList.toggle("hidden", isNew || isPlugin);
+  $("ms-ed-save")?.classList.toggle("hidden", isPlugin);
+
+  if (isNew) {
+    if ($("ms-ed-heading")) $("ms-ed-heading").textContent = "新建自动化任务";
+    if ($("ms-ed-source")) $("ms-ed-source").textContent = "user";
+    if ($("ms-ed-save")) $("ms-ed-save").textContent = "创建任务";
+    if ($("ms-ed-name")) $("ms-ed-name").value = "";
+    if ($("ms-ed-mode")) $("ms-ed-mode").value = "auto";
+    if ($("ms-ed-grace")) $("ms-ed-grace").value = "60";
+    if ($("ms-ed-time")) $("ms-ed-time").value = "09:00";
+    if ($("ms-ed-kind")) $("ms-ed-kind").value = "cron";
+    if ($("ms-ed-expr")) $("ms-ed-expr").value = "0 9 * * 1-5";
+    if ($("ms-ed-prompt")) $("ms-ed-prompt").value = "";
+    _msSyncFreqButtons("weekdays");
+    _msSyncCronBadge();
+    $("ms-ed-status-card")?.classList.add("hidden");
+  } else {
+    if ($("ms-ed-heading")) $("ms-ed-heading").textContent = cur.name || cur.id;
+    if ($("ms-ed-source")) $("ms-ed-source").textContent = isPlugin ? `plugin: ${cur.owner || "plugin"}` : "user";
+    if ($("ms-ed-save")) $("ms-ed-save").textContent = "保存修改";
+    if ($("ms-ed-toggle")) $("ms-ed-toggle").textContent = cur.enabled ? "暂停" : "启用";
+    if ($("ms-ed-name")) $("ms-ed-name").value = cur.name || "";
+    if ($("ms-ed-mode")) $("ms-ed-mode").value = cur.mode || "auto";
+    if ($("ms-ed-grace")) $("ms-ed-grace").value = String(cur.missed_grace_minutes ?? 60);
+    const kind = cur.kind || "cron";
+    const expr = cur.expr || "";
+    if ($("ms-ed-kind")) $("ms-ed-kind").value = kind;
+    if ($("ms-ed-expr")) $("ms-ed-expr").value = expr;
+    if ($("ms-ed-prompt")) $("ms-ed-prompt").value = cur.prompt || "";
+    const detFreq = _msDetectFreq(kind, expr);
+    if (kind === "cron") {
+      const p = expr.trim().split(/\s+/);
+      if (p.length === 5 && /^\d+$/.test(p[0]) && /^\d+$/.test(p[1]) && $("ms-ed-time")) {
+        $("ms-ed-time").value = `${String(p[1]).padStart(2, "0")}:${String(p[0]).padStart(2, "0")}`;
+      }
+    }
+    _msSyncFreqButtons(detFreq);
+    _msSyncCronBadge();
+
+    const stCard = $("ms-ed-status-card");
+    if (stCard) {
+      stCard.classList.remove("hidden");
+      stCard.innerHTML = "";
+      const nextTxt = cur.enabled ? _fmtSchedTime(cur.next_run_at) : "已暂停";
+      const lastTxt = cur.last_run_at ? `${_fmtSchedTime(cur.last_run_at)} (${cur.last_status || "ok"})` : "尚未运行";
+      const row = el("div", "ms-status-grid mono");
+      row.appendChild(el("div", null, `下次触发：${nextTxt}`));
+      row.appendChild(el("div", null, `上次运行：${lastTxt}`));
+      stCard.appendChild(row);
+      if (cur.last_error) stCard.appendChild(el("div", "note error", cur.last_error));
+    }
+  }
+
+  ["ms-ed-name", "ms-ed-mode", "ms-ed-grace", "ms-ed-time", "ms-ed-kind", "ms-ed-expr", "ms-ed-prompt"].forEach((id) => {
+    const inp = $(id);
+    if (inp) inp.disabled = isPlugin;
+  });
+}
+
+function renderMainAutomationsSchedules(jobs, pluginJobs = []) {
+  _msSchedCache = { jobs: Array.isArray(jobs) ? jobs : [], pluginJobs: Array.isArray(pluginJobs) ? pluginJobs : [] };
+  const all = [
+    ..._msSchedCache.jobs.map((j) => ({ ...j, _plugin: false })),
+    ..._msSchedCache.pluginJobs.map((j) => ({ ...j, _plugin: true })),
+  ];
+  const enabledCnt = all.filter((j) => j && j.enabled).length;
+  if ($("ms-sched-cnt")) $("ms-sched-cnt").textContent = String(all.length);
+  if ($("ms-master-summary")) $("ms-master-summary").textContent = `${enabledCnt} / ${all.length} 启用`;
+  if ($("ms-auto-stats")) $("ms-auto-stats").textContent = `共 ${all.length} 个定时任务（${enabledCnt} 启用）`;
+
+  const upcoming = all
+    .filter((j) => j.enabled && j.next_run_at)
+    .sort((a, b) => Number(a.next_run_at) - Number(b.next_run_at))[0];
+  if ($("ms-next-run-lbl")) {
+    $("ms-next-run-lbl").textContent = upcoming
+      ? `下次触发：${_fmtSchedTime(upcoming.next_run_at)} · ${upcoming.name || upcoming.id}`
+      : "";
+  }
+
+  if (_msSelectedSchedId !== "__new__" && !all.some((j) => j.id === _msSelectedSchedId)) {
+    _msSelectedSchedId = all.length ? all[0].id : null;
+  }
+
+  const list = $("ms-sched-list");
+  if (list) {
+    list.innerHTML = "";
+    if (!all.length) {
+      list.appendChild(el("div", "muted ms-list-empty", "暂无定时任务，点右上角「＋ 新建自动化」创建。"));
+    } else {
+      all.forEach((job) => {
+        const item = el("div", "ms-sched-item" + (job.id === _msSelectedSchedId ? " is-selected" : "") + (job.enabled ? "" : " is-paused"));
+        const head = el("div", "ms-si-head");
+        const dot = el("span", "ms-si-dot" + (job.enabled ? " on" : ""));
+        head.appendChild(dot);
+        head.appendChild(el("span", "ms-si-name", job.name || job.id));
+        head.appendChild(el("span", "ms-si-src mono", job._plugin ? (job.owner || "plugin") : (job.mode || "auto")));
+        item.appendChild(head);
+        item.appendChild(el("div", "ms-si-meta mono", job._plugin ? (job.expr || "") : _schedExprSummary(job)));
+        item.onclick = () => {
+          _msSelectedSchedId = job.id;
+          renderMainAutomationsSchedules(_msSchedCache.jobs, _msSchedCache.pluginJobs);
+        };
+        list.appendChild(item);
+      });
+    }
+  }
+  _msLoadEditorForSelection();
+}
+
+$("ms-ed-save")?.addEventListener("click", async () => {
+  const errEl = $("ms-ed-err");
+  const showErr = (m) => { if (errEl) { errEl.textContent = m; errEl.classList.remove("hidden"); } };
+  errEl?.classList.add("hidden");
+
+  const name = ($("ms-ed-name")?.value || "").trim();
+  const kind = $("ms-ed-kind")?.value || "cron";
+  const expr = ($("ms-ed-expr")?.value || "").trim();
+  const prompt = ($("ms-ed-prompt")?.value || "").trim();
+  const mode = $("ms-ed-mode")?.value || "auto";
+  const grace = Number($("ms-ed-grace")?.value ?? 60);
+  if (!name || !expr || !prompt) {
+    showErr("请填写任务名称、触发表达式与执行指令。");
+    return;
+  }
+  const btn = $("ms-ed-save");
+  btn.disabled = true;
+  try {
+    const isNew = _msSelectedSchedId === "__new__";
+    const url = isNew ? "/api/schedules" : `/api/schedules/${encodeURIComponent(_msSelectedSchedId)}`;
+    const method = isNew ? "POST" : "PATCH";
+    const resp = await workspaceFetch(url, {
+      method,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name, kind, expr, prompt, mode,
+        missed_grace_minutes: Number.isFinite(grace) ? grace : 60,
+      }),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) {
+      showErr(data.error || "保存失败，请检查表达式格式。");
+      return;
+    }
+    if (isNew && data.job && data.job.id) _msSelectedSchedId = data.job.id;
+    showAppToast(isNew ? `已创建「${name}」` : `已保存「${name}」`, "info");
+    await loadSchedules();
+  } catch (err) {
+    showErr("请求失败：" + err.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("ms-ed-run")?.addEventListener("click", async () => {
+  if (!_msSelectedSchedId || _msSelectedSchedId === "__new__") return;
+  const btn = $("ms-ed-run");
+  btn.disabled = true;
+  try {
+    await workspaceFetch(`/api/schedules/${encodeURIComponent(_msSelectedSchedId)}/run`, { method: "POST" });
+    showAppToast("已触发立即试跑", "info");
+    await loadSchedules();
+    if (typeof loadSessions === "function") loadSessions();
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("ms-ed-toggle")?.addEventListener("click", async () => {
+  if (!_msSelectedSchedId || _msSelectedSchedId === "__new__") return;
+  const cur = _msSchedCache.jobs.find((j) => j.id === _msSelectedSchedId);
+  if (!cur) return;
+  await workspaceFetch(`/api/schedules/${encodeURIComponent(cur.id)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled: !cur.enabled }),
+  });
+  await loadSchedules();
+});
+
+$("ms-ed-del")?.addEventListener("click", async () => {
+  if (!_msSelectedSchedId || _msSelectedSchedId === "__new__") return;
+  const cur = _msSchedCache.jobs.find((j) => j.id === _msSelectedSchedId);
+  if (!cur) return;
+  const ok = await askConfirm({
+    title: "删除定时任务",
+    message: `确定删除定时任务「${cur.name || cur.id}」吗？`,
+    okText: "删除",
+    danger: true,
+  });
+  if (!ok) return;
+  await workspaceFetch(`/api/schedules/${encodeURIComponent(cur.id)}`, { method: "DELETE" });
+  _msSelectedSchedId = null;
+  await loadSchedules();
+});
+
+function renderMainAutomationsGoals(goals, enabled) {
+  const list = $("ms-goals-list");
+  if (!list) return;
+  const activeCnt = goals.filter((g) => g.status === "running").length;
+  const cntEl = $("ms-goals-cnt");
+  if (cntEl) {
+    cntEl.textContent = String(activeCnt);
+    cntEl.classList.toggle("hidden", activeCnt === 0);
+  }
+  list.innerHTML = "";
+  if (!goals.length) {
+    list.appendChild(el("div", "muted ms-list-empty", enabled ? "暂无后台自主目标任务" : "后台目标尚未启用（可在 设置 → 自主能力 中开启）"));
+    return;
+  }
+  goals.forEach((g) => {
+    const card = el("div", "goal-card");
+    const head = el("div", "goal-card-head");
+    head.appendChild(el("span", null, g.title || g.id));
+    const stMap = { running: "运行中", completed: "已完成", cancelled: "已取消", interrupted: "已中断" };
+    const stCls = g.status === "running" ? "warn" : (g.status === "completed" ? "good" : "err");
+    head.appendChild(el("span", `pl-idx-badge ${stCls}`, stMap[g.status] || g.status));
+    card.appendChild(head);
+    const meta = el("div", "goal-card-meta mono");
+    meta.appendChild(el("span", null, g.cost_usd != null ? `$${Number(g.cost_usd).toFixed(3)} / $${Number(g.budget_usd || 0).toFixed(2)}` : `预算 $${Number(g.budget_usd || 0).toFixed(2)}`));
+    meta.appendChild(el("span", null, g.turns_used != null ? `${g.turns_used}/${g.max_turns || 40} 轮` : `最多 ${g.max_turns || 40} 轮`));
+    card.appendChild(meta);
+    const acts = el("div", "goal-card-acts");
+    if (g.session_id) {
+      const vb = el("button", "ck-mini-btn", "查看会话");
+      vb.type = "button";
+      vb.onclick = () => send({ type: "resume", id: g.session_id });
+      acts.appendChild(vb);
+    }
+    if (g.status === "running") {
+      const cb = el("button", "ck-mini-btn", "取消");
+      cb.type = "button";
+      cb.onclick = async () => {
+        await workspaceFetch(`/api/autonomy/goals/${encodeURIComponent(g.id)}/cancel`, { method: "POST" });
+        loadGoalsBoard();
+      };
+      acts.appendChild(cb);
+    }
+    card.appendChild(acts);
+    list.appendChild(card);
+  });
+}
+
+$("ms-goal-start")?.addEventListener("click", async () => {
+  const errEl = $("ms-goal-err");
+  errEl?.classList.add("hidden");
+  const prompt = ($("ms-goal-prompt")?.value || "").trim();
+  if (!prompt) {
+    if (errEl) { errEl.textContent = "请输入目标描述"; errEl.classList.remove("hidden"); }
+    return;
+  }
+  try {
+    const r = await (await workspaceFetch("/api/autonomy/goals", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        title: ($("ms-goal-title")?.value || "").trim(),
+        prompt,
+        budget_usd: Number($("ms-goal-budget")?.value || 2.0),
+        max_turns: Number($("ms-goal-turns")?.value || 40),
+      }),
+    })).json();
+    if (!r || !r.ok) {
+      if (errEl) { errEl.textContent = (r && r.error) || "启动失败"; errEl.classList.remove("hidden"); }
+      return;
+    }
+    if ($("ms-goal-title")) $("ms-goal-title").value = "";
+    if ($("ms-goal-prompt")) $("ms-goal-prompt").value = "";
+    showAppToast("已启动后台目标任务", "info");
+    loadGoalsBoard();
+  } catch (err) {
+    if (errEl) { errEl.textContent = "启动失败：" + err.message; errEl.classList.remove("hidden"); }
+  }
+});
 
 // Topbar Autonomy Inbox
 async function refreshAutonomyInbox({ silent = false } = {}) {
