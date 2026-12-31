@@ -3739,6 +3739,11 @@ function _wirePluginActionButton(btn, pid, act, { defaultEphemeral = true, onAft
   btn.onclick = async (e) => {
     e.stopPropagation();
     if (act.disabled) return;
+    if (act.open_app) {
+      if (onAfterClick) onAfterClick();
+      openPluginInMainStage(String(act.open_app));
+      return;
+    }
     if (act.copy) {
       try {
         await navigator.clipboard.writeText(String(act.copy));
@@ -15858,6 +15863,16 @@ window.addEventListener("message", async (e) => {
   }
   if (d.type === "codelet_rpc" && d.id) {
     const pid = matchedMeta.panelId;
+    if (String(d.method || "").trim() === "host/notify") {
+      const msg = String((d.params && d.params.message) || "").trim();
+      const rawLvl = String((d.params && d.params.level) || "info").trim();
+      const lvl = rawLvl === "error" ? "err" : rawLvl === "success" ? "ok" : rawLvl;
+      if (msg && typeof showToast === "function") showToast(msg, { level: lvl });
+      try {
+        matchedFrame.contentWindow?.postMessage({ type: "codelet_rpc_result", id: d.id, payload: { ok: true } }, "*");
+      } catch (_) {}
+      return;
+    }
     let payload = { ok: false, error: "RPC failed" };
     try {
       const resp = await workspaceFetch(`/api/panels/${encodeURIComponent(pid)}/rpc`, {
